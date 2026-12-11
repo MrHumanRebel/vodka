@@ -289,6 +289,12 @@ pub(crate) struct Module {
     ty_f32: Option<Ty>,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
+    /// Cached common constant values, populated on first insertion so `consts`
+    /// order is unchanged while hot queries avoid hashing `const_ids`.
+    const_false: Option<V>,
+    const_true: Option<V>,
+    const_f32_zero: Option<V>,
+    const_i32_small: [Option<V>; 32],
     globals: Vec<Global>,
     funcs: Vec<Func>,
     func_ids: FxHashMap<String, u32>,
@@ -389,15 +395,34 @@ impl Module {
             return V::Const(i);
         }
         let i = self.consts.len() as u32;
+        let v = V::Const(i);
+        if Some(ty) == self.ty_i32 {
+            if let Const::Int(n) = key.1
+                && (0..self.const_i32_small.len() as i64).contains(&n)
+            {
+                self.const_i32_small[n as usize] = Some(v);
+            }
+        } else if Some(ty) == self.ty_i1 {
+            match key.1 {
+                Const::Int(0) => self.const_false = Some(v),
+                Const::Int(-1) => self.const_true = Some(v),
+                _ => {}
+            }
+        } else if Some(ty) == self.ty_f32 && matches!(key.1, Const::Float(0)) {
+            self.const_f32_zero = Some(v);
+        }
         self.consts.push(key.clone());
         self.const_ids.insert(key, i);
-        V::Const(i)
+        v
     }
 
     pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
         self.constant(ty, Const::Int(v))
     }
     pub fn i32(&mut self, v: u32) -> V {
+        if let Some(Some(c)) = self.const_i32_small.get(v as usize) {
+            return *c;
+        }
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
@@ -406,10 +431,18 @@ impl Module {
         self.int_const(t, i64::from(v as i8))
     }
     pub fn bool(&mut self, v: bool) -> V {
+        if let Some(c) = if v { self.const_true } else { self.const_false } {
+            return c;
+        }
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
     }
     pub fn f32(&mut self, bits: u32) -> V {
+        if bits == 0
+            && let Some(c) = self.const_f32_zero
+        {
+            return c;
+        }
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
@@ -499,10 +532,11 @@ impl Module {
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
         // Cap total node visits so deep phi/select DAGs stay O(1) even at depth 5.
         let mut budget = 32u32;
-        self.may_be_non_finite_bounded(v, depth, &mut budget)
+        let unary_f32_fn = self.func_ids.get("dx.op.unary.f32").copied();
+        self.may_be_non_finite_with(v, depth, unary_f32_fn, &mut budget)
     }
 
-    fn may_be_non_finite_bounded(&self, v: V, depth: u32, budget: &mut u32) -> bool {
+    fn may_be_non_finite_with(&self, v: V, depth: u32, unary_f32_fn: Option<u32>, budget: &mut u32) -> bool {
         if *budget == 0 {
             return false;
         }
@@ -516,15 +550,14 @@ impl Module {
                         matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                     }
                     Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        if name == "dx.op.unary.f32" {
+                        if unary_f32_fn == Some(*f) {
                             match args.first().and_then(|&op| self.int_value(op)) {
                                 // 21 = Exp, 23 = Log, 25 = Rsqrt
                                 Some(21 | 23 | 25) => true,
                                 // 6 = FAbs
                                 Some(6) if depth > 0 => args
                                     .get(1)
-                                    .is_some_and(|&a| self.may_be_non_finite_bounded(a, depth - 1, budget)),
+                                    .is_some_and(|&a| self.may_be_non_finite_with(a, depth - 1, unary_f32_fn, budget)),
                                 _ => false,
                             }
                         } else {
@@ -536,7 +569,7 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && self.f32_value(*a) == Some(0.0) =>
                     {
-                        self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                        self.may_be_non_finite_with(*b, depth - 1, unary_f32_fn, budget)
                     }
                     // Sign-bit clearing (`v_and_b32 0x7fffffff, x` in `safe_rcp_inf` / abs)
                     // and sign-bit flipping (`v_xor_b32 0x80000000, x`) preserve non-finiteness.
@@ -546,9 +579,9 @@ impl Module {
                         if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
                     {
                         if self.int_value(*a).is_some_and(|x| x as u32 == 0x7fff_ffff) {
-                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                            self.may_be_non_finite_with(*b, depth - 1, unary_f32_fn, budget)
                         } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x7fff_ffff) {
-                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
+                            self.may_be_non_finite_with(*a, depth - 1, unary_f32_fn, budget)
                         } else {
                             false
                         }
@@ -557,22 +590,22 @@ impl Module {
                         if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
                     {
                         if self.int_value(*a).is_some_and(|x| x as u32 == 0x8000_0000) {
-                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                            self.may_be_non_finite_with(*b, depth - 1, unary_f32_fn, budget)
                         } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x8000_0000) {
-                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
+                            self.may_be_non_finite_with(*a, depth - 1, unary_f32_fn, budget)
                         } else {
                             false
                         }
                     }
                     Op::Select(_, t, f) if depth > 0 => {
-                        self.may_be_non_finite_bounded(*t, depth - 1, budget)
-                            || self.may_be_non_finite_bounded(*f, depth - 1, budget)
+                        self.may_be_non_finite_with(*t, depth - 1, unary_f32_fn, budget)
+                            || self.may_be_non_finite_with(*f, depth - 1, unary_f32_fn, budget)
                     }
                     Op::Phi(arms) if depth > 0 => arms
                         .iter()
-                        .any(|&(a, _)| self.may_be_non_finite_bounded(a, depth - 1, budget)),
+                        .any(|&(a, _)| self.may_be_non_finite_with(a, depth - 1, unary_f32_fn, budget)),
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.may_be_non_finite_bounded(*x, depth - 1, budget)
+                        self.may_be_non_finite_with(*x, depth - 1, unary_f32_fn, budget)
                     }
                     _ => false,
                 }
@@ -621,6 +654,27 @@ impl Module {
                 work.push(idx);
             }
         };
+        const FN_STORE_OUT: u8 = 1;
+        const FN_SPECIAL_FP: u8 = 2;
+        let unary_f32_fn = self.func_ids.get("dx.op.unary.f32").copied();
+        let has_strict_outputs = !self.strict_outputs.is_empty();
+        let func_flags: Vec<u8> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.as_str();
+                if has_strict_outputs
+                    && (name.starts_with("dx.op.storeOutput.")
+                        || name.starts_with("dx.op.storeVertexOutput."))
+                {
+                    FN_STORE_OUT
+                } else if name.starts_with("dx.op.isSpecialFloat.") {
+                    FN_SPECIAL_FP
+                } else {
+                    0
+                }
+            })
+            .collect();
         let mut has_stores = false;
         for blk in &self.blocks {
             for &i in &blk.body {
@@ -634,8 +688,8 @@ impl Module {
                     }
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
                         if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (self.may_be_non_finite(*a, 2)
-                                || self.may_be_non_finite(*b, 2)) =>
+                            && (self.may_be_non_finite_with(*a, 2, unary_f32_fn, &mut 32)
+                                || self.may_be_non_finite_with(*b, 2, unary_f32_fn, &mut 32)) =>
                     {
                         strict[i as usize] = true;
                     }
@@ -643,25 +697,25 @@ impl Module {
                         mark(*a, &mut strict, &mut work);
                         mark(*b, &mut strict, &mut work);
                     }
-                    Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        if !self.strict_outputs.is_empty()
-                            && (name.starts_with("dx.op.storeOutput.")
-                                || name.starts_with("dx.op.storeVertexOutput."))
-                            && let Some(&sig_v) = args.get(1)
-                            && let Some(sig_id) = self.int_value(sig_v)
-                            && u32::try_from(sig_id)
-                                .ok()
-                                .is_some_and(|id| self.strict_outputs.contains(&id))
-                            && let Some(&val) = args.get(4)
-                        {
-                            mark(val, &mut strict, &mut work);
-                        } else if name.starts_with("dx.op.isSpecialFloat.")
-                            && let Some(&val) = args.get(1)
-                        {
-                            mark(val, &mut strict, &mut work);
+                    Op::Call(f, args) => match func_flags[*f as usize] {
+                        FN_STORE_OUT => {
+                            if let Some(&sig_v) = args.get(1)
+                                && let Some(sig_id) = self.int_value(sig_v)
+                                && u32::try_from(sig_id)
+                                    .ok()
+                                    .is_some_and(|id| self.strict_outputs.contains(&id))
+                                && let Some(&val) = args.get(4)
+                            {
+                                mark(val, &mut strict, &mut work);
+                            }
                         }
-                    }
+                        FN_SPECIAL_FP => {
+                            if let Some(&val) = args.get(1) {
+                                mark(val, &mut strict, &mut work);
+                            }
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
@@ -963,6 +1017,9 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
+        if !self.has_reachable_cycle() {
+            return;
+        }
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
         if split {
@@ -971,6 +1028,41 @@ impl Module {
         } else {
             self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
         }
+    }
+
+    /// Cheap O(V + E) cycle check from entry block 0: acyclic CFGs have no
+    /// back-edges, so `single_latches()` can skip full dominator analysis.
+    fn has_reachable_cycle(&self) -> bool {
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        if n == 1 {
+            return successors(self.blocks[0].term).contains(&0);
+        }
+        // 0 = unvisited, 1 = on stack, 2 = finished.
+        let mut state = vec![0u8; n];
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) => match state[s] {
+                    1 => return true,
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    _ => {}
+                },
+                None => {
+                    state[b] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        false
     }
 
     /// A block that branches back to two loop headers (the inner loop's,
@@ -1600,13 +1692,26 @@ fn signed(v: i64) -> u64 {
 }
 
 /// The bitstream: little-endian 32-bit words filled from bit 0.
-#[derive(Default)]
 struct Writer {
     words: Vec<u32>,
     cur: u64,
     bits: u32,
+    /// Current abbreviation width (`stack.last().map_or(2, |b| b.0)`).
+    cur_width: u32,
     /// Per open block: abbreviation width, index of its length word.
     stack: Vec<(u32, usize)>,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Self {
+            words: Vec::new(),
+            cur: 0,
+            bits: 0,
+            cur_width: 2,
+            stack: Vec::new(),
+        }
+    }
 }
 
 impl Writer {
@@ -1615,13 +1720,14 @@ impl Writer {
             words: Vec::with_capacity(words),
             cur: 0,
             bits: 0,
+            cur_width: 2,
             stack: Vec::with_capacity(4),
         }
     }
 
     #[inline]
     fn width(&self) -> u32 {
-        self.stack.last().map_or(2, |b| b.0)
+        self.cur_width
     }
 
     #[inline]
@@ -1650,6 +1756,37 @@ impl Writer {
         self.emit(v, width);
     }
 
+    /// Batched VBR6 emission: combines 2–4 6-bit chunks into one `emit` call
+    /// for values below 2^20 (virtually every DXIL opcode, length, and relative ID).
+    #[inline]
+    fn vbr6(&mut self, mut v: u64) {
+        if v < 32 {
+            self.emit(v, 6);
+        } else if v < 1024 {
+            self.emit((v & 31) | 32 | ((v >> 5) << 6), 12);
+        } else if v < 32_768 {
+            self.emit(
+                (v & 31) | 32 | (((v >> 5) & 31 | 32) << 6) | ((v >> 10) << 12),
+                18,
+            );
+        } else if v < 1_048_576 {
+            self.emit(
+                (v & 31)
+                    | 32
+                    | (((v >> 5) & 31 | 32) << 6)
+                    | (((v >> 10) & 31 | 32) << 12)
+                    | ((v >> 15) << 18),
+                24,
+            );
+        } else {
+            while v >= 32 {
+                self.emit((v & 31) | 32, 6);
+                v >>= 5;
+            }
+            self.emit(v, 6);
+        }
+    }
+
     fn align(&mut self) {
         if self.bits > 0 {
             self.words.push(self.cur as u32);
@@ -1665,48 +1802,70 @@ impl Writer {
     }
 
     fn enter(&mut self, id: u64, width: u32) {
-        self.emit(1, self.width()); // ENTER_SUBBLOCK
+        self.emit(1, self.cur_width); // ENTER_SUBBLOCK
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
         self.words.push(0);
         self.stack.push((width, self.words.len()));
+        self.cur_width = width;
     }
 
     fn exit(&mut self) {
-        self.emit(0, self.width()); // END_BLOCK
+        self.emit(0, self.cur_width); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
+        self.cur_width = self.stack.last().map_or(2, |b| b.0);
         self.words[start - 1] = (self.words.len() - start) as u32;
     }
 
     /// An unabbreviated record.
     fn record(&mut self, code: u64, ops: &[u64]) {
-        self.emit(3, self.width());
-        self.vbr(code, 6);
-        self.vbr(ops.len() as u64, 6);
+        self.emit(3, self.cur_width);
+        self.vbr6(code);
+        self.vbr6(ops.len() as u64);
         for &o in ops {
-            self.vbr(o, 6);
+            self.vbr6(o);
         }
     }
 
     /// An unabbreviated record with `prefix` operands followed by raw bytes
     /// encoded as VBR6 operands (bit-exact with `chars()` without allocating).
     fn record_bytes(&mut self, code: u64, prefix: &[u64], bytes: &[u8]) {
-        self.emit(3, self.width());
-        self.vbr(code, 6);
-        self.vbr((prefix.len() + bytes.len()) as u64, 6);
+        self.emit(3, self.cur_width);
+        self.vbr6(code);
+        self.vbr6((prefix.len() + bytes.len()) as u64);
         for &o in prefix {
-            self.vbr(o, 6);
+            self.vbr6(o);
         }
         for &b in bytes {
-            self.vbr(u64::from(b), 6);
+            let v = u64::from(b);
+            if v < 32 {
+                self.emit(v, 6);
+            } else {
+                self.emit((v & 31) | 32 | ((v >> 5) << 6), 12);
+            }
         }
     }
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut out = Vec::with_capacity(self.words.len() * 4);
+        let byte_len = self.words.len() * 4;
+        let mut out = Vec::with_capacity(byte_len);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `self.words` holds `byte_len` initialized little-endian bytes
+            // and `out` was allocated with capacity `byte_len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.words.as_ptr().cast::<u8>(),
+                    out.as_mut_ptr(),
+                    byte_len,
+                );
+                out.set_len(byte_len);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
         for &w in &self.words {
             out.extend_from_slice(&w.to_le_bytes());
         }
