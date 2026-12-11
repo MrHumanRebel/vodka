@@ -728,7 +728,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     if !self.blocks.is_empty() {
                         let tree = cached_tree.take().unwrap_or_else(|| self.dominator_tree());
-                        changed |= self.fold_uniform_wave_reads(&tree);
+                        changed |= self.fold_uniform_wave_reads(&tree, passes & DEAD != 0);
                         cached_tree = Some(tree);
                     }
                     if self.collapse_invariant_wave_waterfalls() {
@@ -6785,7 +6785,17 @@ impl Module {
     /// Eliminates `dx.op.waveReadLaneFirst.*(v)` when `v` is provably wave-uniform,
     /// and clears `nonUniformIndex` on `dx.op.createHandleFromHeap` when its index is
     /// provably wave-uniform.
-    fn fold_uniform_wave_reads(&mut self, tree: &Tree) -> bool {
+    /// Replaces `WaveReadLaneFirst` of wave-uniform values with the value itself,
+    /// and clears `NonUniformResourceIndex` on `createHandleFromHeap` calls with
+    /// wave-uniform indices (except those flagged to keep it).
+    ///
+    /// When `drop_folded` is true (`DEAD` enabled), folded `waveReadLaneFirst`
+    /// calls are removed from their block body immediately so subsequent rounds
+    /// cannot re-visit dead entries. When `drop_folded` is false (`FOLD`-only
+    /// mode such as `LARP_SHADER_OPT=2`), calls stay in the block body to
+    /// preserve exact emitted DXIL and `WaveOps` feature flags, and `changed`
+    /// reports whether any use or heap flag was actually rewritten.
+    fn fold_uniform_wave_reads(&mut self, tree: &Tree, drop_folded: bool) -> bool {
         let mut rlf_fns = vec![false; self.funcs.len()];
         let mut has_rlf_fn = false;
         let mut heap_fn: Option<u32> = None;
@@ -6892,6 +6902,7 @@ impl Module {
         if !any_repl && clear_nu.is_empty() {
             return false;
         }
+        let mut rewrote_any = !clear_nu.is_empty();
         if !clear_nu.is_empty() {
             let f_false = self.bool(false);
             for id in clear_nu {
@@ -6902,19 +6913,35 @@ impl Module {
         }
         if any_repl {
             for &b in &tree.order {
-                self.blocks[b].body.retain(|&i| repl[i as usize].is_none());
+                if drop_folded {
+                    let before = self.blocks[b].body.len();
+                    self.blocks[b].body.retain(|&i| repl[i as usize].is_none());
+                    if self.blocks[b].body.len() != before {
+                        rewrote_any = true;
+                    }
+                }
                 if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                    self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                    let nc = resolve(&repl, c);
+                    if nc != c {
+                        self.blocks[b].term = Some(Term::CondBr(nc, t, f));
+                        rewrote_any = true;
+                    }
                 }
             }
             let (blocks, insts) = (&self.blocks, &mut self.insts);
             for &b in &tree.order {
                 for &i in blocks[b].phis.iter().chain(&blocks[b].body) {
-                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                    map_operands(&mut insts[i as usize].op, |v| {
+                        let nv = resolve(&repl, v);
+                        if nv != v {
+                            rewrote_any = true;
+                        }
+                        nv
+                    });
                 }
             }
         }
-        true
+        rewrote_any
     }
 
     fn wave_rlf_arg(&self, v: V) -> Option<V> {
@@ -12057,13 +12084,13 @@ mod pr3145_tests {
 
         let tree = m.dominator_tree();
         assert!(
-            m.fold_uniform_wave_reads(&tree),
+            m.fold_uniform_wave_reads(&tree, true),
             "first call should fold uniform waveReadLaneFirst"
         );
         // The second call must see no remaining live waveReadLaneFirst and return false
         // instead of re-matching the dead entry in `self.insts`.
         assert!(
-            !m.fold_uniform_wave_reads(&tree),
+            !m.fold_uniform_wave_reads(&tree, true),
             "second call must not spin on dead arena entries"
         );
         let V::Inst(call_id) = use_call else {
@@ -13774,5 +13801,91 @@ mod pr3145_tests {
             .count();
         assert_eq!(bitcasts, 0, "all bitcasts around nested float selects must be eliminated");
         assert_eq!(float_selects, 2, "both nested selects must be retyped to f32");
+    }
+
+    #[test]
+    fn fold_only_preserves_wave_read_call_and_is_idempotent() {
+        // Under FOLD-only (`LARP_SHADER_OPT=2`, DEAD disabled), uses of a folded
+        // `waveReadLaneFirst.i32` must be redirected to the uniform operand while
+        // keeping the call itself in the block body (preserving emitted DXIL and
+        // WaveOps feature flags) and remaining idempotent across rounds.
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let k0 = m.i32(0);
+        let k3 = m.i32(3);
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let scaled = m.bin(entry, Bin::Add, gid, k3);
+        let rd = m.emit_dx_op(
+            entry,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[scaled],
+        );
+        let write_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(write_ty);
+        let writes = m.function("test.write", write_ty, Some(Attr::NoUnwind), false);
+        let use_call = m.call(entry, writes, vec![rd, k0]);
+        m.terminate(entry, Term::Ret);
+
+        let tree = m.dominator_tree();
+        assert!(
+            m.fold_uniform_wave_reads(&tree, false),
+            "first FOLD-only pass should redirect uses"
+        );
+        assert!(
+            !m.fold_uniform_wave_reads(&tree, false),
+            "second FOLD-only pass must be idempotent even with call kept in body"
+        );
+        let V::Inst(rd_id) = rd else { unreachable!() };
+        assert!(
+            m.blocks[entry].body.contains(&rd_id),
+            "FOLD-only mode must preserve waveReadLaneFirst call in block body"
+        );
+        let V::Inst(use_id) = use_call else { unreachable!() };
+        assert!(
+            matches!(&m.insts[use_id as usize].op, Op::Call(_, args) if args[0] == scaled),
+            "use of folded waveReadLaneFirst must be rewritten to uniform value"
+        );
+
+        // Also exercise full `optimise(FOLD)` end-to-end and verify `dx.op.waveReadLaneFirst.i32`
+        // stays live in the module (so `uses_wave_ops` / emitted bitstream remain intact).
+        let mut m2 = Module::default();
+        let void = m2.void();
+        let i32t = m2.int(32);
+        let fty = m2.func_ty(void, vec![]);
+        m2.ptr(fty);
+        let _main = m2.function("main", fty, None, true);
+        let entry = m2.new_block();
+        let k0 = m2.i32(0);
+        let gid = m2.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let rd2 = m2.emit_dx_op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[gid]);
+        let write_ty = m2.func_ty(void, vec![i32t, i32t]);
+        m2.ptr(write_ty);
+        let writes = m2.function("test.write", write_ty, Some(Attr::NoUnwind), false);
+        let use2 = m2.call(entry, writes, vec![rd2, k0]);
+        m2.terminate(entry, Term::Ret);
+
+        m2.optimise(FOLD);
+        let V::Inst(rd2_id) = rd2 else { unreachable!() };
+        assert!(
+            m2.blocks[entry].body.contains(&rd2_id),
+            "optimise(FOLD) must preserve waveReadLaneFirst in block body"
+        );
+        assert!(
+            m2.funcs.iter().any(|f| f.name == "dx.op.waveReadLaneFirst.i32"),
+            "optimise(FOLD) must preserve dx.op.waveReadLaneFirst.i32 declaration for WaveOps flag"
+        );
+        let V::Inst(use2_id) = use2 else { unreachable!() };
+        assert!(
+            matches!(&m2.insts[use2_id as usize].op, Op::Call(_, args) if args[0] == gid),
+            "optimise(FOLD) must rewrite uses of uniform waveReadLaneFirst to groupId"
+        );
     }
 }
