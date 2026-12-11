@@ -766,9 +766,7 @@ impl Module {
             self.fold_simple_diamonds();
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
-            if self.blocks.iter().any(|b| !b.phis.is_empty()) {
-                self.retype_float_joins();
-            }
+            self.retype_float_joins();
             if !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
             }
@@ -1843,12 +1841,13 @@ impl Module {
                 .iter()
                 .flat_map(|b| b.phis.iter().chain(&b.body).copied())
         };
-        let joins: Vec<_> = instructions()
-            .filter(|&i| {
-                let inst = &self.insts[i as usize];
-                inst.ty == i32t && matches!(inst.op, Op::Phi(_) | Op::Select(..))
-            })
-            .collect();
+        let mut joins = Vec::new();
+        for i in instructions() {
+            let inst = &self.insts[i as usize];
+            if inst.ty == i32t && matches!(inst.op, Op::Phi(_) | Op::Select(..)) {
+                joins.push(i);
+            }
+        }
         if joins.is_empty() {
             return;
         }
@@ -13728,5 +13727,52 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn retypes_nested_float_selects_without_phis() {
+        // Phi-free shader with two nested i32 selects on independent conditions,
+        // three distinct bitcast-from-f32 inputs, and a final bitcast to f32.
+        // Local bitcast folding cannot convert the outer select on its own;
+        // `retype_float_joins` must run under `IDIOMS | DEAD` and eliminate all bitcasts.
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let c_ptr = m.global("cond", i1t, 3);
+        let f_ptr = m.global("vals", f32t, 3);
+        let c1 = m.load(b, c_ptr);
+        let c2 = m.load(b, c_ptr);
+        let f0 = m.load(b, f_ptr);
+        let f1 = m.load(b, f_ptr);
+        let f2 = m.load(b, f_ptr);
+        let i0 = m.cast(b, Cast::Bitcast, f0, i32t);
+        let i1 = m.cast(b, Cast::Bitcast, f1, i32t);
+        let i2 = m.cast(b, Cast::Bitcast, f2, i32t);
+        let inner = m.select(b, c1, i0, i1);
+        let outer = m.select(b, c2, inner, i2);
+        let out = m.cast(b, Cast::Bitcast, outer, f32t);
+        m.store(b, f_ptr, out);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.blocks.iter().all(|blk| blk.phis.is_empty()));
+        m.optimise(IDIOMS | DEAD);
+
+        let bitcasts = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cast(Cast::Bitcast, _)))
+            .count();
+        let float_selects = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                m.insts[id as usize].ty == f32t
+                    && matches!(m.insts[id as usize].op, Op::Select(..))
+            })
+            .count();
+        assert_eq!(bitcasts, 0, "all bitcasts around nested float selects must be eliminated");
+        assert_eq!(float_selects, 2, "both nested selects must be retyped to f32");
     }
 }
