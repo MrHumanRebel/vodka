@@ -762,11 +762,13 @@ impl Module {
         if passes & FIXED != 0 && !self.blocks.is_empty() {
             self.place_descriptors();
         }
-        if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
+        if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && self.blocks.len() >= 4 {
             self.fold_simple_diamonds();
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
-            self.retype_float_joins();
+            if self.blocks.iter().any(|b| !b.phis.is_empty()) {
+                self.retype_float_joins();
+            }
             if !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
             }
@@ -777,7 +779,7 @@ impl Module {
         {
             self.contract_non_strict_fmad();
         }
-        if passes & (FOLD | DEAD) == (FOLD | DEAD) {
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.blocks.len() >= 2 {
             self.merge_linear_blocks();
         }
         if passes & LOADS != 0 {
@@ -905,6 +907,14 @@ impl Module {
     /// Trace use conditions back from register selects, including through
     /// shared ALU expressions if every use needs the same lanes.
     fn remove_guarded_selects(&mut self) -> bool {
+        let has_select = self.blocks.iter().any(|blk| {
+            blk.body
+                .iter()
+                .any(|&id| matches!(self.insts[id as usize].op, Op::Select(..)))
+        });
+        if !has_select {
+            return false;
+        }
         let tree = self.dominator_tree();
         let effects = self.effects();
         let mut demands = vec![Demand::Unused; self.insts.len()];
@@ -5359,6 +5369,11 @@ impl Module {
             addr: V,
         }
 
+        let is_raw_load_fn: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| f.name.starts_with("dx.op.rawBufferLoad."))
+            .collect();
         let mut any_changed = false;
         let num_blocks = self.blocks.len();
         for b in 0..num_blocks {
@@ -5372,12 +5387,16 @@ impl Module {
                     region_id += 1;
                     continue;
                 }
-                let Some((f, args, _)) = self.raw_srv_load(id) else {
-                    continue;
-                };
                 if !only_extract_uses[id as usize] {
                     continue;
                 }
+                if !matches!(self.insts[id as usize].op, Op::Call(f, _) if is_raw_load_fn[f as usize])
+                {
+                    continue;
+                }
+                let Some((f, args, _)) = self.raw_srv_load(id) else {
+                    continue;
+                };
                 let [_, handle, index, elem_off, mask_v, align_v] = args else {
                     continue;
                 };
@@ -5646,6 +5665,16 @@ impl Module {
                 &owned_reached
             }
         };
+        let has_select = self.blocks.iter().enumerate().any(|(b, blk)| {
+            reached[b]
+                && blk
+                    .body
+                    .iter()
+                    .any(|&id| matches!(self.insts[id as usize].op, Op::Select(..)))
+        });
+        if !has_select {
+            return false;
+        }
         for _ in 0..4 {
             let mut uses = vec![0u32; self.insts.len()];
             for (b, blk) in self.blocks.iter().enumerate() {
@@ -5666,7 +5695,13 @@ impl Module {
             let mut round_changed = false;
             let num_blocks = self.blocks.len();
             for b in 0..num_blocks {
-                if !reached[b] || self.blocks[b].body.is_empty() {
+                if !reached[b]
+                    || self.blocks[b].body.is_empty()
+                    || !self.blocks[b]
+                        .body
+                        .iter()
+                        .any(|&id| matches!(self.insts[id as usize].op, Op::Select(..)))
+                {
                     continue;
                 }
                 let old_body = std::mem::take(&mut self.blocks[b].body);
@@ -6205,6 +6240,16 @@ impl Module {
                 &owned_reached
             }
         };
+        let has_select = self.blocks.iter().enumerate().any(|(b, blk)| {
+            reached[b]
+                && blk
+                    .body
+                    .iter()
+                    .any(|&id| matches!(self.insts[id as usize].op, Op::Select(..)))
+        });
+        if !has_select {
+            return false;
+        }
         let mut uses = vec![0u32; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
