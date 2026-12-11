@@ -31,17 +31,59 @@ fn bc7_dictionary_indices_line_up() {
 }
 
 #[test]
-fn decode_reuses_thread_local_scratch() {
+fn streaming_chunk_boundaries_match_scalar_across_all_formats() {
     let tables = Tables::parse_with(BUILTIN, false).unwrap();
+    // Exercise below, at, and across `CHUNK_BLOCKS` (256) boundaries for all 6 BC formats.
+    for &bc in &[1u8, 3, 4, 5, 6, 7] {
+        let (block_sz, _, _) = bc_params(bc);
+        for &blocks in &[1usize, 17, CHUNK_BLOCKS - 1, CHUNK_BLOCKS, CHUNK_BLOCKS + 1, CHUNK_BLOCKS * 2 + 13] {
+            let (src, _) = build_stream(&tables, bc, blocks, 0xCAFE_0000 + u64::from(bc) * 997 + blocks as u64, 512, true);
+            let mut dst_simd = vec![0xAAu8; blocks * block_sz];
+            let mut dst_scalar = vec![0x55u8; blocks * block_sz];
+            decode(bc, &src, &mut dst_simd, &tables).unwrap();
+            decode_impl(bc, &src, &mut dst_scalar, &tables, false).unwrap();
+            assert_eq!(dst_simd, dst_scalar, "BC{bc} blocks={blocks} mismatch between SIMD and scalar streaming");
+        }
+    }
+    // Invalid / short streams still fail cleanly without leaving state behind.
     let src = [0u8; 4096];
     let mut dst = vec![0u8; 16 * 16];
-    // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
     let _ = decode(7, &src, &mut dst, &tables);
-    let cap_first = RECORDS.with(|s| s.borrow().capacity());
-    assert!(cap_first >= 16 * 32);
     let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
-    let cap_second = RECORDS.with(|s| s.borrow().capacity());
-    assert_eq!(cap_second, cap_first);
+}
+
+#[test]
+fn lut_and_add_indices_match_reference() {
+    for a in 0..=255u8 {
+        let mut expected = 0u16;
+        for k in 0..8 {
+            expected |= u16::from((a >> k) & 1) << (2 * k);
+        }
+        assert_eq!(SPREAD8[usize::from(a)], expected);
+        let [ze, zo] = NIBBLES_EVEN[usize::from(a)];
+        assert_eq!(NIBBLES_ODD[usize::from(a)], [zo, ze]);
+    }
+    let ref_add = |cur: i16, bits: u8, refv: i16, ref_bits: u8| -> i16 {
+        let up = |v: i16, b: u8| if b == 0 || b > 16 { 0 } else { (v as u16) << (16 - b) };
+        let sum = up(cur, bits).wrapping_add(up(refv, ref_bits)) as i16;
+        if bits == 0 { 0 } else { sum >> (16 - bits) }
+    };
+    let mut rng = Rng(0xDEAD_BEEF);
+    for bits in [2u8, 3, 4] {
+        for ref_bits in [0u8, 2, 3, 4] {
+            let mut raw = [0i16; 16];
+            let mut ref_ix = [0i16; 16];
+            for p in 0..16 {
+                raw[p] = (rng.u32() as i16) % 16;
+                ref_ix[p] = (rng.u32() as i16) % 16;
+            }
+            let mut got = [0i16; 16];
+            add_indices_16(&raw, bits, &ref_ix, ref_bits, &mut got);
+            for p in 0..16 {
+                assert_eq!(got[p], ref_add(raw[p], bits, ref_ix[p], ref_bits));
+            }
+        }
+    }
 }
 
 struct Rng(u64);
