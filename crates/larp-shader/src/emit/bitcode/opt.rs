@@ -12030,6 +12030,130 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn fold_uniform_wave_reads_is_idempotent_after_folding() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let k0 = m.i32(0);
+        let k3 = m.i32(3);
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let scaled = m.bin(entry, Bin::Add, gid, k3);
+        let rd = m.emit_dx_op(
+            entry,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[scaled],
+        );
+        let write_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(write_ty);
+        let writes = m.function("test.write", write_ty, Some(Attr::NoUnwind), false);
+        let use_call = m.call(entry, writes, vec![rd, k0]);
+        m.terminate(entry, Term::Ret);
+
+        let tree = m.dominator_tree();
+        assert!(
+            m.fold_uniform_wave_reads(&tree),
+            "first call should fold uniform waveReadLaneFirst"
+        );
+        // The second call must see no remaining live waveReadLaneFirst and return false
+        // instead of re-matching the dead entry in `self.insts`.
+        assert!(
+            !m.fold_uniform_wave_reads(&tree),
+            "second call must not spin on dead arena entries"
+        );
+        let V::Inst(call_id) = use_call else {
+            panic!("expected call instruction");
+        };
+        let Op::Call(_, ref args) = m.insts[call_id as usize].op else {
+            panic!("expected call op");
+        };
+        assert_eq!(args[0], scaled);
+    }
+
+    #[test]
+    fn wave_uniform_set_handles_multi_phi_reconvergent_and_escaping_cfgs() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k10 = m.i32(10);
+
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let hdr = m.new_block();
+        let body = m.new_block();
+        let div_then = m.new_block();
+        let div_else = m.new_block();
+        let reconv = m.new_block();
+        let esc_exit = m.new_block();
+        let done = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        // 24 uniform loop-counter phis + 1 divergent-branch value phi at `reconv`.
+        let mut loop_phis = Vec::new();
+        for _ in 0..24 {
+            loop_phis.push(m.phi(hdr, i32t));
+        }
+        let cont = m.cmp(hdr, pred::IULT, loop_phis[0], k10);
+        m.terminate(hdr, Term::CondBr(cont, body, esc_exit));
+
+        let div_cond = m.cmp(body, pred::NE, tid, k0);
+        m.terminate(body, Term::CondBr(div_cond, div_then, div_else));
+        m.terminate(div_then, Term::Br(reconv));
+        m.terminate(div_else, Term::Br(reconv));
+
+        let div_phi = m.phi(reconv, i32t);
+        m.set_phi(div_phi, vec![(k0, div_then), (k1, div_else)]);
+
+        // Unconditional back-edge from `reconv` to `hdr` after reconvergence.
+        let mut nexts = Vec::new();
+        for &p in &loop_phis {
+            nexts.push(m.bin(reconv, Bin::Add, p, k1));
+        }
+        m.terminate(reconv, Term::Br(hdr));
+        for (idx, &p) in loop_phis.iter().enumerate() {
+            m.set_phi(p, vec![(gid, entry), (nexts[idx], reconv)]);
+        }
+
+        // Divergent escape diamond after loop: `esc_phi` must NOT be uniform.
+        let esc_branch = m.cmp(esc_exit, pred::NE, tid, k1);
+        let e_left = m.new_block();
+        let e_right = m.new_block();
+        m.terminate(esc_exit, Term::CondBr(esc_branch, e_left, e_right));
+        m.terminate(e_left, Term::Br(done));
+        m.terminate(e_right, Term::Br(done));
+        let esc_phi = m.phi(done, i32t);
+        m.set_phi(esc_phi, vec![(k0, e_left), (k1, e_right)]);
+        let _ = m.call(done, writes, vec![div_phi, esc_phi]);
+        m.terminate(done, Term::Ret);
+
+        let tree = m.dominator_tree();
+        let uni = m.wave_uniform_set(&tree);
+        for &p in &loop_phis {
+            let V::Inst(id) = p else { unreachable!() };
+            assert!(
+                uni[id as usize],
+                "reconvergent divergent diamond inside uniform loop keeps counter phi uniform"
+            );
+        }
+        let V::Inst(div_id) = div_phi else { unreachable!() };
+        assert!(!uni[div_id as usize], "divergent diamond join phi must not be uniform");
+        let V::Inst(esc_id) = esc_phi else { unreachable!() };
+        assert!(!uni[esc_id as usize], "divergent post-loop phi must not be uniform");
+    }
+
+    #[test]
     fn wave32_cooperative_interval_scan_rewrites_176b_lookup() {
         let Kit {
             mut m,

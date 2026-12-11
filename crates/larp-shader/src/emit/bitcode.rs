@@ -1726,11 +1726,6 @@ impl Writer {
     }
 
     #[inline]
-    fn width(&self) -> u32 {
-        self.cur_width
-    }
-
-    #[inline]
     fn emit(&mut self, v: u64, width: u32) {
         debug_assert!(width <= 32 && (width == 64 || v >> width == 0));
         self.cur |= v << self.bits;
@@ -1959,5 +1954,85 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn vbr6_matches_generic_vbr_across_boundaries() {
+        let values = [
+            0u64,
+            1,
+            31,
+            32,
+            33,
+            1023,
+            1024,
+            1025,
+            32_767,
+            32_768,
+            32_769,
+            1_048_575,
+            1_048_576,
+            1_048_577,
+            (1u64 << 30) - 1,
+            1u64 << 30,
+            u64::MAX,
+        ];
+        for pad_bits in 0..32u32 {
+            let mut w_fast = Writer::with_capacity(64);
+            let mut w_ref = Writer::with_capacity(64);
+            if pad_bits > 0 {
+                let pad = (1u64 << pad_bits) - 1;
+                w_fast.emit(pad, pad_bits);
+                w_ref.emit(pad, pad_bits);
+            }
+            for &v in &values {
+                w_fast.vbr6(v);
+                w_ref.vbr(v, 6);
+            }
+            assert_eq!(w_fast.finish(), w_ref.finish(), "mismatch at pad_bits={pad_bits}");
+        }
+    }
+
+    #[test]
+    fn constant_cache_preserves_insertion_order_and_cycle_check() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let c5_direct = m.int_const(i32t, 5);
+        let c_true = m.bool(true);
+        let c_f0 = m.f32(0);
+        let c_false = m.bool(false);
+        let c0 = m.i32(0);
+        let c31 = m.i32(31);
+        let c32 = m.i32(32);
+
+        // Cached lookups return the exact same constant ids without appending.
+        let n_consts = m.consts.len();
+        assert_eq!(m.i32(5), c5_direct);
+        assert_eq!(m.bool(true), c_true);
+        assert_eq!(m.f32(0), c_f0);
+        assert_eq!(m.bool(false), c_false);
+        assert_eq!(m.i32(0), c0);
+        assert_eq!(m.i32(31), c31);
+        assert_eq!(m.i32(32), c32);
+        assert_eq!(m.consts.len(), n_consts);
+
+        // Acyclic diamond has no reachable cycle.
+        let void = m.void();
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let left = m.new_block();
+        let right = m.new_block();
+        let join = m.new_block();
+        m.terminate(entry, Term::CondBr(c_true, left, right));
+        m.terminate(left, Term::Br(join));
+        m.terminate(right, Term::Br(join));
+        m.terminate(join, Term::Ret);
+        assert!(!m.has_reachable_cycle());
+
+        // Adding a back-edge makes it cyclic.
+        m.terminate(join, Term::CondBr(c_true, entry, join));
+        assert!(m.has_reachable_cycle());
     }
 }
