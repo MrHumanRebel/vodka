@@ -629,11 +629,12 @@ impl Pending {
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
     /// the shared container (never freed), and the low bit for a quad mask
     /// variant's pixel stage, which is a program of its own.
-    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+    fn stage_keys(&self) -> impl Iterator<Item = (usize, &AtomicU8)> + '_ {
         let quad = self.base.is_some();
-        self.shaders
-            .iter()
-            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+        self.shaders.iter().map(move |s| {
+            let key = Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel");
+            (key, &s.compile_started)
+        })
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -1788,11 +1789,8 @@ struct Queue {
     preload_other: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
-    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
-    /// first pipeline with one has the driver compile it.
-    started: BTreeSet<usize>,
-    /// Of those, the ones the first pipeline is still being made with, and
-    /// by which worker: until that worker pops again ([`Queue::done`]).
+    /// Shaders whose first pipeline is still being made, and by which
+    /// worker, until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
 }
 
@@ -1805,7 +1803,6 @@ impl Queue {
             preload_other: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
-            started: BTreeSet::new(),
             compiling: Vec::new(),
         }
     }
@@ -1838,16 +1835,25 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.done(worker);
-        let p = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
-        for key in p.stage_keys() {
-            if self.started.insert(key) {
+    fn begin(&mut self, worker: usize, p: &Pending) {
+        for (key, started) in p.stage_keys() {
+            // The queue lock serializes first use. Only a quad pixel
+            // program has the low bit set in its stage key.
+            let mask = 1 << (key & 1);
+            let seen = started.load(Ordering::Relaxed);
+            if seen & mask == 0 {
+                started.store(seen | mask, Ordering::Relaxed);
                 self.compiling.push((worker, key));
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+    }
+
+    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        self.begin(worker, &p);
         Some(p)
     }
 
@@ -1868,12 +1874,7 @@ impl Queue {
             .or_else(|| Self::pop_from_graphics(&mut self.preload_shadows, &self.compiling))
             .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
             .or_else(|| Self::pop_from_graphics(&mut self.queued, &self.compiling))?;
-        for key in p.stage_keys() {
-            if self.started.insert(key) {
-                self.compiling.push((worker, key));
-            }
-        }
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        self.begin(worker, &p);
         Some(p)
     }
 
@@ -1894,7 +1895,7 @@ impl Queue {
                 .take(GRAPHICS_SCAN)
                 .position(|p| {
                     p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                        && !p.stage_keys().any(|(k, _)| compiling.iter().any(|&(_, c)| c == k))
                 })
                 .unwrap_or(0)
         };
@@ -2534,6 +2535,53 @@ mod tests {
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
+    }
+
+    #[test]
+    fn queue_tracks_each_shared_shader_once_and_quad_pixels_separately() {
+        let shader = |stage: &'static str| {
+            Arc::new(Shader {
+                stage,
+                hash: stage.to_owned(),
+                cull: false,
+                container: Vec::new(),
+                builder_spilled: OnceLock::new(),
+                compile_started: Default::default(),
+                translated: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                quad: OnceLock::new(),
+            })
+        };
+        let vertex = shader("vertex");
+        let pixel = shader("pixel");
+        let base = Arc::new(Pending::new(vec![vertex, pixel.clone()], None));
+        let shared = Arc::new(Pending::new(base.shaders.clone(), None));
+        let other = Arc::new(Pending::new(vec![shader("vertex")], None));
+        let quad = Arc::new(Pending::quad_of(&base));
+        let mut queue = Queue::new();
+        for p in [&base, &shared, &other] {
+            queue.push(p, QUEUED);
+        }
+        queue.push(&base, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &base));
+        assert_eq!(queue.compiling.len(), 2);
+        // Skip the shared stages while worker 0 compiles them.
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &other));
+        queue.done(1);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &shared));
+        assert!(queue.compiling.is_empty());
+
+        queue.push(&quad, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &quad));
+        assert_eq!(queue.compiling, [(1, Arc::as_ptr(&pixel) as usize | 1)]);
+        let again = Arc::new(Pending::quad_of(&base));
+        queue.push(&again, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &again));
+        assert!(queue.compiling.is_empty());
+        let normal = Arc::new(Pending::new(base.shaders.clone(), None));
+        queue.push(&normal, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &normal));
+        assert!(queue.compiling.is_empty());
     }
 
     #[test]
