@@ -38,6 +38,8 @@
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -471,11 +473,72 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     (stored, whole as u64)
 }
 
+/// A listed shader may be used by thousands of pipelines. The listing thread
+/// hands over its bytes once and caches the shared shader for this replay.
+/// The short key identifies a record in this file. The shared table still
+/// compares full content hashes with shaders supplied by the title.
+pub(crate) struct StoredShader {
+    bytes: Cell<Vec<u8>>,
+    shader: OnceCell<Arc<Shader>>,
+}
+
+impl StoredShader {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes: Cell::new(bytes), shader: OnceCell::new() }
+    }
+
+    pub(crate) fn resolve(&self, stage: &'static str) -> Arc<Shader> {
+        self.shader.get_or_init(|| super::shader(stage, Cow::Owned(self.bytes.take()))).clone()
+    }
+}
+
+pub(crate) fn containers() -> HashMap<String, StoredShader> {
+    read_containers().into_iter().map(|(key, bytes)| (key, StoredShader::new(bytes))).collect()
+}
+
 /// The container of every shader a listed creation names, by its hash as
 /// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
+fn read_containers() -> HashMap<String, Vec<u8>> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn replay_hands_off_the_container_once_and_shares_the_result() {
+        let bytes = b"stored vertex shader for replay".to_vec();
+        let ptr = bytes.as_ptr();
+        let stored = StoredShader::new(bytes);
+        assert!(stored.shader.get().is_none());
+
+        let first = stored.resolve("vertex");
+        assert_eq!(first.container.as_ptr(), ptr);
+        assert!(stored.bytes.take().is_empty());
+        assert!(Arc::ptr_eq(stored.shader.get().unwrap(), &first));
+        let again = stored.resolve("pixel");
+        assert!(Arc::ptr_eq(&again, &first));
+        assert_eq!(again.stage, "vertex");
+
+        let live = super::super::shader("vertex", Cow::Borrowed(b"stored vertex shader for replay"));
+        assert!(Arc::ptr_eq(&live, &first));
+    }
+
+    #[test]
+    fn replay_reuses_a_title_shader_and_discards_the_duplicate_bytes() {
+        let mut bytes = b"shader already supplied by title".to_vec();
+        let live = super::super::shader("pixel", Cow::Borrowed(&bytes));
+        let stored = StoredShader::new(bytes.clone());
+        bytes.fill(0);
+
+        let replayed = stored.resolve("compute");
+        assert_eq!(replayed.stage, "pixel");
+        assert!(Arc::ptr_eq(&live, &replayed));
+        assert_eq!(replayed.container, b"shader already supplied by title");
+        assert!(stored.bytes.take().is_empty());
+    }
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
