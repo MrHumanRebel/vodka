@@ -85,8 +85,14 @@ impl Drop for Placed {
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
+    fit_on(next, size, ALIGN)
+}
+
+/// [`fit`] on `align` bytes (a power of two): [`ALIGN`], or a tightly
+/// aligned buffer's ([`tight_align`]).
+fn fit_on(next: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    let at = next.checked_next_multiple_of(align)?;
+    let end = at.checked_add(size.checked_next_multiple_of(align)?)?;
     (end <= HEAP).then_some((at, end))
 }
 
@@ -119,13 +125,18 @@ impl<H: Clone> Slabs<H> {
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_on(size, ALIGN, make)
+    }
+
+    /// [`Slabs::place`] on `align` bytes ([`fit_on`]).
+    fn place_on(&mut self, size: u64, align: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
         }
-        let bytes = size.next_multiple_of(ALIGN);
+        let bytes = size.next_multiple_of(align);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_on(n.next, bytes, align)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -143,7 +154,7 @@ impl<H: Clone> Slabs<H> {
         let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        let (at, end) = fit_on(0, bytes, align)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -171,6 +182,81 @@ static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COU
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
+}
+
+// Tightly aligned copies. A buffer takes 64 KiB of a heap at least however
+// few its bytes, and on a 6 GB laptop 3,285 copies of taken buffers held
+// 220 MB of the card's memory for 27.7 MB of title buffers (most of them
+// 4,096 and 1,040 bytes): with the other copies, VODKA's Copies pool held
+// ~1 GB and the card went past its memory (6.1-6.7 GB on 6 GB) until the
+// driver failed. Where the device takes `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`
+// (Agility SDK 1.618 and later, a driver of tight alignment tier 1), a small
+// copy is a buffer of its own of its bytes, placed on the device's small
+// alignment in a heap of such copies, never in a range placed before (so
+// still zeroed). Each is a resource of its own at its offset 0: its views,
+// copies and addresses are as a committed copy's.
+
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (d3d12.h of Agility SDK 1.618;
+/// not in the `windows` crate yet).
+pub(crate) const TIGHT: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS =
+    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(0x400);
+/// The largest copy placed tightly; larger ones lose little to 64 KiB.
+pub(crate) const TIGHT_LARGEST: u64 = 32 << 10;
+
+/// The alignment a small unordered-access buffer with [`TIGHT`] takes on
+/// this device, asked once; `None` where the device does not take the flag
+/// or would place it on 64 KiB anyway.
+pub(crate) fn tight_align() -> Option<u64> {
+    static ALIGN_OF: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ALIGN_OF.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let host = crate::host::host()?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | TIGHT,
+            ..Default::default()
+        };
+        // SAFETY: a plain query.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+        let align = tight_alignment_taken(info.SizeInBytes, info.Alignment);
+        tracing::info!(
+            size = info.SizeInBytes,
+            alignment = info.Alignment,
+            tight = align.is_some(),
+            "copies of memory the GPU owns: tight alignment of small buffers"
+        );
+        align
+    })
+}
+
+/// Whether an allocation answer (`size`, `alignment`) for a 4 KiB buffer
+/// with [`TIGHT`] is a tight one: a valid answer below 64 KiB. The device
+/// answers `u64::MAX` for a description it refuses.
+fn tight_alignment_taken(size: u64, alignment: u64) -> Option<u64> {
+    (size != u64::MAX && size < ALIGN && alignment > 0 && alignment < ALIGN && alignment.is_power_of_two())
+        .then(|| alignment.max(256))
+}
+
+static TIGHT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
+
+/// A fresh range for a copy of `len` bytes ([`TIGHT_LARGEST`] at most)
+/// placed tightly, with the buffer's bytes: `None` where the device has no
+/// tight alignment or no heap may be made.
+pub(crate) fn place_tight(len: u64) -> Option<(ID3D12Heap, u64, Placed, u64)> {
+    if len == 0 || len > TIGHT_LARGEST {
+        return None;
+    }
+    let align = tight_align()?;
+    let width = len.next_multiple_of(256);
+    let (heap, at, placed) = TIGHT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_on(width, align, || make(false))?;
+    Some((heap, at, placed, width))
 }
 
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
@@ -374,4 +460,19 @@ mod tests {
             "placed {placed} committed {committed}"
         );
     }
+
+    #[test]
+    fn tight_copies_fit_on_the_devices_small_alignment() {
+        use super::{fit_on, tight_alignment_taken};
+        assert_eq!(fit_on(0, 1024, 256), Some((0, 1024)));
+        assert_eq!(fit_on(1000, 1024, 256), Some((1024, 2048)));
+        assert_eq!(fit_on(HEAP - 256, 512, 256), None);
+        // A refused description or a 64 KiB answer is no tight alignment.
+        assert_eq!(tight_alignment_taken(u64::MAX, 256), None);
+        assert_eq!(tight_alignment_taken(ALIGN, ALIGN), None);
+        assert_eq!(tight_alignment_taken(4096, 0), None);
+        assert_eq!(tight_alignment_taken(4096, 8), Some(256));
+        assert_eq!(tight_alignment_taken(4096, 4096), Some(4096));
+    }
+
 }

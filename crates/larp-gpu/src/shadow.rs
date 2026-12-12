@@ -167,6 +167,9 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Of an owned copy placed tightly (`crate::ownedslab::place_tight`):
+    /// its buffer's bytes, fewer than the 64 KiB a copy took otherwise.
+    tight_width: Option<u64>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1928,14 +1931,16 @@ impl Drop for Shadow {
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            // As counted at its making: a tight buffer's bytes, else 64 KiB on.
+            let size = self.tight_width.unwrap_or(self.len.next_multiple_of(1 << 16));
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(size, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(size, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2140,7 +2145,11 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = match self.tight_width {
+            Some(width) => width,
+            None if self.owned => self.len.next_multiple_of(1 << 16),
+            None => self.len,
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2345,6 +2354,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            tight_width: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2400,9 +2410,21 @@ impl Shadow {
             }
             buffer
         });
+        // Else a small one placed tightly with other such copies, a buffer
+        // of its own of its bytes (`crate::ownedslab::place_tight`).
+        let mut slab = None;
+        let mut tight_width = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed, width) = crate::ownedslab::place_tight(len)?;
+            let buffer = host()?
+                .owned_title_buffer_tight(width, &heap, offset)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            tight_width = Some(width);
+            Some(buffer)
+        });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
-        let mut slab = None;
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
@@ -2423,6 +2445,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.tight_width = tight_width;
+        let size = tight_width.unwrap_or(size);
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);

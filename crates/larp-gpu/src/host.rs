@@ -15653,6 +15653,35 @@ impl Host {
     /// with an initial layout keeps copies and shader accesses in the same
     /// barrier model, including when a copy destination becomes a source in
     /// one ExecuteCommandLists scope.
+    /// A buffer of `size` bytes for an owned copy, placed tightly at `at` of
+    /// `heap` (`crate::ownedslab::place_tight`): as [`Host::owned_title_buffer`]'s
+    /// placed one, with `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
+    pub(crate) fn owned_title_buffer_tight(&self, size: u64, heap: &ID3D12Heap, at: u64) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | crate::ownedslab::TIGHT,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer placed in a live heap, on the device's
+        // tight alignment (`crate::ownedslab::tight_align`).
+        let made = unsafe { device.CreatePlacedResource2(heap, at, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer) };
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                tracing::warn!(error = %e, at, size, "host buffers: no tightly aligned buffer placed in its heap");
+                None
+            }
+        }
+    }
+
     pub(crate) fn owned_title_buffer(
         &self,
         size: u64,
