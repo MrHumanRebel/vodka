@@ -5731,6 +5731,16 @@ mod arena_tests {
     use super::{ARENA, SPARES, Short, ahead, short};
 
     #[test]
+    fn dedicated_uploads_bypass_an_in_progress_arena() {
+        use super::{OWN_UPLOAD, Queue, Want};
+        let mut q = Queue { making: true, ..Queue::default() };
+        assert!(matches!(q.cut(OWN_UPLOAD, None), Err(Want::Arena)));
+        let len = OWN_UPLOAD + 1;
+        assert!(matches!(q.cut(len, None), Err(Want::Own(n)) if n == len));
+        assert!(q.making);
+    }
+
+    #[test]
     fn a_cut_short_of_room_takes_a_spare_then_waits_then_makes() {
         // A spare first, whoever is making.
         assert_eq!(short(1, false, false), Short::Spare);

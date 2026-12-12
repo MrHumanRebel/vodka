@@ -169,15 +169,32 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// The target for scaling streaming categories. Use the explicit target when
 /// present. For an adapter under 10 GiB, otherwise use a third of the lesser
 /// of its dedicated memory and the current process budget, rounded to 64 KiB.
-fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
+///
+/// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
+/// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
+/// own budgets stream so much that the NVIDIA kernel driver fails a GPU
+/// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
+/// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
+/// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
+fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    if physical == 0 {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    if nvidia_wine {
+        return third.min(NVIDIA_WINE_MOST);
+    }
+    if physical >= (10 << 30) {
+        return 0;
+    }
+    third
 }
+
+/// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
+const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
@@ -205,7 +222,9 @@ fn lower_categories() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_category_target(asked, process, physical);
+    // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
+    let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
+    let asked = auto_category_target(asked, process, physical, nvidia_wine);
     if asked == 0 {
         return;
     }
@@ -1879,16 +1898,28 @@ mod tests {
     #[test]
     fn auto_category_target_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), 2 << 30);
-        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 0, 0), 0);
-        assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
+        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
+        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 0, 0, false), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+    }
+
+    #[test]
+    fn auto_category_target_on_nvidia_under_wine_is_a_third_at_most_3000_mb() {
+        const MIB: u64 = 1 << 20;
+        // An asked-for target still stands.
+        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 12 << 30, true), 5000 * MIB);
+        // Any card size: a third, at most 3000 MB.
+        assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 0, 0, true), 0);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

@@ -7,8 +7,8 @@
 //! where the dispatch stands.
 //!
 //! The runtime is Intel's `libxess.dll` (XeSS SDK, `xess.h`,
-//! `xess_d3d12.h`), loaded by path from `xess\` beside `larp.exe`,
-//! `larp.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
+//! `xess_d3d12.h`), loaded by path from `xess\` beside `vodka.exe`,
+//! `vodka.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
 //! on any D3D12 card with shader model 6.4 (the DP4a path off Intel cards).
 //!
 //! What the SDK's guide (`xess_sr_developer_guide_english.md`) asks, and
@@ -171,7 +171,7 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 const LIBRARY: &str = "libxess.dll";
 
 /// The library to load: in the folder `LARP_XESS_PATH` names; without it,
-/// the first of `xess\` beside `larp.exe` and `larp.exe`'s own folder that
+/// the first of `xess\` beside `vodka.exe` and `vodka.exe`'s own folder that
 /// holds one.
 fn library_path() -> Result<String, String> {
     if let Some(folder) = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
@@ -184,7 +184,7 @@ fn library_path() -> Result<String, String> {
         .map(|folder| folder.join(LIBRARY))
         .find(|file| file.is_file())
         .map(|file| file.display().to_string())
-        .ok_or_else(|| format!("no {LIBRARY} in xess\\ beside larp.exe or beside larp.exe, and LARP_XESS_PATH unset"))
+        .ok_or_else(|| format!("Could not find {LIBRARY} beside vodka.exe or in its xess subfolder. Set LARP_XESS_PATH to the folder containing {LIBRARY}."))
 }
 
 fn wide(s: &str) -> Vec<u16> {

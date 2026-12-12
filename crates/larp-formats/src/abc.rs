@@ -455,7 +455,7 @@ impl Abc {
 
 #[cfg(test)]
 mod tests {
-    use super::{Abc, put_u30};
+    use super::{Abc, Body, Code, put_u30};
 
     #[test]
     fn u30_takes_seven_bits_a_byte_low_first() {
@@ -483,5 +483,96 @@ mod tests {
         let code = &body[script + 5..];
         assert_eq!(code.iter().filter(|&&op| op == 0x30).count() >= 8, true);
         assert!(at(&[0x1D; 7]).is_some());
+    }
+
+    #[test]
+    fn code_takes_the_short_form_of_a_local_and_u30_operands() {
+        let code = Code::new()
+            .getlocal(3)
+            .getlocal(4)
+            .setlocal(1)
+            .setlocal(200)
+            .pushbyte(0xFF)
+            .callproperty(0x80, 2);
+
+        assert_eq!(
+            code.0,
+            [
+                0xD3, 0x62, 0x04, 0xD5, 0x63, 0xC8, 0x01, 0x24, 0xFF, 0x46, 0x80, 0x01, 0x02
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_is_pooled_once_and_a_class_name_splits_at_its_last_dot() {
+        let mut abc = Abc::new();
+
+        let name = abc.qname(b"a.b", b"C");
+
+        assert_eq!(abc.string(b"a.b"), 1);
+        assert_eq!(abc.string(b"C"), 2);
+        assert_eq!(abc.class_name(b"a.b.C"), Some(name));
+        assert_eq!(abc.qname(b"a.b", b"D"), name + 1);
+        assert_eq!(abc.class_name(b"C"), None);
+        // No ancestry, no base to extend.
+        let body = || Body {
+            parameters: 0,
+            max_stack: 0,
+            locals: 1,
+            code: Code::new().returnvoid(),
+        };
+        assert_eq!(abc.class(name, &[], body(), &[], Vec::new()), None);
+        assert_eq!(
+            abc.class(name, &[name + 1], body(), &[], Vec::new()),
+            Some(())
+        );
+    }
+
+    #[test]
+    fn a_class_with_a_slot_and_a_method_is_written_whole() {
+        let mut abc = Abc::new();
+        let name = abc.qname(b"p", b"C");
+        let base = abc.qname(b"", b"Object");
+        let slot = abc.qname(b"", b"s");
+        let method = abc.qname(b"", b"m");
+        let body = |parameters, max_stack, locals| Body {
+            parameters,
+            max_stack,
+            locals,
+            code: Code::new().returnvoid(),
+        };
+        let methods = vec![(method, body(2, 1, 3))];
+        abc.class(name, &[base], body(1, 2, 2), &[slot], methods)
+            .unwrap();
+
+        let written = abc.do_abc().unwrap();
+
+        let expected: [&[u8]; 14] = [
+            // Lazily initialised, unnamed; version 46.16; no numbers.
+            &[1, 0, 0, 0, 0, 16, 0, 46, 0, 0, 0, 0],
+            // Strings 1 to 6, the public package's empty one third.
+            b"\x07\x01p\x01C\x00\x06Object\x01s\x01m",
+            // The package namespaces `p` and public, no namespace sets, then
+            // the QNames p.C, Object, s and m.
+            &[3, 0x16, 1, 0x16, 3, 0],
+            &[5, 7, 1, 2, 7, 2, 4, 7, 2, 5, 7, 2, 6],
+            // The class initialiser, the constructor of one parameter, the
+            // method of two, the script; no metadata.
+            &[4, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 0],
+            // The sealed class C of Object, built by method 1, with the slot
+            // s and the method m as method 2; its initialiser is method 0.
+            &[1, 1, 2, 0x01, 0, 1, 2, 3, 0, 0, 0, 0, 4, 1, 0, 2, 0, 0],
+            // The script, method 3, with class 0 as C in slot 1.
+            &[1, 3, 1, 1, 4, 1, 0],
+            // The bodies: stack, locals, the scope depths, the code.
+            &[4, 0, 1, 1, 3, 4, 3, 0xD0, 0x30, 0x47, 0, 0],
+            &[1, 2, 2, 4, 5, 1, 0x47, 0, 0],
+            &[2, 1, 3, 4, 5, 1, 0x47, 0, 0],
+            &[3, 2, 1, 1, 3, 15],
+            &[0xD0, 0x30, 0x5D, 1, 0x60, 2, 0x30, 0x60, 2],
+            &[0x58, 0, 0x1D, 0x68, 1, 0x47, 0, 0],
+        ];
+        assert_eq!(written, expected.concat());
     }
 }

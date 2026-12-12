@@ -16,6 +16,10 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
+mod history;
+mod install;
+pub use history::previous_releases;
+
 pub const REPO: &str = "skuza-oss/vodka";
 
 /// Where releases are published. GitHub is asked first; the mirror on
@@ -35,17 +39,17 @@ impl Source {
         }
     }
 
-    fn latest_api(self) -> String {
+    fn api(self) -> &'static str {
         match self {
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest".to_owned(),
+            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
+            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
         }
     }
 
-    fn latest_page(self) -> String {
+    fn page(self) -> String {
         match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases/latest".to_owned(),
+            Source::GitHub => format!("https://github.com/{REPO}/releases"),
+            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
         }
     }
 }
@@ -84,10 +88,10 @@ pub struct UpdateProgress {
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    body: String,
+    draft: bool,
+    prerelease: bool,
+    name: Option<String>,
+    body: Option<String>,
     #[serde(default)]
     html_url: String,
     #[serde(default)]
@@ -256,18 +260,22 @@ fn http_client(timeout: Duration) -> Result<Client> {
         .context("Creating HTTP client for updater")
 }
 
-/// Remove any `.old` / `.new` launcher artifact left behind by a previous self-update.
+/// The old launcher can still be running when the new one starts. Retry
+/// cleanup on the next launch, without treating arbitrary .old files as ours.
 pub fn cleanup_old_launcher() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let old = append_suffix(&exe, ".old");
-    if old.is_file() {
-        let _ = fs::remove_file(&old);
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_backup(&append_suffix(&exe, ".old"));
     }
-    let staged = append_suffix(&exe, ".new");
-    if staged.is_file() {
-        let _ = fs::remove_file(&staged);
+}
+
+fn cleanup_backup(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_file()
+        && meta.len() <= MAX_RELEASE_MEMBER
+        && let Ok(bytes) = fs::read(path)
+        && history::launcher_backup(&bytes)
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -288,63 +296,7 @@ pub fn check() -> Result<UpdateInfo> {
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
-    let url = source.latest_api();
-    let client = http_client(Duration::from_secs(20))?;
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if source == Source::GitHub {
-        request = request
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    }
-    let name = source.name();
-    let response = request
-        .send()
-        .with_context(|| format!("Checking {name} for VODKA updates"))?;
-    ensure!(
-        response.status().is_success(),
-        "{name} returned HTTP {}",
-        response.status()
-    );
-    let body = response
-        .text()
-        .with_context(|| format!("Reading the {name} release response"))?;
-    let release: GitHubRelease = serde_json::from_str(&body)
-        .with_context(|| format!("Parsing the {name} release metadata"))?;
-    let latest_version = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_owned();
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
-    let checksums = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
-    let update_available = is_newer(CURRENT_VERSION, &latest_version) && asset.is_some();
-
-    Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_owned(),
-        latest_version,
-        update_available,
-        release_name: if release.name.trim().is_empty() {
-            release.tag_name
-        } else {
-            release.name
-        },
-        release_url: if release.html_url.is_empty() {
-            source.latest_page()
-        } else {
-            release.html_url
-        },
-        notes: release.body,
-        asset_url: asset.map(|a| a.browser_download_url.clone()),
-        asset_size: asset.map(|a| a.size),
-        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-        source: name.to_owned(),
-    })
+    history::release(source, None)
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -399,7 +351,7 @@ fn download_verified_zip(
         "SHA256SUMS.txt download returned HTTP {}",
         sums_resp.status()
     );
-    let sums_text = sums_resp.text().context("Reading SHA256SUMS.txt")?;
+    let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
@@ -419,6 +371,7 @@ fn download_verified_zip(
         "Update download returned HTTP {}",
         response.status()
     );
+    ensure!(allowed_update_url(response.url().as_str()), "Unexpected download host");
     let total = response.content_length().or(info.asset_size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
@@ -456,6 +409,9 @@ fn download_verified_zip(
             );
             last_emit = Instant::now();
         }
+    }
+    if let Some(expected) = info.asset_size {
+        ensure!(downloaded == expected, "Release size differs from the published metadata");
     }
     temp.flush().context("Flushing update archive")?;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
@@ -501,180 +457,83 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses" | "shader-replace", Some(_)) => Some(clean),
+        ("linux", Some(file))
+            if iter.next().is_none()
+                && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
+        {
+            Some(clean)
+        }
+        ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
+        ("licenses", Some(file)) if iter.next().is_none() && matches!(
+            file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
+        ) => Some(clean),
+        ("shader-replace", Some(file)) => {
+            let name = file.as_os_str().to_str()?;
+            if name == "nvidia-od" {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if nested != "191ecaed66eea3b1.compute.dxil" {
+                    return None;
+                }
+            } else if !crate::pcsetup::release_shader_name(name) {
+                return None;
+            }
+            iter.next().is_none().then_some(clean)
+        }
         _ => None,
     }
 }
 
-fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = dest
-        .parent()
-        .context("Missing destination parent directory")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Creating folder {}", parent.display()))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("Creating temp file in {}", parent.display()))?;
-    temp.write_all(bytes)
-        .with_context(|| format!("Writing {}", dest.display()))?;
-    temp.flush()?;
-    match temp.persist(dest) {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            // On Windows `persist` fails if destination is read-only or locked; try explicit replace.
-            let file = err.file;
-            if dest.exists() {
-                fs::remove_file(dest).with_context(|| {
-                    format!(
-                        "Could not replace {} — close VODKA / the game before updating",
-                        dest.display()
-                    )
-                })?;
-            }
-            file.persist(dest)
-                .map(|_| ())
-                .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
-        }
-    }
-}
-
-fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
-    let parent = current_exe
-        .parent()
-        .context("Current launcher path has no parent directory")?;
-    let staged = append_suffix(current_exe, ".new");
-    let backup = append_suffix(current_exe, ".old");
-
-    {
-        let mut f = File::create(&staged)
-            .with_context(|| format!("Staging {}", staged.display()))?;
-        f.write_all(new_bytes)
-            .with_context(|| format!("Writing {}", staged.display()))?;
-        f.flush()?;
-    }
-
-    if backup.exists() {
-        let _ = fs::remove_file(&backup);
-    }
-
-    // Windows allows renaming a running executable on the same volume.
-    fs::rename(current_exe, &backup).with_context(|| {
-        format!(
-            "Backing up running launcher in {} before replacement",
-            parent.display()
-        )
-    })?;
-
-    if let Err(err) = fs::rename(&staged, current_exe) {
-        let _ = fs::rename(&backup, current_exe);
-        let _ = fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("Installing updated {}", current_exe.display()));
-    }
-
-    Ok(())
-}
-
-/// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns any new `vodka-launcher.exe` bytes separately so the caller can perform
-/// self-replacement only after every non-launcher file (including `vodka.exe`) succeeds.
+#[cfg(test)]
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
-    let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
-    let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_vodka_exe = false;
-
-    for i in 0..archive.len() {
-        let mut member = archive.by_index(i).context("Reading ZIP entry")?;
-        if member.is_dir() {
-            continue;
-        }
-        let Some(rel) = allowed_release_entry(member.name()) else {
-            continue;
-        };
-        ensure!(
-            member.size() <= MAX_RELEASE_MEMBER,
-            "Archive member {} exceeds size limit",
-            rel.display()
-        );
-        let mut bytes = Vec::with_capacity(member.size().min(MAX_RELEASE_MEMBER) as usize);
-        member
-            .by_ref()
-            .take(MAX_RELEASE_MEMBER + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("Extracting {}", rel.display()))?;
-        ensure!(
-            bytes.len() as u64 <= MAX_RELEASE_MEMBER,
-            "Archive member {} exceeded size limit",
-            rel.display()
-        );
-        if rel == Path::new("vodka.exe") || rel == Path::new("larp.exe") || rel == Path::new("vodka-launcher.exe") {
-            ensure!(!bytes.is_empty(), "Empty executable in update: {}", rel.display());
-        }
-        if rel == Path::new("vodka-launcher.exe") {
-            launcher_bytes = Some(bytes);
-        } else {
-            if rel == Path::new("vodka.exe") {
-                installed_vodka_exe = true;
-            }
-            entries.push((rel, bytes));
-        }
-    }
-
-    ensure!(
-        installed_vodka_exe || entries.iter().any(|(path, _)| path == Path::new("larp.exe")),
-        "Downloaded release archive is missing the core executable"
-    );
-    ensure!(
-        !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded VODKA release is missing vodka-launcher.exe"
-    );
-
-    // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
-    // before touching shader-replace/ or the launcher executable.
-    let core = if installed_vodka_exe { "vodka.exe" } else { "larp.exe" };
-    entries.sort_by_key(|(rel, _)| rel != Path::new(core));
-
-    // Track shipped shader-replace/ files so retired .dxil/.views files left over from
-    // older releases are pruned once the new release is written.
-    let mut new_shader_files = std::collections::HashSet::new();
-    for (rel, bytes) in entries {
-        if let Ok(inner) = rel.strip_prefix("shader-replace") {
-            if let Some(name) = inner.file_name().map(|name| name.to_ascii_lowercase())
-                && name.to_str().is_some_and(crate::pcsetup::release_shader_name)
-            {
-                new_shader_files.insert(name);
-            }
-        }
-        let dest = install_dir.join(&rel);
-        write_atomic_file(&dest, &bytes)?;
-    }
-    if !new_shader_files.is_empty() {
-        let shader_dir = install_dir.join("shader-replace");
-        if let Ok(read_dir) = fs::read_dir(&shader_dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                let name = entry.file_name().to_ascii_lowercase();
-                if path.is_file()
-                    && name.to_str().is_some_and(crate::pcsetup::release_shader_name)
-                    && !new_shader_files.contains(&name)
-                {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
-
-    Ok((launcher_bytes, installed_vodka_exe))
+    let package = install::unpack(archive_file, None)?;
+    install::apply(package, install_dir, None, |_| Ok(()))
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch VODKA from the latest GitHub Release.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
-    if !info.update_available {
+// Claim either shutdown or the file transaction under one lock. A separate
+// "busy" flag checked only by CloseRequested would race a finishing download.
+// The UI thread never waits while the installer is modifying/restoring files.
+#[derive(Default)]
+struct CloseGate(std::sync::Mutex<bool>);
+
+impl CloseGate {
+    fn begin_close(&self) -> bool {
+        match self.0.try_lock() {
+            Ok(mut closing) => {
+                *closing = true;
+                true
+            }
+            Err(std::sync::TryLockError::WouldBlock) => false,
+            Err(std::sync::TryLockError::Poisoned(_)) => true,
+        }
+    }
+
+    fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
+        let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
+        ensure!(!*closing, "VODKA is closing");
+        Ok(closing)
+    }
+}
+
+static CLOSE_GATE: CloseGate = CloseGate(std::sync::Mutex::new(false));
+
+pub fn begin_close() -> bool {
+    CLOSE_GATE.begin_close()
+}
+
+/// Resolve the selected tag again. Only the official release hosts determine what to install.
+pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
+    let mut info = match version {
+        Some(tag) => history::rollback(tag)?,
+        None => check()?,
+    };
+    if version.is_none() && !info.update_available {
         bail!("VODKA v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = if !core_exe.as_os_str().is_empty() {
+    let install_dir = if version.is_some() {
+        install::rollback_root(base, &current_exe, core_exe)?
+    } else if !core_exe.as_os_str().is_empty() {
         core_exe
             .parent()
             .map(Path::to_owned)
@@ -688,12 +547,17 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     };
 
     let client = http_client(Duration::from_secs(300))?;
-    let temp = match download_verified_zip(app, &client, &info, &install_dir) {
-        Ok(temp) => temp,
+    let download = |info: &UpdateInfo| -> Result<install::Package> {
+        let temp = download_verified_zip(app, &client, info, &install_dir)?;
+        let archive = temp.reopen().context("Reopening downloaded update archive")?;
+        install::unpack(archive, version)
+    };
+    let package = match download(&info) {
+        Ok(package) => package,
         // GitHub answered the check but the download failed: take the same
         // version from the mirror, verified against the mirror's checksums.
         Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = check_source(Source::Mirror).map_err(|e| {
+            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
                 anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
             })?;
             ensure!(
@@ -701,11 +565,15 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
                 "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
                 info.latest_version
             );
-            download_verified_zip(app, &client, &mirror, &install_dir)?
+            let package = download(&mirror)
+                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
+            info = mirror;
+            package
         }
         Err(error) => return Err(error),
     };
 
+    let transaction = CLOSE_GATE.begin_install()?;
     emit_progress(
         app,
         "installing",
@@ -713,51 +581,109 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
         0,
         None,
     );
-    let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
-    let (launcher_bytes, installed_vodka_exe) = apply_archive(archive_file, &install_dir)?;
-    drop(temp);
-
-    // Migrate saved launcher-config.json from legacy larp.exe -> vodka.exe if applicable.
-    if installed_vodka_exe {
-        if let Ok(mut cfg) = Config::load(base) {
-            if crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir)) {
-                let _ = cfg.save(base);
-            }
-        }
-        // Best-effort cleanup of stale larp.exe when vodka.exe is now installed alongside it.
-        let legacy = install_dir.join("larp.exe");
-        if legacy.is_file() && install_dir.join("vodka.exe").is_file() {
-            let _ = fs::remove_file(&legacy);
+    if version.is_some() {
+        // The configured folder might have changed during a long download.
+        install::rollback_root(base, &current_exe, core_exe)?;
+    }
+    let (_, installed_vodka_exe) = install::apply(package, &install_dir, Some(&current_exe), |target| {
+        emit_progress(
+            app,
+            "restarting",
+            format!("Installed v{} - restarting VODKA...", info.latest_version),
+            0,
+            None,
+        );
+        // A portable launcher may live outside the selected runner folder.
+        // Restart the same launcher so its config and saves stay selected.
+        let target = if version.is_some() { current_exe.as_path() } else { target };
+        process::command(target)
+            .spawn()
+            .with_context(|| format!("Relaunching {}", target.display()))?;
+        Ok(())
+    })?;
+    // Only a successful forward update may migrate a legacy runner.
+    if version.is_none() && installed_vodka_exe {
+        if let Ok(mut cfg) = Config::load(base)
+            && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
+        {
+            let _ = cfg.save(base);
         }
     }
-
-    let mut relaunch_target = current_exe.clone();
-    if let Some(new_launcher) = launcher_bytes {
-        self_replace_executable(&current_exe, &new_launcher)?;
-        let canonical_launcher = install_dir.join("vodka-launcher.exe");
-        if canonical_launcher != current_exe {
-            let _ = write_atomic_file(&canonical_launcher, &new_launcher);
-            relaunch_target = canonical_launcher;
-        }
-    }
-
-    emit_progress(
-        app,
-        "restarting",
-        format!("Updated to v{} — restarting VODKA…", info.latest_version),
-        0,
-        None,
-    );
-
-    process::command(&relaunch_target)
-        .spawn()
-        .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
+    drop(transaction);
     app.exit(0);
     Ok(info)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cleanup_leaves_unrelated_backups_and_runners_untouched() {
+        let folder = tempfile::tempdir().unwrap();
+        let old = folder.path().join("vodka-launcher.exe.old");
+        let runner = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
+        for data in [b"manual backup".as_slice(), runner.as_slice()] {
+            fs::write(&old, data).unwrap();
+            cleanup_backup(&old);
+            assert_eq!(fs::read(&old).unwrap(), data);
+        }
+        fs::write(&old, [runner.as_slice(), b"launcher-config.json"].concat()).unwrap();
+        cleanup_backup(&old);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn closing_during_a_download_prevents_late_installation() {
+        let gate = CloseGate::default();
+        assert!(gate.begin_close());
+        assert!(gate.begin_install().is_err());
+    }
+
+    #[test]
+    fn close_is_blocked_through_install_and_restore_but_released_on_error() {
+        let gate = CloseGate::default();
+        let failed = (|| -> Result<()> {
+            let _guard = gate.begin_install()?;
+            assert!(!gate.begin_close());
+            assert!(gate.begin_install().is_err());
+            assert!(!gate.begin_close());
+            bail!("install failure")
+        })();
+        assert!(failed.is_err());
+        assert!(gate.begin_close());
+    }
+
+    #[test]
+    fn portable_zip_only_updates_known_linux_helpers() {
+        for name in ["setup.sh", "run.sh", "common.sh", "README.md"] {
+            assert!(super::allowed_release_entry(&format!("linux/{name}")).is_some());
+        }
+        for path in ["linux/build.sh", "linux/local.env", "linux/run.sh/extra", "linux/../run.sh"] {
+            assert!(super::allowed_release_entry(path).is_none());
+        }
+    }
+
+    #[test]
+    fn release_allowlist_excludes_win32_aliases() {
+        for path in [
+            "vodka.exe.",
+            "vodka-launcher.exe ",
+            "scripts/get-runtimes.ps1:stream",
+            "scripts./get-runtimes.ps1",
+            "scripts/get-runtimes.ps1.",
+            "scripts/NUL",
+            "licenses/CONOUT$",
+            "scripts/COM1.txt",
+            "scripts/.. /vodka.exe",
+            "shader-replace/0123456789abcdef.pixel.dxil ",
+            "shader-replace/LPT9.dxil",
+            "shader-replace/0123456789abcdef.pixel.dxil::$DATA",
+            "shader-replace/nvidia-od./191ecaed66eea3b1.compute.dxil",
+        ] {
+            assert!(allowed_release_entry(path).is_none(), "{path:?}");
+        }
+        assert!(allowed_release_entry(r".\scripts\get-runtimes.ps1").is_some());
+    }
+
     use super::*;
     use zip::write::SimpleFileOptions;
 
@@ -863,6 +789,33 @@ mod tests {
             assert_eq!(fs::read(&exe).unwrap(), b"installed");
             assert_eq!(fs::read(&readme).unwrap(), b"original");
         }
+    }
+
+    #[test]
+    fn corrupt_late_zip_member_leaves_the_installed_release_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = dir.path().join("vodka.exe");
+        fs::write(&core, b"installed").unwrap();
+        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for name in [
+            "vodka.exe",
+            "vodka-launcher.exe",
+            "scripts/get-runtimes.ps1",
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"complete").unwrap();
+        }
+        let mut zip = ZipArchive::new(writer.finish().unwrap()).unwrap();
+        let offset = zip.by_index(2).unwrap().data_start();
+        let mut file = zip.into_inner();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(b"partial").unwrap();
+        let err = apply_archive(file, dir.path()).unwrap_err();
+        assert!(err.to_string().contains("get-runtimes.ps1"));
+        assert_eq!(fs::read(core).unwrap(), b"installed");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

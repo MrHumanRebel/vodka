@@ -70,8 +70,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs.
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -238,6 +237,12 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+// vkd3d can accept a larger heap even though replacement shaders still
+// require the portable layout (PR #204).
+fn probe_large_heap(wine: bool, amd: bool, uncapped: Option<&str>) -> bool {
+    !wine && (!amd || uncapped.is_some_and(|v| v.trim() == "1"))
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -268,7 +273,15 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // The replacement lighting shaders use the portable heap's fixed slots.
+        // On Radeon, translating for the larger heap also crashes amdxc64
+        // on RT resolves (vodka-rdna 1e96b93). Other drivers keep the probe.
+        let probe = probe_large_heap(
+            crate::host::on_wine(),
+            larp_shader::emit::host_is_amd(),
+            std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
+        );
+        let views = if probe && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -1009,7 +1022,11 @@ impl DynamicSlots {
         }
         let next = self.next as usize;
         let len = self.len as usize;
-        let first = self.find_run_in(next, len, n).or_else(|| self.find_run_in(0, next, n))?;
+        // The second search reaches `n - 1` past `next`: a run that lies
+        // across `next` starts before it and is missed by the first.
+        let first = self
+            .find_run_in(next, len, n)
+            .or_else(|| self.find_run_in(0, (next + n - 1).min(len), n))?;
         self.set_range(first, n);
         self.next = ((first + n) % len) as u32;
         Some(first)
@@ -2675,6 +2692,11 @@ unsafe impl Sync for Shifts<ID3D12Resource> {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl<B> Shifts<B> {
+    #[cfg(test)]
+    pub(super) fn held_for_test(&self, index: u32) -> u8 {
+        self.held[index as usize].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Over the table mapped at `card`, kept alive by `buffer`:
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
@@ -4131,8 +4153,27 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+}
+
+/// [`null_for`] for a slot whose title object may already have been freed:
+/// the host resource the slot still holds says whether its view is a buffer.
+pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+    write_null(view, at, |_| {
+        // SAFETY: the staging slot retains this host reference through the descriptor write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    });
+}
+
+// D3D12 descriptors are opaque. Observe the actual null UAV written by this thread.
+#[cfg(test)]
+thread_local! {
+    pub(super) static LAST_NULL_UAV: std::cell::Cell<Option<(usize, D3D12_UAV_DIMENSION)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -4180,6 +4221,8 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+    #[cfg(test)]
+    LAST_NULL_UAV.set(Some((at.ptr, desc.ViewDimension)));
     crate::shows::wrote(at, None, "null");
 }
 
@@ -4413,6 +4456,29 @@ mod tests {
         // Free slot 3 within word 0 while next == 11 (same word, lower bit).
         assert_eq!(s.clear_range_count(3, 4), 1);
         assert_eq!(s.take(1), Some(3));
+        assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn portable_layout_on_wine_and_radeon() {
+        assert!(super::probe_large_heap(false, false, None));
+        assert!(!super::probe_large_heap(false, true, None));
+        assert!(super::probe_large_heap(false, true, Some("1")));
+        assert!(!super::probe_large_heap(true, false, None));
+        assert!(!super::probe_large_heap(true, true, Some("1")));
+    }
+
+    #[test]
+    fn dynamic_slots_find_a_run_across_next() {
+        let mut s = DynamicSlots::new(128, 0);
+        assert_eq!(s.take(128), Some(0));
+        // [60, 70) free, given back in two parts, the search starting at 64.
+        assert_eq!(s.clear_range_count(60, 64), 4);
+        assert_eq!(s.clear_range_count(64, 70), 6);
+        s.next = 64;
+        assert_eq!(s.take(11), None);
+        assert_eq!(s.take(10), Some(60));
+        assert_eq!(s.next, 70);
         assert_eq!(s.take(1), None);
     }
 }

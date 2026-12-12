@@ -1518,4 +1518,358 @@ mod tests {
             }
         }
     }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> usize {
+            (self.next() % n) as usize
+        }
+    }
+
+    /// A frame of a built stream: where it starts, its bits, and where
+    /// the readers must say the next one starts.
+    struct Built {
+        start: usize,
+        bits: usize,
+        data: Vec<u8>,
+        next: Option<usize>,
+    }
+
+    /// A well-formed stream of `own` packets, each followed by 0-2 packets
+    /// of another stream: frames of random lengths laid end to end, some
+    /// crossing packets (and the foreign ones between), some followed by
+    /// padding to the end of their packet.
+    fn build_stream(rng: &mut Rng, own: usize) -> (Vec<u8>, Vec<Built>) {
+        const PAYLOAD: usize = PACKET_BITS - HEADER_BITS;
+        let skips: Vec<usize> = (0..own).map(|_| rng.below(3)).collect();
+        let mut at = vec![0usize; own];
+        for k in 1..own {
+            at[k] = at[k - 1] + 1 + skips[k - 1];
+        }
+        let total = at[own - 1] + 1 + skips[own - 1];
+        // Foreign packets claim frames of their own; no reader may look.
+        let mut data = vec![0xffu8; total * PACKET_BYTES];
+        for &p in &at {
+            data[p * PACKET_BYTES..(p + 1) * PACKET_BYTES].fill(0);
+        }
+        let bit_at = |k: usize, o: usize| at[k] * PACKET_BITS + HEADER_BITS + o;
+        let mut began = vec![0u32; own];
+        let mut first = vec![0u32; own];
+        let mut frames: Vec<Built> = Vec::new();
+        let (mut k, mut o) = (0, 0);
+        loop {
+            let bits = match rng.below(4) {
+                0 => 300 + rng.below(200),
+                1 => 16_000 + rng.below(16_000),
+                _ => 300 + rng.below(5000),
+            };
+            if (own - k) * PAYLOAD - o < bits {
+                break;
+            }
+            let start = bit_at(k, o);
+            if let Some(previous) = frames.last_mut()
+                && previous.next.is_none()
+            {
+                previous.next = Some(start);
+            }
+            began[k] += 1;
+            let mut frame = vec![0u8; bits.div_ceil(8)];
+            for i in 0..bits {
+                let bit = if i < LENGTH_BITS as usize {
+                    (bits >> (LENGTH_BITS as usize - 1 - i)) & 1
+                } else {
+                    rng.below(2)
+                } as u8;
+                if o == PAYLOAD {
+                    (k, o) = (k + 1, 0);
+                }
+                let pos = bit_at(k, o);
+                data[pos / 8] |= bit << (7 - pos % 8);
+                frame[i / 8] |= bit << (7 - i % 8);
+                o += 1;
+            }
+            if bit_at(k, 0) > start {
+                first[k] = o as u32;
+            }
+            // Padding after the frame: the next one opens the next packet.
+            let pad = o == PAYLOAD || began[k] == 63 || rng.below(4) == 0;
+            frames.push(Built {
+                start,
+                bits,
+                data: frame,
+                next: None,
+            });
+            if pad {
+                (k, o) = (k + 1, 0);
+                if k == own {
+                    break;
+                }
+            }
+        }
+        for k in 0..own {
+            let header = (began[k] << 26) | (first[k] << 11) | skips[k] as u32;
+            data[at[k] * PACKET_BYTES..][..4].copy_from_slice(&header.to_be_bytes());
+        }
+        (data, frames)
+    }
+
+    #[test]
+    fn frame_readers_walk_well_formed_streams_alike() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut walked, mut crossings, mut seeks) = (0, 0, 0);
+        for _ in 0..40 {
+            let (data, frames) = build_stream(&mut rng, 6);
+            walked += frames.len();
+            let mut scratch = Vec::new();
+            let mut cursor = PacketCursor::default();
+            for frame in &frames {
+                let plain = read_frame_into(&data, frame.start, &mut scratch).unwrap();
+                assert_eq!((plain.bits, plain.start), (frame.bits, frame.start));
+                assert_eq!(plain.next, frame.next, "frame at {}", frame.start);
+                assert_eq!(scratch, frame.data);
+                let stepped =
+                    read_frame_into_with_cursor(&data, frame.start, &mut scratch, &mut cursor)
+                        .unwrap();
+                assert_eq!((stepped.bits, stepped.next), (frame.bits, frame.next));
+                assert_eq!(scratch, frame.data);
+                crossings += usize::from(
+                    frame.start / PACKET_BITS != (frame.start + frame.bits - 1) / PACKET_BITS,
+                );
+                // Seek back while the cursor still holds the next frame's index.
+                if cursor.frame_index.is_some() {
+                    let mut seek = cursor;
+                    let sought =
+                        read_frame_into_with_cursor(&data, frame.start, &mut scratch, &mut seek)
+                            .unwrap();
+                    assert_eq!((sought.bits, sought.next), (frame.bits, frame.next));
+                    assert_eq!(scratch, frame.data);
+                    seeks += 1;
+                }
+            }
+            assert_eq!(cursor, PacketCursor::default());
+        }
+        assert!(
+            walked > 300 && crossings > 40 && seeks > 0,
+            "{walked} frames, {crossings} crossings, {seeks} seeks"
+        );
+    }
+
+    #[test]
+    fn frame_readers_refuse_what_is_not_a_frame() {
+        assert!(packet(&[0; 3], 0).is_none());
+        assert!(packet(&[0; PACKET_BYTES], 1).is_none());
+        assert!(packet(&[0; 4], usize::MAX).is_none());
+        let header = packet(&[0x0b, 0xff, 0xfd, 0x07], 0).unwrap();
+        assert_eq!(
+            (header.frames, header.first_frame_bit, header.skip),
+            (2, 0x7fff, 7)
+        );
+
+        let mut data = vec![0u8; PACKET_BYTES];
+        data[..4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        // A length that does not cover its own field, then the padding mark.
+        data[4..6].copy_from_slice(&[0, 15 << 1]);
+        assert!(read_frame(&data, HEADER_BITS).is_none());
+        data[4..6].copy_from_slice(&[0xff, 0xfe]);
+        assert!(read_frame(&data, HEADER_BITS).is_none());
+        // A frame longer than what is left of the buffer.
+        data[4..6].copy_from_slice(&[0x7f, 0xfc]);
+        assert!(read_frame(&data, HEADER_BITS).is_none());
+        assert!(read_frame(&data, PACKET_BITS).is_none());
+        assert!(read_frame(&data, usize::MAX).is_none());
+        let mut cursor = PacketCursor {
+            expected_bit: Some(HEADER_BITS),
+            frame_index: Some(1),
+            ..PacketCursor::default()
+        };
+        let mut scratch = vec![1, 2, 3];
+        assert!(read_frame_into_with_cursor(&[], 0, &mut scratch, &mut cursor).is_none());
+        assert_eq!(cursor, PacketCursor::default());
+    }
+
+    #[test]
+    fn frame_bit_reader_reads_msb_first_and_zeros_past_the_end() {
+        let data = [0b1010_0101, 0xc3, 0xff];
+        let mut b = Bits {
+            data: &data,
+            pos: 0,
+            end: 24,
+        };
+        assert_eq!(b.read(0), 0);
+        assert!(b.bit());
+        assert_eq!(b.read(3), 0b010);
+        assert_eq!(b.signed(4), 5);
+        assert_eq!(b.signed(4), -4);
+        assert_eq!(b.read(12), 0x3ff);
+        assert!(!b.overread());
+        assert_eq!(b.read(32), 0);
+        assert_eq!(b.consumed(), 56);
+        assert!(b.overread());
+
+        // `ff_wma_get_large_val`: 8, 16, 24 or 31 bits after up to three flags.
+        for (bytes, value, used) in [
+            ([0x55, 0x80, 0, 0, 0], 0xab, 9),
+            ([0xaa, 0xf3, 0x40, 0, 0], 0xabcd, 18),
+            ([0xd5, 0x79, 0xbd, 0xe0, 0], 0xabcdef, 27),
+            ([0xff, 0xff, 0xff, 0xff, 0xc0], 0x7fff_ffff, 34),
+        ] {
+            let mut b = Bits {
+                data: &bytes,
+                pos: 0,
+                end: 40,
+            };
+            assert_eq!(large_value(&mut b), value);
+            assert_eq!(b.consumed(), used);
+        }
+    }
+
+    /// Every table is a complete prefix code, and reading a code gives its
+    /// symbol and takes its length: the codes are handed out in table order,
+    /// each the next free one of its length.
+    #[test]
+    fn code_tables_are_complete_and_read_back() {
+        fn check(name: &str, vlc: &Vlc, entries: &[(i32, u8)]) {
+            let mut code = 0u64;
+            for &(symbol, len) in entries {
+                assert!((1..=32).contains(&len), "{name}");
+                // The code, then ones: a longer code must not be taken for it.
+                let word = code as u32 | (u32::MAX >> 1 >> (len - 1));
+                let bytes = word.to_be_bytes();
+                let mut b = Bits {
+                    data: &bytes,
+                    pos: 0,
+                    end: 32,
+                };
+                assert_eq!(vlc.read(&mut b), symbol, "{name}: code {code:#x}/{len}");
+                assert_eq!(
+                    b.consumed(),
+                    usize::from(len),
+                    "{name}: code {code:#x}/{len}"
+                );
+                code += 1 << (32 - len);
+            }
+            assert_eq!(code, 1 << 32, "{name}");
+        }
+        let pairs = |t: &[(u16, u8)], offset: i32| -> Vec<(i32, u8)> {
+            t.iter().map(|&(s, l)| (s as i32 + offset, l)).collect()
+        };
+        let split = |syms: &[u16], lens: &[u8], offset: i32| -> Vec<(i32, u8)> {
+            syms.iter()
+                .zip(lens)
+                .map(|(&s, &l)| (s as i32 + offset, l))
+                .collect()
+        };
+        let codes = codes();
+        check("scale", &codes.scale, &pairs(&SCALE, -60));
+        check("scale_rl", &codes.scale_rl, &pairs(&SCALE_RL, 0));
+        check("coef0", &codes.coef[0], &split(&COEF0_SYMS, &COEF0_LENS, 0));
+        check("coef1", &codes.coef[1], &pairs(&COEF1, 0));
+        check("vec4", &codes.vec4, &split(&VEC4_SYMS, &VEC4_LENS, -1));
+        check("vec2", &codes.vec2, &pairs(&VEC2, -1));
+        check("vec1", &codes.vec1, &pairs(&VEC1, 0));
+        // What the decoder indexes with a symbol is as long as the alphabet.
+        assert!(COEF0_SYMS.iter().all(|&s| usize::from(s) < COEF0_RUN.len()));
+        assert!(COEF1.iter().all(|&(s, _)| usize::from(s) < COEF1_RUN.len()));
+        assert!(
+            SCALE_RL
+                .iter()
+                .all(|&(s, _)| usize::from(s) < SCALE_RL_RUN.len())
+        );
+    }
+
+    #[test]
+    fn band_layout_tiles_every_subframe_size() {
+        for rate in [8_000, 24_000, 32_000, 44_100, 48_000, 96_000] {
+            let d = Decoder::new(2, rate);
+            for i in 0..BLOCK_SIZES {
+                let bands = d.num_sfb[i];
+                let offsets = &d.sfb_offsets[i][..=bands];
+                assert!((1..MAX_BANDS).contains(&bands), "{rate} Hz, size {i}");
+                assert_eq!(offsets[0], 0);
+                assert_eq!(offsets[bands], FRAME_SAMPLES >> i);
+                assert!(
+                    offsets.windows(2).all(|w| w[0] < w[1]),
+                    "{rate} Hz, size {i}"
+                );
+                for x in 0..BLOCK_SIZES {
+                    assert!(
+                        d.sf_offsets[i][x][..bands]
+                            .iter()
+                            .all(|&v| v < d.num_sfb[x])
+                    );
+                }
+                // A size's bands map onto themselves.
+                assert!(d.sf_offsets[i][i][..bands].iter().copied().eq(0..bands));
+            }
+        }
+        assert_eq!(Decoder::new(0, 48_000).channels(), 1);
+        assert_eq!(Decoder::new(6, 48_000).channels(), 2);
+    }
+
+    /// The shortest frame there is: one 512-sample subframe per channel
+    /// with no coefficients.
+    fn silent_frame(channels: usize) -> (Vec<u8>, usize) {
+        // Tiling fixed, no post-processing (stereo), gain 0, no trim; then
+        // the subframe: no fill bits, reserved 0, no channel transform
+        // (stereo: the bit, then "none"), no channel sends coefficients.
+        let body: &[u8] = if channels == 2 {
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+        } else {
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        };
+        let bits = LENGTH_BITS as usize + body.len();
+        let mut data = vec![0u8; bits.div_ceil(8)];
+        data[..2].copy_from_slice(&((bits as u16) << 1).to_be_bytes());
+        for (i, &bit) in body.iter().enumerate() {
+            let pos = LENGTH_BITS as usize + i;
+            data[pos / 8] |= bit << (7 - pos % 8);
+        }
+        (data, bits)
+    }
+
+    #[test]
+    fn decoder_keeps_the_timing_of_silent_and_broken_frames() {
+        for channels in [1, 2] {
+            let mut d = Decoder::new(channels, 48_000);
+            let (data, bits) = silent_frame(channels);
+            let mut out = Vec::new();
+            assert_eq!(d.decode(&data, bits, &mut out), Ok(()));
+            assert_eq!(out, vec![0; FRAME_SAMPLES * channels]);
+            // Cut short, the frame is an error and still a frame of silence.
+            assert!(d.decode(&data[..2], 16, &mut out).is_err());
+            assert!(d.decode(&[], 0, &mut out).is_err());
+            assert!(d.decode(&[0xff; 64], 512, &mut out).is_err());
+            assert_eq!(out, vec![0; 4 * FRAME_SAMPLES * channels]);
+            assert_eq!(d.decode(&data, bits, &mut out), Ok(()));
+            d.flush(&mut out);
+            assert_eq!(
+                out,
+                vec![0; (5 * FRAME_SAMPLES + FRAME_SAMPLES / 2) * channels]
+            );
+        }
+    }
+
+    #[test]
+    fn samples_round_and_saturate() {
+        assert_eq!(to_i16(0.0), 0);
+        assert_eq!(to_i16(1.0), i16::MAX);
+        assert_eq!(to_i16(-1.0), i16::MIN);
+        assert_eq!(to_i16(1e9), i16::MAX);
+        assert_eq!(to_i16(-1e9), i16::MIN);
+        assert_eq!(to_i16(1.5 / 32768.0), 2);
+        assert_eq!(to_i16(-1.5 / 32768.0), -2);
+        assert_eq!(to_i16(f32::NAN), 0);
+        assert_eq!(
+            [log2(0), log2(1), log2(2), log2(511), log2(512)],
+            [0, 0, 1, 8, 9]
+        );
+    }
 }

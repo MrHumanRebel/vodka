@@ -3,10 +3,10 @@ import { getLanguage, t } from './i18n'
 // The native launcher sends these formatted status strings over IPC. Localize
 // known messages for display only; the diagnostic log still receives the original.
 const formattedMessages: readonly [RegExp, string][] = [
+  [/^containers\s+scanning for shaders \(files scanned: (\d+), unique shaders: (\d+), processed: (\d+)\)$/i, '{0} files scanned · {1} shaders found · {2} processed'],
+  [/^This build needs an x86-64-v3 CPU\. Unavailable features: ([A-Z0-9., ]+)\.$/, 'This build needs an x86-64-v3 CPU. Unavailable features: {0}.'],
   [/^Custom, up to (\d+) GB\.$/, 'Custom, up to {0} GB.'],
   [/^Custom and small \(up to (\d+) GB\)\. Shader preparation and the game can crash with 0xC0000005 \/ 0xC0000409 when it runs out\.$/, 'Custom and small (up to {0} GB). Shader preparation and the game can crash with 0xC0000005 / 0xC0000409 when it runs out.'],
-  [/^(.*)\. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler\. LarpCity has a separate AMD build\.$/, '{0}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build.'],
-  [/^(.*)\. VODKA is tuned and tested on NVIDIA only\.$/, '{0}. VODKA is tuned and tested on NVIDIA only.'],
   [/^Version ([\d.]+)\. Older than ([\d.]+): update for DLSS 4 \/ Frame Generation and fewer driver resets\.$/, 'Version {0}. Older than {1}: update for DLSS 4 / Frame Generation and fewer driver resets.'],
   [/^Version ([\d.]+)\.$/, 'Version {0}.'],
   [/^Matches the recommendation for (\d+) GB: (.+)\.$/, 'Matches the recommendation for {0} GB: {1}.'],
@@ -34,14 +34,28 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^SHA-256 mismatch: (.+) does not match a file for (.+)$/, "SHA-256 mismatch: {0} does not match a file for {1}"],
   [/^SHA-256 mismatch for (.+)\. Expected (.+), received (.+)$/, "SHA-256 mismatch for {0}. Expected {1}, received {2}"],
   [/^Select an existing \.(ini|dll) file$/, 'Select an existing .{0} file'],
+  [/^Choose a data folder with a regular saves directory: (.+)$/, 'Choose a data folder with a regular saves directory: {0}'],
+  [/^Unusable save containers: (.+)\. Choose another backup\.$/, 'Unusable save containers: {0}. Choose another backup.'],
+  [/^No story saves in (.+)$/, 'No story saves in {0}'],
+  [/^Cannot replace (.+)\. The active saves must be a regular directory\.$/, 'Cannot replace {0}. The active saves must be a regular directory.'],
   [/^Imported (\d+) save files\./, 'Imported {0} save files.'],
   [/ Your previous VODKA saves were kept in (.+)\.$/, ' Your previous VODKA saves were kept in {0}.'],
 ]
 
 export function backendText(source: string): string {
   if (getLanguage() === 'en') return source
+  const singleKey = /^([A-Za-z0-9_]+) accepts only one key\. Remove extra bindings before saving\.$/.exec(source)
+  if (singleKey) return t('{0}: {1}', singleKey[1], t('Keep only one key for this action.'))
   if (/^Could not read a valid header from .*\. Check the game folder and verify the executable\.$/.test(source)) {
     return t('Check the game folder and verify the executable.')
+  }
+  if (source.endsWith(' · AMD Radeon (Experimental)')) {
+    return source.replace(/AMD Radeon \(Experimental\)$/, () => t('AMD Radeon (Experimental)'))
+  }
+  const download = /^Could not download (.+)\. (HTTP error (\d{3})\.|Certificate verification failed\.|Connection timed out\.|DNS lookup failed\.|Connection failed\.|Network request failed\.)$/.exec(source)
+  if (download) {
+    const reason = download[3] ? t('HTTP error {0}.', download[3]) : t(download[2])
+    return t('Could not download {0}. {1}', download[1], reason)
   }
   let text = t(source)
   for (const [pattern, template] of formattedMessages) {

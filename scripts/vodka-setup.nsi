@@ -8,7 +8,6 @@
 Unicode True
 
 !include "MUI2.nsh"
-!include "FileFunc.nsh"
 
 !ifndef VERSION
   !error "VERSION must be defined (/DVERSION=x.y.z)"
@@ -71,8 +70,10 @@ Section "Install" SecInstall
   ; Write uninstaller and HKCU Add/Remove Programs metadata
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
-  IntFmt $0 "0x%08X" $0
+  ; Size of the files this installer ships, in KB. Measuring $INSTDIR instead
+  ; would walk every runtime, mod and cache the user keeps there, which takes
+  ; minutes on an upgrade and delays the shortcuts and registry entries below.
+  SectionGetSize ${SecInstall} $0
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
@@ -83,7 +84,7 @@ Section "Install" SecInstall
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" "$0"
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
 
   ; Start Menu and Desktop shortcuts (WorkingDirectory = $INSTDIR)
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
@@ -104,6 +105,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\shader-replace"
   RMDir "$INSTDIR\scripts"
+  RMDir "$INSTDIR\linux"
   RMDir "$INSTDIR\licenses"
   RMDir "$INSTDIR"
 

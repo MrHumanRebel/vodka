@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -205,6 +206,9 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_DOWN => "\u{2193}",
         0x2D => "Ins",
         0x2E => "Del",
+        0x60..=0x69 => [
+            "Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9",
+        ][usize::from(virtual_key - 0x60)],
         0x70 => "F1",
         0x71 => "F2",
         0x72 => "F3",
@@ -253,6 +257,115 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
+}
+
+// Keep controller pictures and menu bindings independent of gameplay. The
+// title caches icons, so swap the *keyboard child* of a live icon, never the
+// icon class itself. One nibble per physical pad source holds the inverse
+// mapping into the movie's prebuilt labels. Zero selects the usual key cap.
+static DRIVING_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+static KEY_CAPS: AtomicU64 = AtomicU64::new(0);
+// Title icon numbers in 0x3000..0x300f source order.
+const PAD_ICONS: [u32; 16] = [4, 7, 5, 6, 33, 31, 30, 32, 34, 35, 16, 36, 37, 25, 39, 38];
+// The nine classic action sources in native_actions::FOOT. The runtime
+// supplies their actual destinations, not a hard-coded layout permutation.
+const FOOT_SOURCES: [u8; 9] = [6, 5, 7, 10, 11, 9, 12, 13, 4];
+// Exit, horn, handbrake, brake, fire, accelerate. Enter and exit use the
+// same Y binding, leaving one nibble value for each button's own driving cap.
+const DRIVE_SOURCES: [u8; 6] = [4, 10, 6, 9, 11, 12];
+/// Exit uses the normal keyboard Y cap. In the driving movie alone, its
+/// unused sprite can therefore carry literal A while A holds the handbrake.
+pub const LITERAL_A_SLOT: PadControl = PadControl::Y;
+const LITERAL_A_ICON: u32 = PAD_ICONS[4];
+const A_ICON: u32 = PAD_ICONS[6];
+const FOOT_LOOK: usize = 3;
+const DRIVE_LOOK: usize = FOOT_LOOK + FOOT_SOURCES.len() - 1;
+const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
+const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - 2 <= 15);
+
+pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
+    let _ = DRIVING_KEYS.set(keys);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyCapLayout(u64);
+
+impl KeyCapLayout {
+    pub fn foot(mut destination: impl FnMut(u8) -> u8) -> Self {
+        Self::inverse(FOOT_SOURCES, FOOT_LOOK, |source| Some(destination(source)), &[])
+    }
+
+    /// The input path supplies each *effective* destination, including
+    /// handbrake suppression on boats and manual stick overrides.
+    pub fn driving(destination: impl FnMut(u8) -> Option<u8>) -> Self {
+        Self::driving_with_literals(destination, &[])
+    }
+
+    /// Use the button's filtered driving keys for otherwise unclaimed destinations.
+    pub fn driving_with_literals(destination: impl FnMut(u8) -> Option<u8>, literal: &[u8]) -> Self {
+        Self::inverse(DRIVE_SOURCES, DRIVE_LOOK, destination, literal)
+    }
+
+    fn inverse<const N: usize>(
+        sources: [u8; N],
+        first_look: usize,
+        mut destination: impl FnMut(u8) -> Option<u8>,
+        literal: &[u8],
+    ) -> Self {
+        let mut result = 0u64;
+        let mut seen = 0u16;
+        for (i, from) in sources.into_iter().enumerate() {
+            let Some(to) = destination(from).filter(|to| *to < 16) else {
+                continue;
+            };
+            let shift = to * 4;
+            // Zero means the original label, including any ambiguous
+            // destination. Codes 1..=15 select looks 3..=17.
+            if seen & (1 << to) != 0 {
+                result &= !(15 << shift);
+            } else {
+                seen |= 1 << to;
+                result |= ((first_look + i - 2) as u64) << shift;
+            }
+        }
+        // An explicit action wins, even when multiple actions share a button
+        // and the inverse deliberately keeps its original label.
+        for &to in literal {
+            if to < 16 && seen & (1 << to) == 0 {
+                result |= ((LITERAL_LOOK - 2) as u64) << (to * 4);
+            }
+        }
+        Self(result)
+    }
+
+    pub fn show(self) {
+        if KEY_CAPS.load(Ordering::Relaxed) != self.0 {
+            KEY_CAPS.store(self.0, Ordering::Relaxed);
+        }
+    }
+
+    fn marker(self, source: u8) -> usize {
+        match (self.0 >> (source * 4)) as usize & 15 {
+            0 => 1,
+            code => code + 2,
+        }
+    }
+
+    /// The original on-foot binding shown for this physical button.
+    pub fn foot_label(self, source: u8) -> Option<u8> {
+        let index = self.marker(source).checked_sub(FOOT_LOOK)?;
+        FOOT_SOURCES.get(index).copied()
+    }
+
+    /// The source of the driving key cap assigned to this physical button.
+    pub fn driving_label(self, source: u8) -> Option<u8> {
+        let marker = self.marker(source);
+        if marker == LITERAL_LOOK {
+            return Some(source);
+        }
+        let index = marker.checked_sub(DRIVE_LOOK)?;
+        DRIVE_SOURCES.get(index).copied()
+    }
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
@@ -545,13 +658,21 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    draw_key_caps(movie, glyph, &input_labels)
+}
+
+fn draw_key_caps(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    labels: &dyn Fn(&[PadControl]) -> Option<Vec<&'static str>>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|&(number, _)| labels(controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -568,7 +689,7 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = controls(*number).and_then(labels) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -614,8 +735,29 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
-/// One empty class per look of [`LOOKS`], for the probe to answer with.
-pub(crate) const LOOK_MARKERS: [&[u8]; 3] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2"];
+/// Three standard looks plus the current on-foot and driving key caps.
+pub(crate) const LOOK_MARKERS: [&[u8]; LITERAL_LOOK + 1] = [
+    b"larp_look.L0", b"larp_look.L1", b"larp_look.L2", b"larp_look.L3", b"larp_look.L4",
+    b"larp_look.L5", b"larp_look.L6", b"larp_look.L7", b"larp_look.L8", b"larp_look.L9",
+    b"larp_look.L10", b"larp_look.L11", b"larp_look.L12", b"larp_look.L13",
+    b"larp_look.L14", b"larp_look.L15", b"larp_look.L16", b"larp_look.L17",
+];
+
+const CAP_PROBE: &[u8] = b"larp_look.Cap";
+const DRIVE_PLATFORM: &[u8] = b"platform_drive";
+
+// One ASCII suffix per input keeps the lookup on the UI thread constant time.
+fn cap_probe(number: u32) -> Option<Vec<u8>> {
+    let source = PAD_ICONS.iter().position(|&icon| icon == number)?;
+    let mut name = CAP_PROBE.to_owned();
+    name.push(b'A' + source as u8);
+    Some(name)
+}
+
+fn cap_number(probe: &[u8]) -> Option<u8> {
+    let [source] = *probe.strip_prefix(CAP_PROBE)? else { return None };
+    (b'A'..=b'P').contains(&source).then(|| source - b'A')
+}
 
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
@@ -641,7 +783,7 @@ pub(crate) struct Exported {
 /// of that icon in each look (`classes`: the class of each look of
 /// [`LOOKS`]) and show the one whose marker the probe answers with, frame
 /// by frame.
-fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
+fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
@@ -657,8 +799,31 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         };
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
-    let base = abc.class_name(LIVE_BASE)?;
-    let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
+    // Most icons retain their original three children. Only the small
+    // group with alternate key caps needs the rest. No glyph work per frame.
+    for (count, base_name) in [(3, LIVE_BASE), (LOOK_MARKERS.len(), &b"larp_live.GameplayIcon"[..])] {
+        if !numbers.iter().any(|(_, classes)| classes.len() == count) {
+            continue;
+        }
+        live_base(abc, numbers, &sprite, &markers[..count], base_name)?;
+    }
+    Some(())
+}
+
+fn live_base(
+    abc: &mut Abc,
+    numbers: &[(u32, Vec<Vec<u8>>)],
+    sprite: &[u32],
+    markers: &[u32],
+    base_name: &[u8],
+) -> Option<()> {
+    let count = markers.len();
+    let base = abc.class_name(base_name)?;
+    let slots: Vec<_> = (0..count)
+        .map(|n| abc.qname(b"", format!("larpLook{n}").as_bytes()))
+        .collect();
+    let probe_slot = abc.qname(b"", b"larpProbe");
+    let current_slot = abc.qname(b"", b"larpCurrent");
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let add_listener = abc.qname(b"", b"addEventListener");
@@ -666,10 +831,9 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     let domain = abc.qname(b"flash.system", b"ApplicationDomain");
     let current_domain = abc.qname(b"", b"currentDomain");
     let get_definition = abc.qname(b"", b"getDefinition");
-    let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation): an instance of each, added as
+    // constructor(looks..., probe): an instance of each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new().getlocal(0).pushscope().getlocal(0).constructsuper(0);
@@ -679,6 +843,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     for &slot in &slots {
         code = code.getlocal(0).getlocal(0).getproperty(slot).callpropvoid(add_child, 1);
     }
+    code = code.getlocal(0).getlocal(count as u8 + 1).setproperty(probe_slot);
     code = code
         .getlocal(0)
         .pushstring(enter_frame)
@@ -693,9 +858,9 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: 3,
+        parameters: count as u32 + 1,
         max_stack: 8,
-        locals: 4,
+        locals: count as u32 + 2,
         code,
     };
     // larpFrame(event): the look picked now is the marker the probe gives;
@@ -706,10 +871,20 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .pushscope()
         .getlex(domain)
         .getproperty(current_domain)
-        .pushstring(probe)
+        .getlocal(0)
+        .getproperty(probe_slot)
         .callproperty(get_definition, 1)
-        .setlocal(2);
-    for look in 1..3 {
+        .setlocal(2)
+        .getlocal(2)
+        .getlocal(0)
+        .getproperty(current_slot)
+        .strictequals();
+    // AVM2 iffalse +1 (relative signed 24-bit offset): skip the one-byte
+    // returnvoid only when the marker has changed. Stable icons do a single
+    // probe and comparison, with no repeated child visibility writes.
+    code.0.extend([0x12, 1, 0, 0]);
+    code = code.returnvoid().getlocal(0).getlocal(2).setproperty(current_slot);
+    for look in 1..count {
         code = code
             .getlocal(0)
             .getproperty(slots[look])
@@ -718,48 +893,69 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
             .strictequals()
             .setproperty(visible);
     }
-    code = code
-        .getlocal(0)
-        .getproperty(slots[0])
-        .getlocal(2)
-        .getlex(markers[1])
-        .strictequals()
-        .not()
-        .getlocal(2)
-        .getlex(markers[2])
-        .strictequals()
-        .not()
-        .bitand()
-        .convert_b()
-        .setproperty(visible)
-        .returnvoid();
+    code = code.getlocal(0).getproperty(slots[0]).pushtrue();
+    for &marker in &markers[1..] {
+        code = code.getlocal(2).getlex(marker).strictequals().not().bitand();
+    }
+    code = code.convert_b().setproperty(visible).returnvoid();
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
         locals: 3,
         code,
     };
-    abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
+    let mut members = slots;
+    members.extend([probe_slot, current_slot]);
+    abc.class(base, sprite, constructor, &members, vec![(frame, on_frame)])?;
 
-    let mut live_ancestry = sprite;
+    let mut live_ancestry = sprite.to_vec();
     live_ancestry.push(base);
     for (number, classes) in numbers {
+        if classes.len() != count {
+            continue;
+        }
         let name = abc.class_name(&icon_class(LIVE_PLATFORM, *number))?;
         let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
         for class in classes {
             let class = abc.class_name(class)?;
             code = code.getlex(class);
         }
-        code = code.constructsuper(3).returnvoid();
+        let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
+        code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
         let constructor = Body {
             parameters: 0,
-            max_stack: 4,
+            max_stack: count as u32 + 2,
             locals: 1,
             code,
         };
         abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
     }
     Some(())
+}
+
+fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, driving_icons: u64) {
+    let keyboard = alternate_platform(Some(Style::KeyCaps));
+    for source in FOOT_SOURCES {
+        let icon = PAD_ICONS[usize::from(source)];
+        let shown = if key_icons & (1 << icon) != 0 { icon } else { number };
+        classes.push(icon_class(keyboard, shown));
+    }
+    // Exit already has the last on-foot look (Y).
+    let driving = |icon| {
+        if driving_icons & (1u64 << icon) != 0 {
+            icon_class(DRIVE_PLATFORM, icon)
+        } else {
+            icon_class(keyboard, number)
+        }
+    };
+    for &source in &DRIVE_SOURCES[1..] {
+        classes.push(driving(PAD_ICONS[usize::from(source)]));
+    }
+    classes.push(match number {
+        A_ICON => driving(LITERAL_A_ICON),
+        LITERAL_A_ICON => icon_class(keyboard, number),
+        _ => driving(number),
+    });
 }
 
 /// `base` (an icon movie, as the title's or redrawn) with a copy of each
@@ -775,6 +971,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
 pub(crate) fn with_alternates(
     base: &[u8],
     looks: &[(Option<Style>, &[u8])],
+    driving: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
     let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
     let read: Vec<(Option<Style>, Icons)> = looks
@@ -807,6 +1004,36 @@ pub(crate) fn with_alternates(
     if copies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
+    let driving = driving.and_then(|bytes| read_icons(bytes).ok());
+    let mut driving_icons = 0u64;
+    if let Some(icons) = &driving {
+        for (sprite, name) in icons.movie.classes().ok_or(Refusal::Unreadable)? {
+            let Some(number) = name.strip_prefix(ICON_CLASS).and_then(|_| icon_number(name)) else {
+                continue;
+            };
+            if !matches!(number, 16 | 30..=32 | LITERAL_A_ICON | 35..=37)
+                || driving_icons & (1 << number) != 0
+            {
+                continue;
+            }
+            let Some((_, shapes)) = icons.icons.iter().find(|&&(n, _)| n == number) else {
+                continue;
+            };
+            // A missing key or glyph leaves the original Y picture in this
+            // slot. Only copy it for A when the cap was actually drawn.
+            if number == LITERAL_A_ICON {
+                let Some((_, original)) = read.iter().find(|(style, _)| style.is_none()) else {
+                    continue;
+                };
+                if shapes.iter().all(|&id| icons.movie.shape_look(id) == original.movie.shape_look(id)) {
+                    continue;
+                }
+            }
+            let class = icon_class(DRIVE_PLATFORM, number);
+            copies.push(gfx::SpriteCopy { from: &icons.movie, sprite, class });
+            driving_icons |= 1 << number;
+        }
+    }
     let mut abc = Abc::new();
     for copy in &copies {
         abc.sprite_asset(&copy.class).ok_or(Refusal::Unreadable)?;
@@ -814,7 +1041,9 @@ pub(crate) fn with_alternates(
     // A live class for each icon some look has; a look without it shows the
     // first look that has it.
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let live: Vec<(u32, [Vec<u8>; 3])> = (0..u64::BITS)
+    let key_icons = exported.iter().find(|look| look.style == Some(Style::KeyCaps))
+        .map_or(0, |look| look.numbers);
+    let live: Vec<_> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
             let first = exported
@@ -827,7 +1056,11 @@ pub(crate) fn with_alternates(
                     .any(|look| look.style == style && look.numbers & (1 << number) != 0);
                 icon_class(alternate_platform(if has { style } else { first }), number)
             };
-            (number, LOOKS.map(class))
+            let mut classes = LOOKS.map(class).to_vec();
+            if key_icons & (1 << number) != 0 && PAD_ICONS.contains(&number) {
+                add_gameplay_caps(&mut classes, number, key_icons, driving_icons);
+            }
+            (number, classes)
         })
         .collect();
     live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
@@ -984,6 +1217,45 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    #[test]
+    fn gameplay_caps_follow_confirmed_bindings_and_leave_other_icons_alone() {
+        use super::{KeyCapLayout, cap_number, cap_probe};
+        let foot = KeyCapLayout::foot(|source| match source {
+            6 => 10, 7 => 6, 10 => 5, 5 => 7, 11 => 12, 12 => 11, 9 => 8,
+            other => other,
+        });
+        for (to, from) in [(10, 6), (6, 7), (5, 10), (7, 5), (12, 11), (11, 12), (8, 9), (4, 4), (13, 13)] {
+            assert_eq!(foot.foot_label(to), Some(from));
+            assert_eq!(foot.driving_label(to), (from == 4).then_some(4)); // shared enter/exit
+        }
+        assert_eq!(foot.marker(9), 1);
+        let collision = KeyCapLayout::foot(|_| 6);
+        assert_eq!(collision.marker(6), 1);
+        let last = KeyCapLayout::driving(|from| (from == 4).then_some(15));
+        assert_eq!(last.driving_label(15), Some(4));
+        assert_eq!(last.marker(15), foot.marker(4));
+        for (source, icon) in super::PAD_ICONS.into_iter().enumerate() {
+            assert_eq!(cap_number(&cap_probe(icon).unwrap()), Some(source as u8));
+            assert_eq!(KeyCapLayout::default().marker(source as u8), 1);
+        }
+        assert_eq!(cap_number(b"larp_look.CapQ"), None);
+        assert_eq!(cap_number(b"larp_look.Capx0"), None);
+        assert_eq!(cap_number(b"larp_look.Cap"), None);
+        let car = KeyCapLayout::driving_with_literals(Some, &[7, 5]);
+        assert_eq!(car.marker(7), super::LOOK_MARKERS.len() - 1);
+        assert_eq!(car.driving_label(7), Some(7));
+        assert_eq!(car.driving_label(5), Some(5));
+        for source in super::DRIVE_SOURCES {
+            assert_eq!(car.driving_label(source), Some(source));
+        }
+        let boat = KeyCapLayout::driving(|source| (source != 6).then_some(source));
+        assert_eq!(boat.marker(6), 1, "no land handbrake on boats");
+        assert_eq!(boat.driving_label(10), Some(10));
+        let ambiguous = KeyCapLayout::driving_with_literals(|_| Some(7), &[7]);
+        assert_eq!(ambiguous.marker(7), 1);
+        assert_eq!(key_label(0x62), Some("Num2"));
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -1451,6 +1723,74 @@ mod tests {
     }
 
     #[test]
+    fn live_a_and_x_select_separate_literal_and_handbrake_sprites() {
+        use super::{KeyCapLayout, LITERAL_A_SLOT, Style, cap_number, cap_probe, draw_key_caps, labels_for};
+        use larp_formats::gfx::Movie;
+
+        let own = super::playstation::tests::title_like();
+        let normal = [
+            (PadControl::A, vec![0x10, VK_RETURN]),
+            (PadControl::X, vec![0x20, b'X']),
+            (PadControl::Y, vec![b'F']),
+        ];
+        let keys = draw_key_caps(&own, &square, &|c| labels_for(Some(&normal), c)).unwrap();
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        let bindings = [
+            (PadControl::A, vec![0x20]),
+            (PadControl::X, vec![b'X']),
+            (LITERAL_A_SLOT, vec![VK_RETURN]),
+        ];
+        let draw = |glyph: &dyn Fn(char) -> Option<Glyph>| {
+            let driving = draw_key_caps(&own, glyph, &|c| labels_for(Some(&bindings), c)).unwrap();
+            super::with_alternates(&keys, &looks, Some(&driving)).unwrap().0
+        };
+        let combined = draw(&square);
+        let movie = Movie::parse(&combined).unwrap();
+        let classes = movie.classes().unwrap();
+        let sprites = movie.sprites().unwrap();
+        let driving_icons = classes.iter().filter(|(_, name)| name.starts_with(super::DRIVE_PLATFORM))
+            .fold(0u64, |bits, (_, name)| bits | (1 << icon_number(name).unwrap()));
+        let selected = |layout: KeyCapLayout, number| {
+            let source = cap_number(&cap_probe(number).unwrap()).unwrap();
+            let mut names = super::LOOKS
+                .map(|style| super::icon_class(super::alternate_platform(style), number))
+                .to_vec();
+            super::add_gameplay_caps(&mut names, number, u64::MAX, driving_icons);
+            let name = &names[layout.marker(source)];
+            let &(id, _) = classes.iter().find(|(_, class)| *class == name.as_slice()).unwrap();
+            let sprite = sprites.iter().find(|s| s.id == id).unwrap();
+            let front = super::still_shapes(sprite).unwrap()[1];
+            (name.clone(), movie.shape_look(front).unwrap())
+        };
+        let moved = KeyCapLayout::driving_with_literals(
+            |from| Some(if from == 6 { 7 } else { from }), &[6, 7],
+        );
+        let land = KeyCapLayout::driving_with_literals(Some, &[6, 7]);
+        let normal = KeyCapLayout::default();
+        let (literal, enter) = selected(moved, 30);
+        assert_eq!(literal, super::icon_class(super::DRIVE_PLATFORM, 33));
+        // The title draws its hold indicator separately. The same X icon
+        // switches from Space to X while riding, unless handbrake owns X.
+        let (riding_x, x_label) = selected(land, 32);
+        assert_eq!(riding_x, super::icon_class(super::DRIVE_PLATFORM, 32));
+        assert_eq!(x_label.high.y - x_label.low.y, super::TALLEST_ROW_TWIPS as i32);
+        assert_ne!(x_label, selected(normal, 32).1);
+        assert_eq!(selected(normal, 32).1, selected(land, 30).1);
+        assert_eq!(selected(moved, 32), selected(land, 30));
+        assert_eq!(selected(land, 30).0, super::icon_class(super::DRIVE_PLATFORM, 30));
+        let collision = KeyCapLayout::driving_with_literals(|_| Some(6), &[6]);
+        assert_eq!(selected(collision, 30), selected(normal, 30));
+        assert_eq!(selected(moved, 33), selected(normal, 33));
+        assert_ne!(enter, selected(normal, 30).1);
+        assert_ne!(enter, selected(moved, 32).1);
+        // The one square Enter glyph fills the row height. Shift and Space are wider.
+        assert_eq!(enter.high.y - enter.low.y, super::TALLEST_ROW_TWIPS as i32);
+        let missing = draw(&|ch| if ch == '\u{21B5}' { None } else { square(ch) });
+        let missing = Movie::parse(&missing).unwrap();
+        assert!(!missing.classes().unwrap().iter().any(|(_, name)| *name == literal.as_slice()));
+    }
+
+    #[test]
     fn the_served_icon_movie_exports_every_look_under_its_own_classes() {
         use larp_formats::gfx::{Change, Movie};
 
@@ -1461,12 +1801,17 @@ mod tests {
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
-        let (combined, exported) = with_alternates(&keys, &looks).unwrap();
+        let (combined, exported) = with_alternates(&keys, &looks, Some(&keys)).unwrap();
 
         let movie = Movie::parse(&combined).expect("a whole movie, its length in its header");
         let classes = movie.classes().unwrap();
         let sprites = movie.sprites().unwrap();
         let counts = movie.shape_counts();
+        for icon in [16, 30, 31, 32, 35, 36, 37] {
+            let drive = super::icon_class(super::DRIVE_PLATFORM, icon);
+            let available = exported[1].numbers & (1 << icon) != 0;
+            assert_eq!(classes.iter().any(|(_, class)| *class == drive.as_slice()), available);
+        }
         for look in &exported {
             assert!(look.numbers.count_ones() >= 20, "{look:?}");
             for number in (0..u64::BITS).filter(|n| look.numbers & (1 << n) != 0) {

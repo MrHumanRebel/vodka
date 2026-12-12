@@ -165,3 +165,31 @@ fn an_scc_join_around_a_group_barrier_in_several_waves_is_refused_not_widened() 
         }
     }
 }
+
+/// Both constant-cost passes need the full tile on Wave32. Only the screen-space
+/// trace has the guarded read of LDS[0] (VODKA #468).
+#[test]
+fn local_shadow_tiles_use_wave_wide_with_the_trace_lds_guard() {
+    use super::by_hash::Rule;
+    let whole: &[(u64, Rule)] = include!("by_hash/whole.rs");
+    let idle: &[u64] = include!("by_hash/idle_lds_reads.rs");
+    for (hash, guard) in [(0x2620_6188_6907_2a85, false), (0xeb9a_057a_81d1_8c42, true)] {
+        let rule = whole.iter().find(|e| e.0 == hash).map(|e| e.1);
+        assert_eq!(rule, Some(Rule::WaveWide), "{hash:016x}");
+        assert_eq!(idle.contains(&hash), guard, "{hash:016x}");
+    }
+}
+
+#[test]
+fn reflection_prepasses_keep_wave_exchange_and_guard_idle_reads() {
+    use super::by_hash::Rule;
+    let whole: &[(u64, Rule)] = include!("by_hash/whole.rs");
+    let idle: &[u64] = include!("by_hash/idle_lds_reads.rs");
+    for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b] {
+        let matches: Vec<_> = whole.iter().filter(|e| e.0 == hash).map(|e| e.1).collect();
+        assert_eq!(matches, [Rule::WaveWide]);
+    }
+    for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b, 0x3499_2f2b_65a7_89a5, 0x6735_3810_417f_6c19] {
+        assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1);
+    }
+}

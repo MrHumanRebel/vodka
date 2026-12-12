@@ -229,7 +229,7 @@ struct Files {
     index_end: u64,
 }
 
-fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
+pub(super) fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
         match file.seek_read(out, at)? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
@@ -491,6 +491,10 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    pub(super) fn basename(&self) -> Option<&str> {
+        self.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();

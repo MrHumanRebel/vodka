@@ -1,3 +1,8 @@
+import { runtimePlan, vendor } from './runtimePlan'
+import { updateFrameMetrics } from './frameMetrics'
+import { renderMods, type ModChange, type ModList } from './mods'
+import { ShaderStats } from './shaderStats'
+import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -11,16 +16,20 @@ import {
   advancedGroups,
   advancedOverrideFields,
   autoCenterOptions,
+  automaticSwitchOptions,
+  titleSwitchOff,
   friendlyDescriptions,
   gameTabLaunchFields,
   dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
+  fovSlider, fovSetting,
   icons,
   isBinarySwitchDef,
   keybindGroups,
   launchFields,
   pathFields,
+  pathsReady,
   postfxFields,
   worldFields,
   promptStyleOptions,
@@ -71,7 +80,6 @@ import type {
   SaveSource,
   SetupCheck,
   SettingsTab,
-  ShaderStats,
   SprintMode,
   StoredLogLine,
   Tab,
@@ -80,6 +88,7 @@ import type {
   Values,
 } from './types'
 import { backendText } from './backend-text'
+import { esc, navigationIndex, renderChoices, renderSwitch } from './ui'
 import './theme.css'
 import './style.css'
 import './shell.css'
@@ -88,6 +97,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
   { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
+  { id: 'Mods', label: 'Mods', icon: icons.mods },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
   { id: 'Console', label: 'Console', icon: icons.console },
 ]
@@ -140,12 +150,16 @@ let runtimeProgress: RuntimeProgress | undefined
 let updateInfo: UpdateInfo | undefined
 let updateChecking = false
 let updateInstalling = false
+let updateRevision = 0
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
 let settingsRequest = 0
+type CacheEdit = { value: string; saved?: Promise<boolean> }
+let cacheEdit: CacheEdit | undefined
+let cacheWrite: { value: string; done: Promise<void> } | undefined
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<void> = Promise.resolve()
 let pendingSettingWrites: Values = {}
@@ -161,6 +175,7 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   cacheDir: { state: 'missing', detail: 'Checking…' },
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
+  modsDir: { state: 'optional', detail: 'Optional' },
 }
 type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
@@ -173,19 +188,23 @@ let untestedOpen = false
 let paletteOpen = false
 let tokensOpen = false
 let colorSaveTimer: number | undefined
-let copyFeedbackTimer: number | undefined
+const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
 let bindingsState: Bindings | undefined
 let bindingsPath = ''
 let bindingsExists = false
 let bindingsLoading = false
 let bindingsError: string | undefined
 let bindingsSaveTimer: number | undefined
+let bindingsRevision = 0
+let bindingsQueue: Promise<void> = Promise.resolve()
+let lastSaveFailure: { error: unknown } | undefined
+let capturedButton: number | null = null
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
-let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
-let shaderPipelineSum = 0
+let shaderStats = new ShaderStats()
+let shaderResult: { interrupted: boolean } | undefined
 
 /* ============================================================================
  * Utilities
@@ -193,16 +212,6 @@ let shaderPipelineSum = 0
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null
-}
-
-function esc(value: unknown): string {
-  return String(value ?? '').replace(/[&<>"']/g, ch => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[ch]!)
 }
 
 function tx(source: string, ...args: (string | number)[]): string {
@@ -248,17 +257,25 @@ function compactGpuName(gpu: string | null | undefined): string {
 }
 
 function isNvidiaGpu(): boolean {
-  return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
+  return vendor(hardware) === 'nvidia'
 }
 
 function isIntelGpu(): boolean {
-  return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
+  return vendor(hardware) === 'intel'
+}
+
+function selectedRuntimes() {
+  return runtimePlan(packages, hardware, {
+    upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
+    generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
+    int8: config.launch.dlssInt8 !== 'off', unlocker: config.launch.useMfgUnlocker,
+  })
 }
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr'
+  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
   if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
   const reason = fsrOnly2x
     ? 'FSR Frame Generation supports 2× only.'
@@ -270,6 +287,75 @@ function frameGenerationOptions(): SegmentedOption[] {
 
 function larpRootDir(): string {
   return config.paths.larpExe.replace(/[\\/][^\\/]+$/, '')
+}
+
+let mods: ModList | undefined
+let modsBusy = false
+let modsRequest = 0
+
+function modsLocked(): boolean {
+  return modsBusy || isBusyProcess() || stopping || runtimeBusy || updateInstalling
+}
+
+async function refreshMods(): Promise<void> {
+  const id = ++modsRequest
+  const root = config.paths.larpExe
+  const extra = config.paths.modsDir
+  try {
+    const next = await invoke<ModList>('list_mods', { config })
+    if (id !== modsRequest || root !== config.paths.larpExe || extra !== config.paths.modsDir) return
+    mods = next
+    if (tab === 'Mods') renderPane()
+  } catch (error) {
+    if (id === modsRequest && tab === 'Mods') setNotice(error, true)
+  }
+}
+
+async function changeMods(action: () => Promise<unknown>): Promise<void> {
+  if (modsLocked()) { renderPane(); return }
+  modsBusy = true
+  ++modsRequest
+  const focusId = document.activeElement?.id
+  if (tab === 'Mods') renderPane()
+  try {
+    await action()
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    modsBusy = false
+    await refreshMods()
+    if (tab === 'Mods' && focusId && document.activeElement === document.body) el(focusId)?.focus({ preventScroll: true })
+  }
+}
+
+async function setMod(change: ModChange, enabled: boolean): Promise<void> {
+  switch (change.kind) {
+    case 'native': {
+      const previous = config.launch.disableNativeMods
+      config.launch.disableNativeMods = !enabled
+      try { await saveConfig('Native mods') }
+      catch (error) { config.launch.disableNativeMods = previous; throw error }
+      break
+    }
+    case 'file':
+      await invoke('toggle_mod', { config, path: change.path, enabled })
+      break
+    case 'vise':
+      await invoke('toggle_vise', { config, enabled })
+      break
+    case 'plugin':
+    case 'script':
+      await invoke('toggle_vise_item', { config, kind: change.kind, name: change.name, enabled })
+  }
+}
+
+async function chooseModFolder(clear: boolean): Promise<void> {
+  const old = config.paths.modsDir
+  const selected = clear ? '' : await open({ directory: true, multiple: false, defaultPath: old || undefined })
+  if (typeof selected !== 'string') return
+  config.paths.modsDir = selected ? await invoke<string>('check_mods_dir', { config, path: selected }) : ''
+  try { await saveConfig('Extra mods folder') }
+  catch (error) { config.paths.modsDir = old; throw error }
 }
 
 function isBusyProcess(): boolean {
@@ -307,7 +393,7 @@ function dlssFgStackState(): {
   }
   const ok = (id: string) => {
     const p = packages.find(pkg => pkg.id === id)
-    return !!p && p.status !== 'Missing'
+    return p?.status === 'Verified'
   }
   const dlssReady = ok('dlss')
   const streamlineReady = ok('streamline')
@@ -321,11 +407,17 @@ function dlssFgStackState(): {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+  if (config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
+    return { disabled: true }
+  }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+    return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
+  }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
   }
@@ -358,18 +450,38 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
  * ============================================================================ */
 
 function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): void {
+  const primary = actions?.[0]?.action
+  const recovery = primary === 'notice-open-runtimes' || primary === 'notice-pick-game'
+  // Keep a repeated status from replacing a focused button or scrolling again.
+  if (recovery && notice?.actions?.[0]?.action === primary && notice.text === text) return
   notice = text === undefined || text === '' ? undefined : { text: String(text), error, actions }
   renderNotice()
+  if (recovery) el('notice')?.scrollIntoView({ block: 'nearest' })
 }
 
-function refineFailureNotice(raw: string): { text: string; actions: NoticeAction[] } {
+function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { text: string; actions: NoticeAction[] } {
+  // Keep native crash details in the console. Only the current child's diagnosis
+  // can offer a startup action, never an HRESULT quoted in another message.
+  const logs = { label: 'Open Logs Folder', action: 'open-logs' }
+  if (startupError === 'agility') {
+    return {
+      text: 'Direct3D 12 failed to start (0x887E0003). Check the Agility SDK and install or repair it if needed.',
+      actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],
+    }
+  }
+  if (startupError === 'gameBuild') {
+    return {
+      text: 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
+      actions: [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs],
+    }
+  }
   // Refine the backend's diagnosis, never a code embedded in a panic or quoted game output.
   // In particular, 0xC0000409 alone says nothing about VRAM (#216).
   const isPagefileOom = /^Windows ran out of virtual memory \/ pagefile/i.test(raw)
   const gpuCode = /^GPU (?:failure|Driver Reset \/ Device Removed) \(0x(887a000[567])\)/i.exec(raw)?.[1]
   const isVramOom = /^Out of VRAM\b/i.test(raw)
   if (/internal VODKA error|0xc0000409/i.test(raw) && !isVramOom) {
-    return { text: raw, actions: [{ label: 'Open Logs Folder', action: 'open-logs' }] }
+    return { text: raw, actions: [logs] }
   }
   const missingFixes = setupChecks.filter(isBulkSetupFix)
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
@@ -492,16 +604,27 @@ function updateSyncPill(): void {
   pill.title = t('Changes save automatically')
 }
 
-function saveConfig(flashLabel?: string): Promise<void> {
+function reportSaveFailure(error: unknown): void {
+  lastSaveFailure = { error }
+  setNotice(error, true)
+}
+
+function saveConfig(flashLabel?: string, cacheDir?: string): Promise<void> {
   const snapshot = structuredClone(config)
   savingCount++
   updateSyncPill()
-  const write = configQueue.then(() => invoke<void>('save_config', { config: snapshot }))
+  const write = configQueue.then(async () => {
+    // A previous cache edit may still be saving when this snapshot is taken.
+    // Keep the shared path at its last successful value across unrelated writes.
+    snapshot.paths.cacheDir = cacheDir ?? config.paths.cacheDir
+    await invoke<void>('save_config', { config: snapshot })
+    if (cacheDir !== undefined) config.paths.cacheDir = cacheDir
+  })
   configQueue = write
     .then(() => {
       if (flashLabel) flashSaved(t('Saved · {0}', t(flashLabel)))
     })
-    .catch(error => setNotice(error, true))
+    .catch(reportSaveFailure)
     .finally(() => {
       savingCount = Math.max(0, savingCount - 1)
       updateSyncPill()
@@ -518,24 +641,25 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   pendingSettingWrites = {}
 
   if (!config.paths.dataDir) {
-    setNotice(t('Configure Data Directory in Settings → Game & Paths to save settings.ini.'), true)
+    reportSaveFailure(t('Configure Data Directory in Settings → Game & Paths to save settings.ini.'))
     return Promise.resolve()
   }
 
   savingCount++
-  settingsRequest++
+  const request = ++settingsRequest
   updateSyncPill()
   const dataDir = config.paths.dataDir
   const write = settingsQueue.then(() => invoke<Values>('save_settings', { dataDir, changes: batch }))
   let failed = false
   settingsQueue = write
     .then(result => {
+      if (request !== settingsRequest) return
       values = result
       if (flashLabel) flashSaved(t('Saved · {0}', t(flashLabel)))
     })
     .catch(error => {
       failed = true
-      setNotice(error, true)
+      reportSaveFailure(error)
     })
     .finally(() => {
       savingCount = Math.max(0, savingCount - 1)
@@ -546,6 +670,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
 }
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
+  settingsRequest++ // Invalidate older reads and writes even while this edit is debounced.
   if (nextValue === 'default') delete values[key]
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
@@ -577,6 +702,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
 function scheduleColorSave(): void {
   window.clearTimeout(colorSaveTimer)
   colorSaveTimer = window.setTimeout(() => {
+    colorSaveTimer = undefined
     void saveConfig().catch(() => undefined)
   }, 220)
 }
@@ -588,66 +714,19 @@ function scheduleColorSave(): void {
 function resetLiveMetrics(kind: ProcessKind): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   if (kind === 'shaders') {
-    shaderStats = { translated: null, total: null, cached: null, pipelines: null }
-    shaderPipelineSum = 0
+    shaderStats = new ShaderStats()
+    shaderResult = undefined
   }
 }
 
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
-  if (process?.active && process.kind === 'play') {
-    const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
-    if (fpsMatch) {
-      const fps = Number.parseFloat(fpsMatch[1])
-      if (Number.isFinite(fps)) telemetry.fps = fps
-      if (fpsMatch[2]) {
-        const ms = Number.parseFloat(fpsMatch[2])
-        if (Number.isFinite(ms)) telemetry.frameMs = ms
-      }
-      updateHeroLiveReadout()
-      updateTopbarLiveChip()
-    }
+  if (process?.active && process.kind === 'play' && updateFrameMetrics(telemetry, text)) {
+    updateHeroLiveReadout()
+    updateTopbarLiveChip()
   }
+  if (process?.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
 
-  if (process?.active && process.kind === 'shaders') {
-    let changed = false
-    const prog = text.match(/PROGRESS\s+(\d+)\/(\d+)/i)
-    if (prog) {
-      shaderStats.translated = Number.parseInt(prog[1], 10)
-      shaderStats.total = Number.parseInt(prog[2], 10)
-      changed = true
-    }
-    const progs = text.match(/programs\s+(\d+)\s+translated\s+of\s+(\d+)/i)
-    if (progs) {
-      shaderStats.translated = Number.parseInt(progs[1], 10)
-      shaderStats.total = Number.parseInt(progs[2], 10)
-      changed = true
-    }
-    const cachedKv = text.match(/(?:cached|cache\s*hits?)[=:\s]+(\d+)/i)
-    if (cachedKv) {
-      shaderStats.cached = Number.parseInt(cachedKv[1], 10)
-      changed = true
-    } else {
-      const dups = text.match(/containers\s+\d+\s+\((\d+)\s+duplicates?\s+skipped\)/i)
-      if (dups) {
-        shaderStats.cached = Number.parseInt(dups[1], 10)
-        changed = true
-      }
-    }
-    const pipeKv = text.match(/pipelines[=:\s]+(\d+)/i)
-    if (pipeKv) {
-      shaderStats.pipelines = Number.parseInt(pipeKv[1], 10)
-      changed = true
-    } else {
-      const dxilPipe = text.match(/(\d+)\s+pipelines\b/i)
-      if (dxilPipe) {
-        shaderPipelineSum += Number.parseInt(dxilPipe[1], 10)
-        shaderStats.pipelines = shaderPipelineSum
-        changed = true
-      }
-    }
-    if (changed) updateShaderDrawer()
-  }
 }
 
 /* ============================================================================
@@ -673,10 +752,12 @@ function getTopbarSubtitle(): string {
       return t('Check your PC for common problems.')
     case 'Settings':
       return t('Saves automatically. Restart the game to apply changes.')
+    case 'Mods':
+      return t('Changes apply the next time you play.')
     case 'Runtimes': {
-      const verified = packages.filter(p => p.status === 'Verified').length
+      const { verified, recommended } = selectedRuntimes()
       return runtimesChecked
-        ? t('{0} / {1} verified · SHA-256', verified, packages.length)
+        ? t('{0} / {1} verified · SHA-256', verified, recommended.length)
         : t('Signed runtimes & MFG-Unlocker')
     }
     case 'Console':
@@ -733,7 +814,7 @@ function updatePaletteTrigger(): void {
 }
 
 function updateChrome(): void {
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.rail-nav [role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === tab
     btn.setAttribute('aria-selected', String(selected))
     btn.tabIndex = selected ? 0 : -1
@@ -741,7 +822,7 @@ function updateChrome(): void {
 
   const runtimesBadge = el('nav-badge-runtimes')
   if (runtimesBadge) {
-    const missing = packages.filter(p => p.status !== 'Verified').length
+    const missing = selectedRuntimes().pending.length
     if (!runtimesChecked || packages.length === 0 || missing === 0) {
       runtimesBadge.hidden = true
     } else {
@@ -824,7 +905,12 @@ function updateChrome(): void {
   drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    const kind = btn.dataset.process as ProcessKind
+    const valid = pathsReady(kind, pathStates)
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !valid
+    if (kind === 'shaders') {
+      btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
+    }
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
@@ -852,20 +938,20 @@ function renderSegmentedHtml(
   disabled = false,
 ): string {
   const label = kind === 'setting' ? definitions.get(key)?.label : launchFields.find(f => f.key === key)?.label
-  return `<div class="segmented" role="radiogroup" aria-label="${tx(label ?? key)}">${options
-    .map(opt => {
-      const pressed = opt.matches ? opt.matches.includes(current) : current === opt.value
-      const isDisabled = disabled || Boolean(opt.disabled)
-      const titleAttr = opt.title ? ` title="${tx(opt.title)}"` : ''
-      return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${titleAttr}${isDisabled ? ' disabled' : ''}>${esc(t(opt.label))}</button>`
-    })
-    .join('')}</div>`
+  if (!isNvidiaGpu() && (key === 'upscaler' || key === 'frame_generator')) {
+    options = options.filter(option => option.value !== 'dlss')
+    if (current === 'dlss') current = 'default'
+  }
+  return renderChoices(kind, key, label ?? key, current, options, disabled)
 }
 
 function formatSliderReadout(
   key: string,
   val: string,
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
+  if (key === 'first_person_fov') {
+    return fovSlider(definitions.get(key)?.choices ?? [], val, t('Default'))
+  }
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
     if (val === 'default') return { text: t('Auto (0.2)'), isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
@@ -913,7 +999,7 @@ function renderResolutionSelectHtml(id: string): string {
   ]
   return `
     <div class="select-wrap">
-      <select id="${id}" class="select-native" data-option="resolution">
+      <select id="${id}" class="select-native" aria-label="${tx('Resolution')}" data-option="resolution">
         ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${tx(l)}</option>`).join('')}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
@@ -952,7 +1038,7 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   })
   return `
     <div class="select-wrap">
-      <select id="${id}" class="select-native" data-setting="upscaler_mode"${disabled ? ' disabled' : ''}>
+      <select id="${id}" class="select-native" aria-label="${tx(def?.label ?? 'Upscaler mode')}" data-setting="upscaler_mode"${disabled ? ' disabled' : ''}>
         ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
@@ -990,6 +1076,12 @@ function updateHeroLiveReadout(): void {
 }
 
 function updateShaderDrawer(): void {
+  const result = el('shader-result')
+  const summary = el('shader-result-text')
+  if (result && summary) {
+    result.hidden = !shaderResult || !!process?.active
+    if (shaderResult) summary.textContent = shaderStats.summary(shaderResult.interrupted, t, getLanguage())
+  }
   const drawer = el('shader-drawer')
   if (!drawer) return
   const show = !!process?.active && process.kind === 'shaders'
@@ -1006,7 +1098,9 @@ function updateShaderDrawer(): void {
   const cElapsed = el('shader-c-elapsed')
   const cancelBtn = el<HTMLButtonElement>('shader-cancel')
 
-  const done = process.done ?? shaderStats.translated
+  const label = el('shader-counter-label')
+  if (label) label.textContent = t(shaderStats.label)
+  const done = process.done ?? shaderStats.done
   const total = process.total ?? shaderStats.total
   const hasDeterminate = done != null && total != null && total > 0
   const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
@@ -1043,7 +1137,8 @@ function renderFirstRunSetup(): string {
   const step1Done = pathStates.gameDir.state === 'ok'
   const step2Done = pathStates.larpExe.state === 'ok'
   const extraIssue =
-    pathStates.dataDir.state !== 'ok'
+    pathStates.dataDir.detail === 'Checking…' ? ''
+    : pathStates.dataDir.state !== 'ok'
       ? t('Data directory: {0}', backendText(pathStates.dataDir.detail))
       : pathStates.cacheDir.state !== 'ok'
         ? t('Cache directory: {0}', backendText(pathStates.cacheDir.detail))
@@ -1060,7 +1155,7 @@ function renderFirstRunSetup(): string {
               step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? backendText(pathStates.gameDir.detail) : t('Folder containing game_scarlett_master.exe'),
             )}</small>
           </div>
-          <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
+          <button type="button" id="choose-game" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
             ${icons.folder}<span>${step1Done ? t('Change') : t('Choose Folder')}</span>
           </button>
         </li>
@@ -1072,7 +1167,7 @@ function renderFirstRunSetup(): string {
               step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? backendText(pathStates.larpExe.detail) : t('Found automatically when placed beside the launcher'),
             )}</small>
           </div>
-          <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
+          <button type="button" id="choose-core" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
             ${icons.folder}<span>${step2Done ? t('Change') : t('Browse')}</span>
           </button>
         </li>
@@ -1082,10 +1177,14 @@ function renderFirstRunSetup(): string {
           ? `<div class="setup-extra-issue">
               <span class="dot warn"></span>
               <span>${esc(extraIssue)}</span>
-              <button type="button" class="link-btn" data-jump-settings="game">${tx('Fix in Game & Paths')}</button>
+              <button type="button" class="link-btn" data-jump-settings="game"
+                data-focus-path="${pathStates.dataDir.state !== 'ok' ? 'dataDir' : 'cacheDir'}">${tx('Fix in Game & Paths')}</button>
             </div>`
           : ''
       }
+      <button type="button" class="link-btn review-pc" id="review-pc" data-tab="Setup">
+        ${icons.setup}<span>${tx('Review PC recommendations')}</span>
+      </button>
     </section>`
 }
 
@@ -1122,10 +1221,7 @@ function renderMfgBannerOnPlay(): string {
               ? `<button type="button" class="btn sm" data-action="apply-best-preset">${tx('Enable DLSS FG 2×')}</button>`
               : ''
           }
-          <label class="switch" title="${tx('Toggle built-in MFG-Unlocker')}">
-            <input type="checkbox" data-option="useMfgUnlocker"${enabled ? ' checked' : ''}>
-            <span class="switch-track"></span>
-          </label>
+          ${renderSwitch('option', 'useMfgUnlocker', 'Toggle built-in MFG-Unlocker', enabled)}
         </div>
       </div>`
   }
@@ -1185,8 +1281,8 @@ function renderQuickGraphicsInner(): string {
   const row = (label: string, hint: string, control: string): string => `
       <div class="quick-item">
         <div class="quick-copy">
-          <span class="quick-label">${label}</span>
-          <small class="quick-hint">${hint}</small>
+          <span class="quick-label">${esc(label)}</span>
+          <small class="quick-hint">${esc(hint)}</small>
         </div>
         <div class="quick-pair">${control}</div>
       </div>`
@@ -1232,7 +1328,7 @@ function renderQuickGraphicsInner(): string {
 
 function updateQuickGraphics(): void {
   const host = el('quick-graphics-body')
-  if (host) host.innerHTML = renderQuickGraphicsInner()
+  if (host) replaceContent(host, renderQuickGraphicsInner())
   updateChrome()
 }
 
@@ -1241,25 +1337,25 @@ function renderFactsBarInner(): string {
   const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : t('Not set')
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 9
-  const rtOk = runtimesChecked && verifiedCount === totalCount
+  const { verified: verifiedCount, recommended, pending } = selectedRuntimes()
+  const totalCount = recommended.length
+  const rtOk = runtimesChecked && totalCount > 0 && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? t('Checking runtimes…')
     : rtOk
       ? t('{0}/{1} runtimes verified', verifiedCount, totalCount)
-      : t('Missing runtimes: {0}', totalCount - verifiedCount)
+      : pending.some(p => p.mismatched.length) ? t('Repair required') : t('Missing runtimes: {0}', totalCount - verifiedCount)
 
   return `
     <span class="fact-item" title="${esc(hardware?.gpu ?? '')}">
       <span class="dot ok"></span>
       <span>${esc(gpuLine)}</span>
     </span>
-    <button type="button" class="fact-item clickable" data-jump-settings="game" title="${esc(config.paths.gameDir)}">
+    <button type="button" class="fact-item clickable" id="fact-game" data-jump-settings="game" data-focus-path="gameDir" title="${esc(config.paths.gameDir)}">
       ${icons.folder}
       <span>${esc(gameName)}</span>
     </button>
-    <button type="button" class="fact-item clickable" data-tab="Runtimes">
+    <button type="button" class="fact-item clickable" id="fact-runtimes" data-tab="Runtimes">
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
       <span>${esc(rtLabel)}</span>
     </button>`
@@ -1267,7 +1363,7 @@ function renderFactsBarInner(): string {
 
 function updateFactsBar(): void {
   const bar = el('play-facts')
-  if (bar) bar.innerHTML = renderFactsBarInner()
+  if (bar) replaceContent(bar, renderFactsBarInner())
 }
 
 function renderPlay(): string {
@@ -1295,6 +1391,10 @@ function renderPlay(): string {
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
       </section>
+        <div class="callout" id="shader-result" hidden>
+          <p class="callout-text" id="shader-result-text" role="status"></p>
+          <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
+        </div>
         <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
@@ -1311,7 +1411,7 @@ function renderPlay(): string {
             <div class="progress-fill" id="shader-fill"></div>
           </div>
           <dl class="shader-counters">
-            <div class="shader-counter"><dt>${tx('Translated')}</dt><dd id="shader-c-translated">—</dd></div>
+            <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
             <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
             <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
@@ -1350,33 +1450,25 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma')) {
+  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov')) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
         <input type="range" id="${id}" class="slider-input ${sl.isDefault ? 'is-default' : ''}"
           data-slider="${esc(def.key)}" min="${sl.min}" max="${sl.max}" step="1" value="${sl.index}"
-          style="--fill:${sl.pct}%" aria-label="${tx(def.label)}"${dim.disabled ? ' disabled' : ''}>
+          style="--fill:${sl.pct}%" aria-label="${tx(def.label)}" aria-valuetext="${esc(sl.text)}"${dim.disabled ? ' disabled' : ''}>
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (def.key === 'upscaler_mode') {
     cellClass += ' wide'
     controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
+  } else if (!isRes && titleSwitchOff[def.key]) {
+    controlHtml = renderSwitch('title-switch', def.key, def.label, current === 'on', dim.disabled)
   } else if (!isRes && segmentedTitleControls[def.key]) {
     const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
-    controlHtml = renderSegmentedHtml(
-      'setting',
-      def.key,
-      current,
-      [
-        { value: 'default', label: t('Auto') },
-        { value: 'off', label: t('Off') },
-        { value: 'on', label: t('On') },
-      ],
-      dim.disabled,
-    )
+    controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
   } else {
     cellClass += ' wide'
     const defaultLabel = isRes
@@ -1402,7 +1494,9 @@ function renderTitleSettingRow(def: Definition): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(t(def.label))}</label>
+          ${!isRes && !titleSwitchOff[def.key] && (segmentedTitleControls[def.key] || isBinarySwitchDef(def))
+            ? `<span class="setting-label">${tx(def.label)}</span>`
+            : `<label class="setting-label" for="${id}">${tx(def.label)}</label>`}
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
         ${def.advanced ? '' : '<p class="setting-desc">' + tx(desc) + '</p>'}
@@ -1416,6 +1510,12 @@ function renderTitleSettingRow(def: Definition): string {
     </div>`
 }
 
+// Some catalogs use "Native" for display resolution. Give controller input
+// its own translation key while keeping the English selector compact.
+function launchChoiceLabel(label: string): string {
+  return label === 'Native input' && getLanguage() === 'en' ? 'Native' : t(label)
+}
+
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = config.launch[field.key]
@@ -1424,6 +1524,19 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
   let extraAction = ''
+
+  if (field.key === 'dsInput' && val === 'native') {
+    desc = t('Other controllers pause while a PlayStation controller is connected.')
+  }
+  if (field.key === 'dsInput' && val === 'sdl') {
+    desc = t('SDL requires SDL3.dll. Trigger and light bar settings are saved for Auto or Native. USB haptics remain available.')
+    // Runtime checks cover the executable folder only. A custom LARP_SDL_PATH
+    // can still work, and a missing license alone does not prevent SDL loading.
+    const sdl = runtimesChecked && packages.find(pkg => pkg.id === 'sdl')
+    if (sdl && (sdl.missing.includes('SDL3.dll') || sdl.mismatched.includes('SDL3.dll'))) {
+      desc += ' ' + t('Check SDL3.dll in Runtimes or in your custom SDL folder.')
+    }
+  }
 
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
@@ -1455,7 +1568,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
             value="${esc(strVal)}" placeholder="${tx('Auto · uses built-in mfg/MFGUnlocker.dll')}" title="${esc(strVal)}">
           ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="${tx('Clear override')}" aria-label="${tx('Clear override')}">${icons.close}</button>` : ''}
-          <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>${tx('Browse')}</span></button>
+          <button type="button" class="btn sm" id="browse-mfgUnlocker" data-pick="mfgUnlocker">${icons.folder}<span>${tx('Browse')}</span></button>
         </div>
       </div>`
   }
@@ -1476,17 +1589,12 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(t(l))}</option>`).join('')}
+          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(launchChoiceLabel(l))}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
   } else if (field.control === 'toggle') {
-    controlHtml = `
-      ${extraAction}
-      <label class="switch">
-        <input id="${id}" type="checkbox" data-option="${esc(field.key)}"${val ? ' checked' : ''}${dim.disabled ? ' disabled' : ''}>
-        <span class="switch-track"></span>
-      </label>`
+    controlHtml = extraAction + renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
   } else {
     cellClass += ' num-cell'
     controlHtml = `
@@ -1505,7 +1613,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(t(field.label))}</label>
+          ${field.control === 'segmented'
+            ? `<span class="setting-label">${tx(field.label)}</span>`
+            : `<label class="setting-label" for="${id}">${tx(field.label)}</label>`}
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
         <p class="setting-desc">${esc(t(desc))}</p>
@@ -1519,12 +1629,20 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     </div>`
 }
 
+function pathIndicator(key: keyof Paths) {
+  const { state, detail } = pathStates[key]
+  return {
+    dot: 'dot ' + (state === 'ok' ? 'ok' : state === 'optional' ? 'hollow' : 'warn'),
+    label: 'path-state-inline ' + (state === 'ok' ? 'ok' : state === 'optional' ? '' : 'warn'),
+    invalid: state === 'error' || state === 'missing',
+    detail: backendText(detail),
+  }
+}
+
 function renderPathSettingRow(key: keyof Paths): string {
   const field = pathFields.find(f => f.key === key)!
-  const val = config.paths[key]
-  const st = pathStates[key]
-  const dotCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? 'hollow' : 'warn'
-  const stateCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? '' : 'warn'
+  const val = key === 'cacheDir' && cacheEdit ? cacheEdit.value : config.paths[key]
+  const status = pathIndicator(key)
   const clearBtn =
     field.optional && val
       ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="${field.key}" title="${tx('Clear {0}', t(field.label))}" aria-label="${tx('Clear {0}', t(field.label))}">${icons.close}</button>`
@@ -1535,18 +1653,20 @@ function renderPathSettingRow(key: keyof Paths): string {
       <div class="setting-path-head">
         <div class="setting-info">
           <div class="setting-label-row">
-            <span class="dot ${dotCls}" id="path-dot-${field.key}"></span>
+            <span class="${status.dot}" id="path-dot-${field.key}"></span>
             <label class="setting-label" for="path-${field.key}">${tx(field.label)}</label>
-            <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(backendText(st.detail))}</span>
+            <span class="${status.label}" id="path-state-${field.key}">${esc(status.detail)}</span>
           </div>
           <p class="setting-desc">${tx(field.help)}</p>
         </div>
       </div>
       <div class="path-input-group">
         <input class="input" id="path-${field.key}" data-path="${field.key}" spellcheck="false"
+          aria-describedby="path-state-${field.key}" aria-invalid="${status.invalid}"
           value="${esc(val)}" placeholder="${tx(field.help)}" title="${esc(val)}">
         ${clearBtn}
-        <button type="button" class="btn sm" data-pick="${field.key}">${icons.folder}<span>${tx('Browse')}</span></button>
+        ${field.key === 'cacheDir' ? `<button type="button" class="btn sm" id="open-cache" data-action="open-cache">${tx('Open shader cache')}</button>` : ''}
+        <button type="button" class="btn sm" id="browse-${field.key}" data-pick="${field.key}">${icons.folder}<span>${tx('Browse')}</span></button>
       </div>
     </div>`
 }
@@ -1569,7 +1689,7 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            ${t('Try FSR Quality with 2× frame generation on AMD or Intel.')}
+            ${vendor(hardware) === 'amd' ? tx('Use FSR on Radeon. DLSS requires an NVIDIA RTX card.') : tx('Try FSR Quality with 2× frame generation on AMD or Intel.')}
           </p>
         </div>
         <div class="callout-actions">
@@ -1682,9 +1802,12 @@ function formatKeyLabel(token: string): string {
 
 function domKeyToToken(event: KeyboardEvent): string | null {
   const { code, key } = event
-  if (/^Key([A-Z])$/.test(code)) return code.slice(3)
-  if (/^Digit([0-9])$/.test(code)) return code.slice(5)
-  if (key.length === 1 && /^[a-z0-9]$/i.test(key)) return key.toUpperCase()
+  // Numpad and top-row digits have distinct Windows virtual keys. For
+  // letters prefer the keyboard layout, with a fallback for non-Latin input.
+  if (/^Numpad[0-9]$/.test(code)) return 'Num' + code.slice(6)
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5)
+  if (/^[a-z0-9]$/i.test(key)) return key.toUpperCase()
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3)
   const named: Record<string, string> = {
     Backspace: 'Backspace',
     Tab: 'Tab',
@@ -1706,9 +1829,6 @@ function domKeyToToken(event: KeyboardEvent): string | null {
   if (named[code]) return named[code]
   if (/^F([1-9]|1[0-2])$/.test(code)) {
     return code
-  }
-  if (/^Numpad([0-9])$/.test(code)) {
-    return 'Num' + code.slice(6)
   }
   const extraVk: Record<string, number> = {
     CapsLock: 0x14,
@@ -1753,59 +1873,110 @@ function mouseButtonToToken(button: number): string | null {
   }
 }
 
+function applyBindings(payload: BindingsPayload): void {
+  bindingsState = payload.bindings
+  bindingsPath = payload.path
+  bindingsExists = payload.exists
+  bindingsError = undefined
+}
+
 async function refreshBindings(notify = false): Promise<void> {
+  if (bindingsSaveTimer !== undefined) void persistBindings()
+  const revision = ++bindingsRevision
   bindingsLoading = true
   bindingsError = undefined
   try {
+    await bindingsQueue
+    if (revision !== bindingsRevision) return
     const payload = await invoke<BindingsPayload>('load_bindings', {
       bindingsPath: config.paths.bindings,
       gameDir: config.paths.gameDir,
     })
-    bindingsState = payload.bindings
-    bindingsPath = payload.path
-    bindingsExists = payload.exists
+    if (revision !== bindingsRevision) return
+    applyBindings(payload)
     if (notify) setNotice(t('Reloaded bindings.ini from disk.'))
   } catch (error) {
+    if (revision !== bindingsRevision) return
     bindingsError = error instanceof Error ? error.message : String(error)
     if (notify) setNotice(error, true)
   } finally {
-    bindingsLoading = false
-    if (tab === 'Settings' && settingsTab === 'keybinds') drawSettingsTabContent()
+    if (revision === bindingsRevision) {
+      bindingsLoading = false
+      if (tab === 'Settings' && settingsTab === 'keybinds') drawSettingsTabContent()
+    }
   }
 }
 
-async function persistBindings(label = t('Saved')): Promise<void> {
-  if (!bindingsState) return
+// Both saves and resets replace the whole file. Serialize immutable snapshots
+// and ignore stale responses so older edits cannot win on disk or on screen.
+function persistBindings(label = t('Saved'), reset = false): Promise<void> {
+  window.clearTimeout(bindingsSaveTimer)
+  bindingsSaveTimer = undefined
+  if (!bindingsState && !reset) return bindingsQueue
+  const revision = ++bindingsRevision
+  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir }
+  const snapshot = reset ? undefined : structuredClone(bindingsState)
+  bindingsLoading = reset
+  if (reset) {
+    // A second edit must start with the restored defaults, never the old map.
+    bindingsState = undefined
+    drawSettingsTabContent()
+  }
   savingCount++
   updateSyncPill()
-  try {
-    const payload = await invoke<BindingsPayload>('save_bindings', {
-      bindingsPath: config.paths.bindings,
-      gameDir: config.paths.gameDir,
-      bindings: bindingsState,
-    })
-    bindingsState = payload.bindings
-    bindingsPath = payload.path
-    bindingsExists = payload.exists
-    bindingsError = undefined
+  bindingsQueue = bindingsQueue.then(async () => {
+    const payload = reset
+      ? await invoke<BindingsPayload>('reset_bindings', paths)
+      : await invoke<BindingsPayload>('save_bindings', { ...paths, bindings: snapshot })
+    if (revision !== bindingsRevision) return
+    applyBindings(payload)
     if (!config.paths.bindings && payload.path) {
       config.paths.bindings = payload.path
-      await invoke<void>('save_config', { config })
+      await saveConfig()
     }
-    flashSaved(label)
-  } catch (error) {
-    setNotice(error, true)
-  } finally {
+    if (revision === bindingsRevision) flashSaved(label)
+  }).catch(error => {
+    if (revision !== bindingsRevision) return
+    bindingsError = error instanceof Error ? error.message : String(error)
+    reportSaveFailure(error)
+  }).finally(() => {
     savingCount = Math.max(0, savingCount - 1)
     updateSyncPill()
-  }
+    if (reset && revision === bindingsRevision) {
+      bindingsLoading = false
+      if (tab === 'Settings' && settingsTab === 'keybinds') drawSettingsTabContent()
+    }
+  })
+  return bindingsQueue
 }
 
 function scheduleBindingsSave(label = t('Saved'), delay = 180): void {
+  bindingsRevision++
+  bindingsLoading = false
   window.clearTimeout(bindingsSaveTimer)
   bindingsSaveTimer = window.setTimeout(() => {
     void persistBindings(label)
   }, delay)
+}
+
+// A binding save can enqueue a config save when it creates bindings.ini.
+// Include edits made while waiting, and stop launch/update if a write fails.
+async function flushPendingWrites(): Promise<void> {
+  const previousFailure = lastSaveFailure
+  while (true) {
+    if (colorSaveTimer !== undefined) {
+      window.clearTimeout(colorSaveTimer)
+      colorSaveTimer = undefined
+      void saveConfig().catch(() => undefined)
+    }
+    if (bindingsSaveTimer !== undefined) void persistBindings()
+    void flushSettingWrites()
+    const pending = [configQueue, settingsQueue, bindingsQueue]
+    await Promise.all(pending)
+    if (pending[0] === configQueue && pending[1] === settingsQueue && pending[2] === bindingsQueue &&
+        colorSaveTimer === undefined && bindingsSaveTimer === undefined && settingFlushTimer === undefined) break
+  }
+  if (lastSaveFailure && lastSaveFailure !== previousFailure) throw lastSaveFailure.error
 }
 
 function commitCapturedKey(token: string): void {
@@ -1814,18 +1985,19 @@ function commitCapturedKey(token: string): void {
   capturingBind = null
   const current = [...(bindingsState.keys[action] ?? [])]
   const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
+  // Replacing a slot with a key that already belongs to the same action
+  // removes only the old slot. Never overwrite an unrelated third key.
   if (index === null) {
     if (existingIdx === -1) current.push(token)
+  } else if (existingIdx !== -1 && existingIdx !== index) {
+    current.splice(index, 1)
   } else {
-    if (existingIdx !== -1 && existingIdx !== index) {
-      current.splice(existingIdx, 1)
-    }
-    const targetIdx = Math.min(index, current.length)
-    if (targetIdx < current.length) current[targetIdx] = token
-    else current.push(token)
+    current[index] = token
   }
   bindingsState.keys[action] = current
   drawSettingsTabContent()
+  const selected = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
+  el(`bind-${action}-${selected}`)?.focus({ preventScroll: true })
   void persistBindings(t('Keybind saved'))
 }
 
@@ -1885,7 +2057,7 @@ function renderAppearanceSection(): string {
             <p class="setting-desc">${esc(t('Changes colors in the launcher and game overlays.'))}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="theme-presets-inline">${chips}</div>
+            <div class="theme-presets-inline" role="group" aria-label="${tx('Color Theme')}">${chips}</div>
           </div>
         </div>
         <div class="setting-row">
@@ -1909,6 +2081,17 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
+function renderBindingSwitch(key: keyof Bindings, label: string, description: string): string {
+  return `
+    <div class="setting-row">
+      <div class="setting-info">
+        <div class="setting-label-row"><label class="setting-label" for="kb-bool-${key}">${tx(label)}</label></div>
+        <p class="setting-desc">${tx(description)}</p>
+      </div>
+      <div class="setting-control-cell">${renderSwitch('kb-bool', key, label, Boolean(bindingsState?.[key]))}</div>
+    </div>`
+}
+
 function renderKeybindsTab(): string {
   if (bindingsLoading && !bindingsState) {
     return `<div class="empty-state">${tx('Loading bindings.ini…')}</div>`
@@ -1927,18 +2110,19 @@ function renderKeybindsTab(): string {
       const rowsHtml = group.actions
         .map(action => {
           const bound = b.keys[action.key] ?? []
+          const single = boot.singleKeyActions.includes(action.key)
           const isCapturingHere = capturingBind?.action === action.key
           const pillsHtml = bound
             .map((token, idx) => {
               if (isCapturingHere && capturingBind?.index === idx) {
                 return `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">${tx('Press key / mouse…')}</span>
+                  <span class="kb-capture-prompt" role="status">${tx('Press key / mouse…')}</span>
                   <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="${tx('Bind Escape key')}">Esc</button>
-                  <button type="button" class="btn sm ghost" data-kb-cancel="1">${tx('Cancel')}</button>
+                  <button type="button" class="btn sm ghost" id="bind-${esc(action.key)}-${capturingBind?.index ?? 'add'}" data-kb-cancel="1">${tx('Cancel')}</button>
                 </span>`
               }
               return `<span class="kb-pill">
-                <button type="button" class="kb-pill-key" data-kb-capture="${esc(action.key)}" data-kb-index="${idx}" title="${tx('Click to rebind ({0})', token)}">${esc(formatKeyLabel(token))}</button>
+                <button type="button" class="kb-pill-key" id="bind-${esc(action.key)}-${idx}" data-kb-capture="${esc(action.key)}" data-kb-index="${idx}" title="${tx('Click to rebind ({0})', token)}">${esc(formatKeyLabel(token))}</button>
                 <button type="button" class="kb-pill-remove" data-kb-remove="${esc(action.key)}" data-kb-index="${idx}" aria-label="${tx('Remove {0} from {1}', token, t(action.label))}">${icons.close}</button>
               </span>`
             })
@@ -1947,11 +2131,11 @@ function renderKeybindsTab(): string {
           const addCaptureHtml =
             isCapturingHere && capturingBind?.index === null
               ? `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">${tx('Press key / mouse…')}</span>
+                  <span class="kb-capture-prompt" role="status">${tx('Press key / mouse…')}</span>
                   <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="${tx('Bind Escape key')}">Esc</button>
-                  <button type="button" class="btn sm ghost" data-kb-cancel="1">${tx('Cancel')}</button>
+                  <button type="button" class="btn sm ghost" id="bind-${esc(action.key)}-${capturingBind?.index ?? 'add'}" data-kb-cancel="1">${tx('Cancel')}</button>
                 </span>`
-              : `<button type="button" class="kb-add-btn" data-kb-capture="${esc(action.key)}">${bound.length ? t('+ Add') : t('+ Bind')}</button>`
+              : `<button type="button" class="kb-add-btn" id="bind-${esc(action.key)}-add" data-kb-capture="${esc(action.key)}">${bound.length ? t('+ Add') : t('+ Bind')}</button>`
 
           return `
             <div class="setting-row">
@@ -1963,7 +2147,8 @@ function renderKeybindsTab(): string {
                 <p class="setting-desc">${tx(action.description)}</p>
               </div>
               <div class="setting-control-cell">
-                <div class="kb-pills">${pillsHtml}${addCaptureHtml}</div>
+                <div class="kb-pills" role="group" aria-label="${tx(action.label)}">${pillsHtml}${single && bound.length ? '' : addCaptureHtml}</div>
+                ${single && bound.length > 1 ? `<strong role="alert">${tx('Keep only one key for this action.')}</strong>` : ''}
               </div>
             </div>`
         })
@@ -2002,13 +2187,6 @@ function renderKeybindsTab(): string {
       </button>
     </div>
 
-    <div class="callout">
-      <div class="callout-body">
-        <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text">${t('Choose Classic in the game’s controller settings to match these keys.')}</span>
-      </div>
-    </div>
-
     <div class="adv-section">
       <h3 class="adv-section-title">${tx('DualSense Controller')}</h3>
       <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
@@ -2017,29 +2195,19 @@ function renderKeybindsTab(): string {
     <div class="adv-section">
       <h3 class="adv-section-title">${tx('Mouse, Aim & Sprint')}</h3>
       <div class="flat-rows">
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Native 1:1 Mouse Aim')}</span></div>
-            <p class="setting-desc">${tx('Hooks the game camera for raw 1:1 mouse input without stick acceleration.')}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input type="checkbox" data-kb-bool="nativeAim"${b.nativeAim ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
+        ${renderBindingSwitch('nativeAim', 'Native 1:1 Mouse Aim',
+          'Hooks the game camera for raw 1:1 mouse input without stick acceleration.')}
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('1:1 Aim Sensitivity')}</span></div>
+            <div class="setting-label-row"><label class="setting-label" id="kb-label-aimSensitivity" for="kb-range-aimSensitivity">${tx('1:1 Aim Sensitivity')}</label></div>
             <p class="setting-desc">${tx('Radians per mouse count when Native 1:1 Aim is enabled (default 0.0015).')}</p>
           </div>
           <div class="setting-control-cell">
             <div class="kb-sens-control">
-              <input type="range" class="range" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
+              <input type="range" class="slider-input" id="kb-range-aimSensitivity" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
                 value="${Math.min(0.01, Math.max(0.0001, b.aimSensitivity))}" style="--fill:${aimSliderPct}%">
-              <input type="number" class="input num" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
+              <input type="number" class="input num" id="kb-num-aimSensitivity" aria-labelledby="kb-label-aimSensitivity" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
                 value="${b.aimSensitivity}">
             </div>
           </div>
@@ -2047,44 +2215,24 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Stick Look Sensitivity')}</span></div>
+            <div class="setting-label-row"><label class="setting-label" id="kb-label-sensitivity" for="kb-range-sensitivity">${tx('Stick Look Sensitivity')}</label></div>
             <p class="setting-desc">${tx('Fallback right-stick deflection per pixel when Native Aim is off or in weapon wheel (default 0.135).')}</p>
           </div>
           <div class="setting-control-cell">
             <div class="kb-sens-control">
-              <input type="range" class="range" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
+              <input type="range" class="slider-input" id="kb-range-sensitivity" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
                 value="${Math.min(0.5, Math.max(0.01, b.sensitivity))}" style="--fill:${stickSliderPct}%">
-              <input type="number" class="input num" data-kb-num="sensitivity" min="0.005" max="5" step="0.005"
+              <input type="number" class="input num" id="kb-num-sensitivity" aria-labelledby="kb-label-sensitivity" data-kb-num="sensitivity" min="0.005" max="5" step="0.005"
                 value="${b.sensitivity}">
             </div>
           </div>
         </div>
 
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Invert Y-Axis')}</span></div>
-            <p class="setting-desc">${tx('Swaps vertical up and down look direction for 1:1 mouse aim.')}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input type="checkbox" data-kb-bool="invertY"${b.invertY ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
+        ${renderBindingSwitch('invertY', 'Invert Y-Axis',
+          'Swaps vertical up and down look direction for 1:1 mouse aim.')}
 
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Menu & Map Mouse Cursor')}</span></div>
-            <p class="setting-desc">${tx('Enables hover selection, left/right click, wheel scroll, and map dragging with the mouse.')}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input type="checkbox" data-kb-bool="menuMouse"${b.menuMouse ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
+        ${renderBindingSwitch('menuMouse', 'Menu & Map Mouse Cursor',
+          'Enables hover selection, left/right click, wheel scroll, and map dragging with the mouse.')}
 
         <div class="setting-row">
           <div class="setting-info">
@@ -2092,53 +2240,18 @@ function renderKeybindsTab(): string {
             <p class="setting-desc">${tx('Shows PC keyboard key caps matching your bindings.ini, PlayStation symbols, or Xbox icons (applies on next launch).')}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="segmented" role="radiogroup" aria-label="${tx('Button Prompts')}">${promptStyleOptions
-              .map(
-                opt =>
-                  `<button type="button" class="seg-btn" data-kb-prompts="${esc(opt.value)}" aria-pressed="${b.prompts === opt.value}">${tx(opt.label)}</button>`,
-              )
-              .join('')}</div>
+            ${renderChoices('kb-prompts', 'prompts', 'On-Screen Button Prompts', b.prompts, promptStyleOptions)}
           </div>
         </div>
 
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Native PC Actions')}</span></div>
-            <p class="setting-desc">${tx('Use the game’s keyboard controls for driving and other actions.')}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input type="checkbox" data-kb-bool="nativeActions"${b.nativeActions ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
+        ${renderBindingSwitch('nativeActions', 'Native PC Actions',
+          'Use the game’s keyboard controls for driving and other actions.')}
 
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Scroll-Wheel Weapon Switch')}</span></div>
-            <p class="setting-desc">${tx('Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input type="checkbox" data-kb-bool="wheelWeaponSwitch"${b.wheelWeaponSwitch ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
+        ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
+          'Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}
 
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Per-Seat Keyboard Driving & Aircraft')}</span></div>
-            <p class="setting-desc">${tx('W/S gas & brake, Space handbrake (cars) / boat jump (boats) / Auto Drive (Cinematic), Q/E aircraft yaw. F5 toggles off live.')}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input type="checkbox" data-kb-bool="keyboardDriving"${b.keyboardDriving ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
+        ${renderBindingSwitch('keyboardDriving', 'Per-Seat Keyboard Driving & Aircraft',
+          'W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.')}
 
         <div class="setting-row">
           <div class="setting-info">
@@ -2146,33 +2259,37 @@ function renderKeybindsTab(): string {
             <p class="setting-desc">${tx('Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.')}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="segmented" role="radiogroup" aria-label="${tx('Vehicle Camera Auto-Center')}">${autoCenterOptions
-              .map(
-                opt =>
-                  `<button type="button" class="seg-btn" data-kb-autocenter="${esc(opt.value)}" aria-pressed="${b.vehicleAutoCenter === opt.value}">${tx(opt.label)}</button>`,
-              )
-              .join('')}</div>
+            ${renderChoices('kb-autocenter', 'vehicleAutoCenter', 'Vehicle Camera Auto-Center', b.vehicleAutoCenter, autoCenterOptions)}
           </div>
         </div>
 
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('Sprint Mode')}</span></div>
-            <p class="setting-desc">${tx('Only used if you bind an extra Auto-Sprint key (Shift already sprints on Classic via A).')}</p>
+            <p class="setting-desc">${tx('Only used with an extra sprint key.')}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="segmented" role="radiogroup" aria-label="${tx('Sprint Mode')}">${sprintModeOptions
-              .map(
-                opt =>
-                  `<button type="button" class="seg-btn" data-kb-sprint="${esc(opt.value)}" aria-pressed="${b.sprintMode === opt.value}">${tx(opt.label)}</button>`,
-              )
-              .join('')}</div>
+            ${renderChoices('kb-sprint', 'sprintMode', 'Sprint Mode', b.sprintMode, sprintModeOptions)}
           </div>
         </div>
       </div>
     </div>
 
     ${groupsHtml}`
+}
+
+// Keep the same keyboard target through synchronous UI redraws. A reset button
+// disappears when the value returns to its default, so focus its control instead.
+function replaceContent(host: HTMLElement, html: string): void {
+  const active = document.activeElement
+  const previous = active instanceof HTMLElement && host.contains(active) ? active : null
+  const rowKey = previous?.dataset.revertKey ?? previous?.dataset.clearPath
+  host.innerHTML = html
+  if (!previous) return
+  const next = rowKey
+    ? el('path-' + rowKey) ?? host.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(rowKey)}"] :is(input, select, [role="radio"][tabindex="0"])`)
+    : previous.id ? el(previous.id) : null
+  next?.focus({ preventScroll: true })
 }
 
 function drawSettingsTabContent(): void {
@@ -2183,6 +2300,8 @@ function drawSettingsTabContent(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
     const active = btn.dataset.settingsTab === settingsTab
     btn.setAttribute('aria-selected', String(active))
+    btn.tabIndex = active ? 0 : -1
+    if (active) host.setAttribute('aria-labelledby', btn.id)
   }
 
   // Update Reset Tab button label/visibility
@@ -2192,7 +2311,7 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'graphics') {
-    host.innerHTML = `
+    replaceContent(host, `
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
@@ -2201,15 +2320,15 @@ function drawSettingsTabContent(): void {
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('World & Performance'))}</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
-      </div>`
+      </div>`)
     return
   }
 
   if (settingsTab === 'upscaling') {
-    host.innerHTML = `
+    replaceContent(host, `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
-      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
+      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`)
     return
   }
 
@@ -2217,14 +2336,25 @@ function drawSettingsTabContent(): void {
     if (!bindingsState && !bindingsLoading && !bindingsError) {
       void refreshBindings()
     }
-    host.innerHTML = renderKeybindsTab()
+    replaceContent(host, renderKeybindsTab())
     return
   }
 
   if (settingsTab === 'game') {
-    host.innerHTML = `
+    replaceContent(host, `
       ${renderAppearanceSection()}
       <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-label">${tx('VODKA version')}</span>
+            <p class="setting-desc"><bdi dir="ltr">v${esc(boot.appVersion)}</bdi></p>
+          </div>
+          <div class="setting-control-cell">
+            <button type="button" class="btn sm" data-action="previous-versions">
+              ${icons.revert}<span>${tx('Previous versions')}</span>
+            </button>
+          </div>
+        </div>
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       <div class="adv-section">
@@ -2232,6 +2362,17 @@ function drawSettingsTabContent(): void {
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
           <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">${tx('Coming from LarpCity?')}</span>
+              <p class="setting-desc">${tx('Bring your story saves over. Your current VODKA saves are backed up first, never deleted.')}</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="show-saves">
+                ${icons.folder}<span>${tx('Import saves')}</span>
+              </button>
+            </div>
+          </div>
+          ${isNvidiaGpu() ? `<div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
                 <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
@@ -2241,9 +2382,9 @@ function drawSettingsTabContent(): void {
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
             </div>
-          </div>
+          </div>` : ''}
         </div>
-      </div>`
+      </div>`)
     updateChrome()
     return
   }
@@ -2323,6 +2464,15 @@ function drawSettingsTabContent(): void {
       </details>`
   }
 
+  // Filtering must not replace the active input (including during IME composition).
+  const results = sections || `<div class="empty-state">${tx('No advanced settings match “{0}”.', search.trim())}</div>`
+  const existing = el('advanced-results')
+  if (existing) {
+    replaceContent(existing, results)
+    const clear = el('search-clear')
+    if (clear) clear.hidden = !search
+    return
+  }
   host.innerHTML = `
     <div class="adv-search-row">
       <div class="search-wrap">
@@ -2335,7 +2485,7 @@ function drawSettingsTabContent(): void {
         ${icons.refresh}<span>${tx('Reload INI')}</span>
       </button>
     </div>
-    ${sections || `<div class="empty-state">${tx('No advanced settings match “{0}”.', search.trim())}</div>`}`
+    <div id="advanced-results" class="settings-content">${results}</div>`
 }
 
 function renderSettings(): string {
@@ -2345,18 +2495,18 @@ function renderSettings(): string {
         <div class="underline-tabs" role="tablist" aria-label="${tx('Settings categories')}">
           ${settingsTabs
             .map(
-              item => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(t(item.label))}</button>`,
+              item => `<button type="button" class="underline-tab" role="tab" id="category-${item.id}" aria-controls="settings-content" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(t(item.label))}</button>`,
             )
             .join('')}
         </div>
         <div class="settings-header-right">
-          <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
+          <span class="sync-pill" id="settings-sync-pill" role="status"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
           <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
             ${icons.revert}<span>${esc(t('Reset tab'))}</span>
           </button>
         </div>
       </div>
-      <div class="settings-content" id="settings-content"></div>
+      <div class="settings-content" id="settings-content" role="tabpanel"></div>
     </div>`
 }
 
@@ -2366,6 +2516,7 @@ function syncSliderInPlace(key: string): void {
   if (!slider) return
   const sl = formatSliderReadout(key, current)
   slider.value = String(sl.index)
+  slider.setAttribute('aria-valuetext', sl.text)
   slider.style.setProperty('--fill', `${sl.pct}%`)
   slider.classList.toggle('is-default', sl.isDefault)
   const readout = el('slider-readout-' + key)
@@ -2383,21 +2534,7 @@ function refreshSettingsViewPreservingFocus(): void {
     return
   }
   if (tab !== 'Settings') return
-  const activeEl = document.activeElement
-  const activeKey =
-    activeEl instanceof HTMLElement
-      ? activeEl.id || activeEl.dataset.segKey || activeEl.dataset.option || activeEl.dataset.setting
-      : undefined
-  const activeSegVal = activeEl instanceof HTMLElement ? activeEl.dataset.segValue : undefined
   drawSettingsTabContent()
-  if (activeKey) {
-    const nextFocus = activeSegVal
-      ? document.querySelector<HTMLElement>(
-          `button[data-seg-key="${CSS.escape(activeKey)}"][data-seg-value="${CSS.escape(activeSegVal)}"]`,
-        )
-      : el(activeKey)
-    nextFocus?.focus({ preventScroll: true })
-  }
 }
 
 /* ============================================================================
@@ -2419,13 +2556,12 @@ function renderRuntimeBadgeHtml(status: string): string {
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const missingCount = packages.filter(p => p.status === 'Missing').length
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const canInstallAll = missingCount > 0 && !!config.paths.larpExe
+  const { recommended, optional, pending, verified: verifiedCount } = selectedRuntimes()
+  const canInstallAll = pending.length > 0 && !!root && runtimesChecked && !runtimeLoading
 
   const listHtml = packages.length
-    ? packages
-        .map(pkg => {
+    ? [...recommended, ...optional]
+        .map((pkg, index) => {
           const isDownloading = runtimeBusy && runtimeProgress?.id === pkg.id
           const status = isDownloading ? 'Downloading' : pkg.status
           const installLabel = pkg.status === 'Installed' ? t('Repair') : t('Install')
@@ -2443,11 +2579,12 @@ function renderRuntimes(): string {
           const mismatchNote = pkg.mismatched.length ? t('SHA-256 differs: {0}', pkg.mismatched.join(', ')) : ''
 
           return `
+            ${index === recommended.length ? `<h3 class="adv-section-title">${tx('Other downloads')}</h3>` : ''}
             <article class="runtime-row">
               <div class="runtime-info">
                 <div class="runtime-title-line">
                   <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
-                  <h2 class="runtime-title">${tx(pkg.title)}</h2>
+                  <h2 class="runtime-title" id="package-${esc(pkg.id)}">${tx(pkg.title)}</h2>
                   ${highlight ? `<span class="runtime-tag">${tx(highlight)}</span>` : ''}
                   <span class="runtime-folder-tag">${esc(folderDisp)}</span>
                 </div>
@@ -2455,7 +2592,7 @@ function renderRuntimes(): string {
                 ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
                 ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
               </div>
-              <div class="runtime-actions">
+              <div class="runtime-actions" role="group" aria-labelledby="package-${esc(pkg.id)}">
                 <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
                 ${
                   pkg.status !== 'Verified'
@@ -2465,7 +2602,7 @@ function renderRuntimes(): string {
                 <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="${tx('Import local verified files')}">
                   ${icons.upload}<span>${tx('Import')}</span>
                 </button>
-                <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="${tx('Open {0}', runtimeFolderFor(pkg) || t('runtime folder'))}">
+                <button type="button" class="btn sm ghost" id="folder-${esc(pkg.id)}" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="${tx('Open {0}', runtimeFolderFor(pkg) || t('runtime folder'))}">
                   ${icons.folder}<span>${tx('Folder')}</span>
                 </button>
               </div>
@@ -2488,10 +2625,10 @@ function renderRuntimes(): string {
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">${tx('Verified Runtimes & MFG-Unlocker')}</span>
+            <span class="card-title">${tx('Recommended for your GPU')}</span>
             <span class="readiness-pill">
-              <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${tx('{0}/{1} Verified', verifiedCount, packages.length || 8)}</span>
+              <span class="dot ${verifiedCount === recommended.length && recommended.length > 0 ? 'ok' : 'warn'}"></span>
+              <span>${tx('{0}/{1} Verified', verifiedCount, recommended.length)}</span>
             </span>
           </div>
           <div class="runtimes-dir">
@@ -2507,7 +2644,7 @@ function renderRuntimes(): string {
             ${icons.folder}<span>${tx('Open Folder')}</span>
           </button>
           <button type="button" class="btn primary" data-runtime="all" data-unavailable="${!canInstallAll}">
-            ${icons.download}<span>${missingCount > 0 ? t('Install All Missing ({0})', missingCount) : t('All Runtimes Verified')}</span>
+            ${icons.download}<span>${pending.length ? tx('Install recommended') : recommended.length && runtimesChecked ? tx('All recommended runtimes are verified.') : tx('Checking runtimes…')}</span>
           </button>
         </div>
       </section>
@@ -2626,21 +2763,16 @@ function renderConsole(): string {
   return `
     <div class="console-shell">
       <div class="console-toolbar">
-        <div class="pill-bar" role="group" aria-label="${tx('Console output filter')}">
-          <button type="button" class="filter-pill" data-log-filter="all" aria-pressed="${logFilter === 'all'}">
-            <span>${tx('All')}</span><span class="filter-pill-count" id="log-count-all">${counts.all}</span>
-          </button>
-          <button type="button" class="filter-pill" data-log-filter="game" aria-pressed="${logFilter === 'game'}">
-            <span>${tx('Game')}</span><span class="filter-pill-count" id="log-count-game">${counts.game}</span>
-          </button>
-          <button type="button" class="filter-pill" data-log-filter="shaders" aria-pressed="${logFilter === 'shaders'}">
-            <span>${tx('Shaders')}</span><span class="filter-pill-count" id="log-count-shaders">${counts.shaders}</span>
-          </button>
-        </div>
+        ${renderChoices('log-filter', 'console', 'Console output filter', logFilter, [
+          { value: 'all', label: 'All', count: counts.all },
+          { value: 'game', label: 'Game', count: counts.game },
+          { value: 'shaders', label: 'Shaders', count: counts.shaders },
+        ])}
         <div class="console-actions">
-          <button type="button" class="filter-pill" id="toggle-autoscroll" data-action="toggle-autoscroll" aria-pressed="${autoScroll}">
-            <span>${tx('Auto-scroll')}</span>
-          </button>
+          <label class="console-autoscroll">
+            ${tx('Auto-scroll')}
+            ${renderSwitch('autoscroll', 'console', 'Auto-scroll', autoScroll)}
+          </label>
           <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>${tx('Copy')}</span></button>
           <button type="button" class="btn sm" data-action="clear-logs">${tx('Clear')}</button>
           <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
@@ -2692,6 +2824,8 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
 
 function setPaletteOpen(next: boolean): void {
   paletteOpen = next
+  const frame = el('app-frame')
+  if (frame) frame.inert = next
   const drawer = el('palette-drawer')
   const backdrop = el('drawer-backdrop')
   const trigger = el('palette-trigger')
@@ -2704,9 +2838,7 @@ function setPaletteOpen(next: boolean): void {
 
   if (next) {
     drawPaletteDrawer()
-    window.setTimeout(() => {
-      drawer?.querySelector<HTMLElement>('button, input')?.focus()
-    }, 50)
+    drawer?.querySelector<HTMLElement>('button, input')?.focus()
   } else {
     trigger?.focus()
   }
@@ -2724,7 +2856,7 @@ function drawPaletteDrawer(): void {
   const presetsHtml = PALETTE_PRESETS.map(preset => {
     const isPressed = preset.id === activePreset && !custom
     return `
-      <button type="button" class="preset-card" data-preset="${preset.id}" aria-pressed="${isPressed}">
+      <button type="button" class="preset-card" id="preset-${preset.id}" data-preset="${preset.id}" aria-pressed="${isPressed}">
         <span class="preset-card-left">
           <span class="preset-chip" aria-hidden="true">
             <span style="background:${preset.tokens.bg}"></span>
@@ -2763,7 +2895,7 @@ function drawPaletteDrawer(): void {
       </div>`
   }).join('')
 
-  body.innerHTML = `
+  replaceContent(body, `
     <div>
       <div class="drawer-section-label">${tx('Color Presets')}</div>
       <div class="preset-list">${presetsHtml}</div>
@@ -2778,7 +2910,7 @@ function drawPaletteDrawer(): void {
         <span class="chevron">${icons.chevron}</span>
       </summary>
       <div class="token-list">${allTokensHtml}</div>
-    </details>`
+    </details>`)
 
   if (resetBtn) {
     resetBtn.textContent = custom ? t('Reset Overrides') : t('Reset Default')
@@ -2846,17 +2978,21 @@ function renderPane(): void {
 
   switch (tab) {
     case 'Play':
-      pane.innerHTML = renderPlay()
+      replaceContent(pane, renderPlay())
       break
     case 'Setup':
-      pane.innerHTML = renderSetup()
+      replaceContent(pane, renderSetup())
+      if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
       break
     case 'Settings':
       pane.innerHTML = renderSettings()
       drawSettingsTabContent()
       break
+    case 'Mods':
+      replaceContent(pane, renderMods(mods, config.paths.modsDir, config.launch.disableNativeMods, modsLocked()))
+      break
     case 'Runtimes':
-      pane.innerHTML = renderRuntimes()
+      replaceContent(pane, renderRuntimes())
       drawRuntimeProgress()
       break
     case 'Console':
@@ -2869,6 +3005,18 @@ function renderPane(): void {
   updateChrome()
 }
 
+function setAutoScroll(enabled: boolean): void {
+  autoScroll = enabled
+  const toggle = el<HTMLInputElement>('autoscroll-console')
+  if (toggle) toggle.checked = enabled
+  if (enabled) {
+    const output = el('log-console')
+    if (output) output.scrollTop = output.scrollHeight
+    const jump = el('jump-latest')
+    if (jump) jump.hidden = true
+  }
+}
+
 function wireConsoleScroll(): void {
   const output = el('log-console')
   if (!output) return
@@ -2876,9 +3024,7 @@ function wireConsoleScroll(): void {
     const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 36
     const jump = el('jump-latest')
     if (!atBottom && autoScroll) {
-      autoScroll = false
-      const btn = el('toggle-autoscroll')
-      if (btn) btn.setAttribute('aria-pressed', 'false')
+      setAutoScroll(false)
       if (jump) jump.hidden = false
     } else if (atBottom && !autoScroll) {
       if (jump) jump.hidden = true
@@ -2892,7 +3038,6 @@ function wireConsoleScroll(): void {
 
 async function refreshReady(): Promise<void> {
   const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
-  const requiredKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir']
   const snapshot = allKeys.map(k => config.paths[k])
 
   const results = await Promise.allSettled(
@@ -2921,16 +3066,29 @@ async function refreshReady(): Promise<void> {
     }
   })
 
-  ready = requiredKeys.every(k => pathStates[k].state === 'ok')
+  ready = pathsReady('play', pathStates)
   if (tab === 'Play' && (wasReady !== ready || !ready)) {
     renderPane()
   } else if (tab === 'Play') {
     updateFactsBar()
     updateChrome()
-  } else if (tab === 'Settings' && (settingsTab === 'game' || settingsTab === 'advanced')) {
-    drawSettingsTabContent()
-    updateChrome()
   } else {
+    if (tab === 'Settings' && settingsTab === 'advanced') drawSettingsTabContent()
+    if (tab === 'Settings' && settingsTab === 'game') {
+      // A blur can finish validation between mousedown and click. Leave the
+      // controls mounted and refresh only the path indicators.
+      for (const key of gameTabPathKeys) {
+        const status = pathIndicator(key)
+        const dot = el('path-dot-' + key)
+        const label = el('path-state-' + key)
+        if (dot) dot.className = status.dot
+        if (label) {
+          label.className = status.label
+          label.textContent = status.detail
+        }
+        el('path-' + key)?.setAttribute('aria-invalid', String(status.invalid))
+      }
+    }
     updateChrome()
   }
 }
@@ -2945,7 +3103,7 @@ async function refreshSettings(report = false): Promise<void> {
     values = snapshot
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings') refreshSettingsViewPreservingFocus()
+      else if (tab === 'Settings' && settingsTab !== 'keybinds' && settingsTab !== 'game') refreshSettingsViewPreservingFocus()
     }
     if (report) setNotice(t('Reloaded settings.ini from disk.'))
   } catch (error) {
@@ -2953,18 +3111,88 @@ async function refreshSettings(report = false): Promise<void> {
   }
 }
 
-async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<void> {
+function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
+  if (updateInstalling) return Promise.resolve(false)
+  if (key !== 'cacheDir') return savePath(key, value)
+  // The input's change event runs on blur, before Open receives its click.
+  // Keep that edit's result even if validation finishes before the click.
+  const edit: CacheEdit = { value }
+  cacheEdit = edit
+  edit.saved = savePath(key, value, edit)
+  return edit.saved
+}
+
+async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: CacheEdit): Promise<boolean> {
+  const revision = updateRevision
   const previous = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
-  if (value === previous) return
-  const input = el<HTMLInputElement>('path-' + key)
+  const original = el<HTMLInputElement>('path-' + key)
+  const syncInput = (next: string) => {
+    const input = edit ? el<HTMLInputElement>('path-cacheDir') : original
+    if (input) input.value = input.title = next
+  }
+  const pending = edit && cacheWrite
+  if (edit && pending) {
+    try {
+      await pending.done
+    } catch {
+      if (edit !== cacheEdit || revision !== updateRevision) return false
+      if (value === pending.value) {
+        syncInput(edit.value = config.paths.cacheDir)
+        return false
+      }
+    }
+    if (edit !== cacheEdit || revision !== updateRevision) return false
+  }
+  if (value === (edit ? config.paths.cacheDir : previous)) {
+    if (edit) {
+      syncInput(value)
+      await refreshReady()
+      return edit === cacheEdit && revision === updateRevision && pathStates.cacheDir.state === 'ok'
+    }
+    return true
+  }
+  let saved = false
   try {
     await invoke<void>('check_path', { key, path: value })
-    if (key === 'dataDir') await flushSettingWrites()
+    if (revision === updateRevision && (key === 'dataDir' || key === 'bindings' || key === 'gameDir')) {
+      await flushPendingWrites()
+    }
+    if (edit && edit !== cacheEdit) return false
+    if (revision !== updateRevision) {
+      syncInput(key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key])
+      return false
+    }
+    if (key === 'bindings' || key === 'gameDir') {
+      bindingsRevision++
+      bindingsState = undefined
+      bindingsLoading = false
+      capturingBind = null
+    }
     if (key === 'mfgUnlocker') config.launch.mfgUnlocker = value
-    else config.paths[key] = value
-    if (input) input.value = input.title = value
+    else if (!edit) config.paths[key] = value
+    if (key === 'dataDir') {
+      saveSourcesRequest++
+      saveSources = null
+      if (tab === 'Setup') {
+        renderPane()
+        void refreshSaveSources()
+      }
+    }
+    syncInput(value)
     setNotice()
-    await saveConfig(key === 'mfgUnlocker' ? t('Custom MFG DLL') : pathFields.find(f => f.key === key)?.label)
+    const label = key === 'mfgUnlocker' ? t('Custom MFG DLL') : pathFields.find(f => f.key === key)?.label
+    if (edit) {
+      const done = saveConfig(label, value)
+      cacheWrite = { value, done }
+      try {
+        await done
+      } finally {
+        cacheWrite = undefined
+        if (!cacheEdit) syncInput(config.paths.cacheDir)
+      }
+    } else await saveConfig(label)
+    saved = true
+    if (edit && (edit !== cacheEdit || revision !== updateRevision)) return false
 
     if (key === 'dataDir') {
       settingsRequest++
@@ -2974,27 +3202,29 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
         setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
       }
     }
-    if (key === 'bindings' || key === 'gameDir') {
-      bindingsState = undefined
-      await refreshBindings()
-    }
+    if (key === 'bindings' || key === 'gameDir') await refreshBindings()
     if (key === 'larpExe') {
       packages = []
       runtimesChecked = false
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
     }
-    if (tab === 'Settings') drawSettingsTabContent()
+    if (tab === 'Settings' && !edit) drawSettingsTabContent()
     await refreshReady()
+    return !edit || pathStates.cacheDir.state === 'ok'
   } catch (error) {
-    if (input && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) {
-      input.value = previous
-    }
+    if (edit && (edit !== cacheEdit || revision !== updateRevision)) return false
+    if (edit && !saved) syncInput(edit.value = config.paths.cacheDir)
+    else if (!edit && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) syncInput(previous)
     setNotice(error, true)
+    return false
   }
 }
 
 async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
+  if (updateInstalling) return
+  const revision = updateRevision
+  const before = key === 'cacheDir' ? cacheEdit : undefined
   const field = pathFields.find(f => f.key === key)
   const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
   const current = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
@@ -3005,20 +3235,32 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
     defaultPath: current || undefined,
     filters: ext ? [{ name: t('{0} files', ext.toUpperCase()), extensions: [ext] }] : undefined,
   })
-  if (typeof chosen === 'string') await changePath(key, chosen)
+  if (key === 'cacheDir' && cacheEdit !== before) return
+  if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
 async function launchProcess(kind: ProcessKind): Promise<void> {
-  if (isBusyProcess() || runtimeBusy) return
-  if (kind === 'play' && !ready) return
+  if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
+  if (!pathsReady(kind, pathStates)) return
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
   setNotice()
 
   try {
-    await flushSettingWrites()
-    await Promise.all([configQueue, settingsQueue])
+    // Blur starts path validation before Play or Prepare gets the click.
+    // That work can still be waiting to enter the config queue.
+    const revision = updateRevision
+    const needsCache = kind !== 'profile'
+    if (needsCache && cacheEdit && !cacheEdit.saved) void changePath('cacheDir', cacheEdit.value.trim())
+    const edit = needsCache ? cacheEdit : undefined
+    if (edit && !await edit.saved) {
+      if (cacheEdit === edit) cacheEdit = undefined
+      return
+    }
+    await flushPendingWrites()
+    if (needsCache && edit !== cacheEdit) return
+    if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
@@ -3061,7 +3303,8 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       else if (tab === 'Play') {
         updateQuickGraphics()
         updateFactsBar()
-      } else if (tab === 'Settings' && settingsTab === 'upscaling') {
+      } else if (tab === 'Settings' && (settingsTab === 'upscaling' ||
+        (settingsTab === 'keybinds' && config.launch.dsInput === 'sdl'))) {
         drawSettingsTabContent()
         updateChrome()
       } else {
@@ -3088,7 +3331,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
-    setNotice(t('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.'))
+    setNotice(t('Runtime installation complete.'))
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -3110,6 +3353,10 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
 
 async function runRuntimeAction(act: string, id?: string): Promise<void> {
   if (runtimeBusy || isBusyProcess() || !config.paths.larpExe) return
+  if (act === 'all') {
+    await installRuntimeIds(selectedRuntimes().pending.map(pkg => pkg.id))
+    return
+  }
   let files: string[] = []
   if (act === 'import') {
     const selection = await open({
@@ -3125,7 +3372,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   runtimeRequest++
   runtimeLoading = false
   runtimeProgress = {
-    id: id ?? (act === 'all' ? '' : act),
+    id: id ?? act,
     message: 'Preparing…',
     bytes: 0,
     total: null,
@@ -3139,7 +3386,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
     packages =
       act === 'import'
         ? await invoke<Package[]>('import_runtime', { larpExe, id, files })
-        : await invoke<Package[]>('install_runtimes', { larpExe, id: act === 'all' ? null : act })
+        : await invoke<Package[]>('install_runtimes', { larpExe, id: act })
     runtimesChecked = true
     setNotice(act === 'import' ? t('Verified and imported runtime files.') : t('Runtime installation complete.'))
   } catch (error) {
@@ -3191,7 +3438,10 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   Object.assign(config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
-  const valStr = typeof value === 'boolean' ? (value ? t('On') : t('Off')) : value == null ? t('Default') : t(formatChoiceLabel(String(value)))
+  const choice = field?.choices?.find(([id]) => id === String(value))
+  const valStr = choice ? launchChoiceLabel(choice[1])
+    : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
+    : value == null ? t('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }
@@ -3210,7 +3460,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     typeof value === 'number' &&
     (!Number.isFinite(value) || (field?.control === 'integer' && !Number.isSafeInteger(value)))
   ) {
-    setNotice(t('Enter a valid number for {0}.', field?.label ?? key), true)
+    setNotice(t('Enter a valid number for {0}.', t(field?.label ?? key)), true)
     return
   }
   setLaunchOptionValue(key, value)
@@ -3249,29 +3499,7 @@ function applyBestPreset(): void {
 async function resetActiveSettingsTab(): Promise<void> {
   if (settingsTab === 'keybinds') {
     capturingBind = null
-    savingCount++
-    updateSyncPill()
-    try {
-      const payload = await invoke<BindingsPayload>('reset_bindings', {
-        bindingsPath: config.paths.bindings,
-        gameDir: config.paths.gameDir,
-      })
-      bindingsState = payload.bindings
-      bindingsPath = payload.path
-      bindingsExists = payload.exists
-      bindingsError = undefined
-      if (!config.paths.bindings && payload.path) {
-        config.paths.bindings = payload.path
-        await invoke<void>('save_config', { config })
-      }
-      drawSettingsTabContent()
-      flashSaved(t('Keybinds reset'))
-    } catch (error) {
-      setNotice(error, true)
-    } finally {
-      savingCount = Math.max(0, savingCount - 1)
-      updateSyncPill()
-    }
+    await persistBindings(t('Keybinds reset'), true)
     return
   }
 
@@ -3328,6 +3556,8 @@ let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
+let saveSourcesRequest = 0
+let saveSourcesNotice: typeof notice
 
 /** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
 function recommendedPreset(): { console: string; texture: string } | null {
@@ -3339,22 +3569,44 @@ function recommendedPreset(): { console: string; texture: string } | null {
 }
 
 async function refreshSetup(): Promise<void> {
+  await Promise.all([refreshPcChecks(), refreshSaveSources()])
+}
+
+// Folder picks can arrive while the startup PC checks are still running.
+async function refreshSaveSources(): Promise<void> {
+  const request = ++saveSourcesRequest
+  const dataDir = config.paths.dataDir
+  if (!dataDir) return
+  try {
+    const sources = await invoke<(SaveSource & { chosen: boolean })[]>('find_saves', { dataDir, extra: savesExtra })
+    if (request !== saveSourcesRequest) return
+    saveSources = sources
+    if (savesExtra && !sources.some(src => src.chosen)) {
+      setNotice(t('No saves found in that folder (looked for data\\7952987A\\saves).'), true)
+      saveSourcesNotice = notice
+    } else {
+      if (saveSourcesNotice && notice === saveSourcesNotice) setNotice()
+      saveSourcesNotice = undefined
+    }
+  } catch (error) {
+    if (request !== saveSourcesRequest) return
+    saveSources = []
+    setNotice(error, true)
+    saveSourcesNotice = notice
+  }
+  if (tab === 'Setup') renderPane()
+}
+
+async function refreshPcChecks(): Promise<void> {
   if (setupLoading) return
   setupLoading = true
   if (tab === 'Setup') renderPane()
   try {
-    const [checks, saves] = await Promise.all([
-      invoke<SetupCheck[]>('pc_checks', {
-        config,
-        console: config.launch.console,
-        texture: settingValue('texture_detail'),
-      }),
-      config.paths.dataDir
-        ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
-        : Promise.resolve([] as SaveSource[]),
-    ])
-    setupChecks = checks
-    saveSources = saves
+    setupChecks = await invoke<SetupCheck[]>('pc_checks', {
+      config,
+      console: config.launch.console,
+      texture: settingValue('texture_detail'),
+    })
   } catch (error) {
     setNotice(error, true)
   } finally {
@@ -3442,7 +3694,7 @@ function renderSetupRow(check: SetupCheck): string {
         <p class="runtime-detail">${esc(backendText(check.detail))}</p>
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
-      <div class="runtime-actions">
+      <div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
         ${
           check.fix
             ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
@@ -3456,12 +3708,14 @@ function renderSetupRow(check: SetupCheck): string {
 }
 
 function renderSaves(): string {
-  if (!config.paths.dataDir) return ''
+  const dataDir = config.paths.dataDir
+  if (!dataDir) return ''
   const list = saveSources ?? []
   const rows = list.length
     ? list
         .map(src => {
           const when = src.newest ? new Date(src.newest * 1000).toLocaleString(getLanguage()) : t('unknown date')
+          const result = setupResults['saves:' + JSON.stringify([dataDir, src.dataDir])]
           return `
             <article class="runtime-row">
               <div class="runtime-info">
@@ -3471,10 +3725,10 @@ function renderSaves(): string {
                   <span class="runtime-tag">${tx('Saves: {0}', src.slots)}</span>
                 </div>
                 <p class="runtime-detail">${tx('{0} · newest {1}', src.dataDir, when)}</p>
-                ${setupResults['saves:' + src.dataDir] ? `<p class="runtime-files-note">${esc(setupResults['saves:' + src.dataDir])}</p>` : ''}
+                ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
               </div>
-              <div class="runtime-actions">
-                <button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}"${setupBusy ? ' disabled' : ''}>
+              <div class="runtime-actions" role="group" aria-label="${esc(src.dataDir)}">
+                <button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}" data-destination="${esc(dataDir)}"${setupBusy ? ' disabled' : ''}>
                   ${icons.download}<span>${tx('Import saves')}</span>
                 </button>
               </div>
@@ -3486,12 +3740,13 @@ function renderSaves(): string {
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
         <div class="runtimes-summary-top">
-          <span class="card-title">${tx('Coming from LarpCity?')}</span>
+          <h2 class="card-title" id="saves-heading" tabindex="-1">${tx('Coming from LarpCity?')}</h2>
         </div>
+        <p class="runtime-detail">${tx('Save destination')} <bdi dir="ltr" class="mod-path">${esc(dataDir)}</bdi></p>
         <p class="runtime-detail">${tx('Bring your story saves over. Your current VODKA saves are backed up first, never deleted.')}</p>
       </div>
       <div class="runtimes-top-actions">
-        <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>${tx('Pick folder')}</span></button>
+        <button type="button" class="btn sm" id="saves-browse" data-action="saves-browse">${icons.folder}<span>${tx('Pick folder')}</span></button>
       </div>
     </section>
     <section class="card" aria-label="${tx('LarpCity saves')}">${rows}</section>`
@@ -3518,8 +3773,8 @@ function renderSetup(): string {
           <p class="runtime-detail">${needsAdmin ? tx('Some fixes ask for administrator approval once. ') : ''}${tx('Nothing changes until you press a button.')}</p>
         </div>
         <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${tx('Recheck')}</span></button>
-          <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
+          <button type="button" class="btn sm" id="setup-recheck" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${tx('Recheck')}</span></button>
+          <button type="button" class="btn primary" id="setup-apply-all" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
             ${icons.check}<span>${fixable.length ? t('Apply all recommended ({0})', fixable.length) : t('No automatic fixes')}</span>
           </button>
         </div>
@@ -3529,9 +3784,29 @@ function renderSetup(): string {
     </div>`
 }
 
+function focusPath(key: string): void {
+  const input = el('path-' + key)
+  input?.focus({ preventScroll: true })
+  input?.closest('.setting-row')?.scrollIntoView({ block: 'center' })
+}
+
+// A second click while "Copied" is showing must restore the original label, not "Copied".
+function flashCopied(button: HTMLButtonElement, ms: number): void {
+  const active = copyFeedback.get(button)
+  if (active) window.clearTimeout(active.timer)
+  const html = active?.html ?? button.innerHTML
+  button.innerHTML = `${icons.check}<span>${tx('Copied')}</span>`
+  const timer = window.setTimeout(() => {
+    button.innerHTML = html
+    copyFeedback.delete(button)
+  }, ms)
+  copyFeedback.set(button, { html, timer })
+}
+
 function selectTab(next: Tab, focus = false): void {
   if (tab !== next) {
     tab = next
+    if (tab === 'Mods') mods = undefined
     if (notice && !notice.error) setNotice()
     renderPane()
     const canvas = el('canvas')
@@ -3539,6 +3814,7 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
+    if (tab === 'Mods') void refreshMods()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -3549,15 +3825,45 @@ function selectTab(next: Tab, focus = false): void {
 
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   switch (name) {
+    case 'mods-refresh':
+      await refreshMods()
+      break
+    case 'mods-open':
+      await invoke('open_mods_folder', { config, kind: triggerBtn?.dataset.folder })
+      break
+    case 'mods-clear':
+    case 'mods-browse':
+      await changeMods(() => chooseModFolder(name === 'mods-clear'))
+      break
+    case 'dismiss-shader-result':
+      shaderResult = undefined
+      updateShaderDrawer()
+      break
     case 'dismiss-notice':
       setNotice()
       break
     case 'notice-open-setup':
-      selectTab('Setup')
+      capturingBind = null
+      selectTab('Setup', true)
+      break
+    case 'notice-open-runtimes':
+      capturingBind = null
+      selectTab('Runtimes', true)
+      el('package-agility')?.scrollIntoView({ block: 'nearest' })
+      break
+    case 'notice-pick-game':
+      if (capturingBind) {
+        capturingBind = null
+        drawSettingsTabContent()
+      }
+      await pickPath('gameDir')
       break
     case 'notice-open-graphics':
+      capturingBind = null
       settingsTab = 'graphics'
-      selectTab('Settings')
+      if (tab === 'Settings') drawSettingsTabContent()
+      else selectTab('Settings')
+      el('category-graphics')?.focus()
       break
     case 'hero-play':
     case 'topbar-launch':
@@ -3585,7 +3891,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await syncWindowMaxState()
       break
     case 'win-close':
-      await getCurrentWindow().close()
+      if (!updateLocksClose()) await getCurrentWindow().close()
       break
     case 'palette-reset': {
       const activePreset = detectActivePreset(config.theme)
@@ -3600,14 +3906,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'palette-copy': {
       const css = formatCssTokensSnippet(config.theme)
       await navigator.clipboard.writeText(css)
-      if (triggerBtn) {
-        const prev = triggerBtn.innerHTML
-        triggerBtn.innerHTML = `${icons.check}<span>${tx('Copied')}</span>`
-        window.clearTimeout(copyFeedbackTimer)
-        copyFeedbackTimer = window.setTimeout(() => {
-          triggerBtn.innerHTML = prev
-        }, 1600)
-      }
+      if (triggerBtn) flashCopied(triggerBtn, 1600)
       break
     }
     case 'clear-search': {
@@ -3652,38 +3951,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       setNotice(t('Copied runtime directory path.'))
       break
     }
-    case 'toggle-autoscroll': {
-      autoScroll = !autoScroll
-      if (triggerBtn) triggerBtn.setAttribute('aria-pressed', String(autoScroll))
-      if (autoScroll) {
-        const output = el('log-console')
-        if (output) output.scrollTop = output.scrollHeight
-        const jump = el('jump-latest')
-        if (jump) jump.hidden = true
-      }
-      break
-    }
     case 'jump-latest': {
-      autoScroll = true
-      const toggleBtn = el('toggle-autoscroll')
-      if (toggleBtn) toggleBtn.setAttribute('aria-pressed', 'true')
-      const output = el('log-console')
-      if (output) output.scrollTop = output.scrollHeight
-      const jump = el('jump-latest')
-      if (jump) jump.hidden = true
+      setAutoScroll(true)
+      el('log-console')?.focus()
       break
     }
     case 'copy-logs': {
       const visible = filteredLogs()
       if (!visible.length) break
       await navigator.clipboard.writeText(visible.map(formatPlainLog).join(''))
-      if (triggerBtn) {
-        const prev = triggerBtn.innerHTML
-        triggerBtn.innerHTML = `${icons.check}<span>${tx('Copied')}</span>`
-        window.setTimeout(() => {
-          triggerBtn.innerHTML = prev
-        }, 1400)
-      }
+      if (triggerBtn) flashCopied(triggerBtn, 1400)
       break
     }
     case 'clear-logs':
@@ -3692,6 +3969,26 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       appendConsoleLines([], true)
       setNotice()
       break
+    case 'open-cache': {
+      if (updateInstalling) return
+      const revision = updateRevision
+      if (cacheEdit && !cacheEdit.saved) void changePath('cacheDir', cacheEdit.value.trim())
+      const edit = cacheEdit
+      if (edit) {
+        const saved = await edit.saved
+        if (cacheEdit !== edit || revision !== updateRevision || updateInstalling) return
+        cacheEdit = undefined
+        if (!saved || config.paths.cacheDir !== edit.value) return
+      } else if (cacheWrite) {
+        try { await cacheWrite.done } catch { return }
+        await refreshReady()
+        if (pathStates.cacheDir.state !== 'ok') return
+        if (cacheEdit || revision !== updateRevision || updateInstalling) return
+      }
+      if (triggerBtn?.isConnected === false) return
+      await invoke<void>('open_cache', { path: config.paths.cacheDir })
+      break
+    }
     case 'open-logs':
       await invoke<void>('open_logs')
       break
@@ -3720,31 +4017,45 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-apply-all':
       await applyAllSetupFixes()
       break
+    case 'show-saves':
+      if (pathStates.dataDir.state !== 'ok') {
+        focusPath('dataDir')
+      } else {
+        selectTab('Setup')
+        el('saves-heading')?.focus()
+        el('saves-heading')?.scrollIntoView({ block: 'start' })
+      }
+      break
     case 'saves-browse': {
       const chosen = await open({ title: t('Select your LarpCity folder'), directory: true, multiple: false })
       if (typeof chosen === 'string') {
         savesExtra = chosen
-        await refreshSetup()
-        if (!(saveSources ?? []).length) setNotice(t('No saves found in that folder (looked for data\\7952987A\\saves).'), true)
+        saveSources = null
+        if (tab === 'Setup') renderPane()
+        await refreshSaveSources()
       }
       break
     }
     case 'saves-import': {
       const source = triggerBtn?.dataset.source ?? ''
-      if (source && config.paths.dataDir) {
-        setupBusy = 'saves'
+      const dataDir = triggerBtn?.dataset.destination
+      if (!dataDir || dataDir !== config.paths.dataDir || setupBusy || !saveSources?.some(src => src.dataDir === source)) break
+      const resultKey = 'saves:' + JSON.stringify([dataDir, source])
+      setupBusy = 'saves'
+      renderPane()
+      try {
+        setupResults[resultKey] = await invoke<string>('import_saves', { source, dataDir })
+      } catch (error) {
+        setupResults[resultKey] = String(error)
+      } finally {
+        setupBusy = null
         renderPane()
-        try {
-          setupResults['saves:' + source] = await invoke<string>('import_saves', { source, dataDir: config.paths.dataDir })
-        } catch (error) {
-          setupResults['saves:' + source] = String(error)
-        } finally {
-          setupBusy = null
-          renderPane()
-        }
       }
       break
     }
+    case 'previous-versions':
+      await showPreviousVersions()
+      break
     case 'check-update':
       await checkForUpdates(true)
       break
@@ -3762,7 +4073,30 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
  * ============================================================================ */
 
+// Lock the editable regions, keeping the progress banner and window buttons
+// available. A picker opened before the lock may return even after a failed
+// update. Its result belongs to the previous revision and must be discarded.
+function setUpdateEditingLocked(locked: boolean): void {
+  updateInstalling = locked
+  if (locked) {
+    updateRevision++
+    cacheEdit = undefined
+    const cache = el<HTMLInputElement>('path-cacheDir')
+    if (cache) cache.value = cache.title = config.paths.cacheDir
+    capturingBind = null
+  }
+  for (const region of document.querySelectorAll<HTMLElement>('.rail, .page-head, #pane, .actionbar, #palette-drawer')) {
+    region.inert = locked
+  }
+}
+
+function updateLocksClose(): boolean {
+  return updateInstalling && (updateProgress?.stage === 'installing' || updateProgress?.stage === 'restarting')
+}
+
 function drawUpdateUi(): void {
+  const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
+  if (close) close.disabled = updateLocksClose()
   const version = boot?.appVersion || '0.2.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
@@ -3813,7 +4147,7 @@ function drawUpdateUi(): void {
 
   if (updateInfo?.updateAvailable) {
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
-    const busy = isBusyProcess() || runtimeBusy
+    const busy = isBusyProcess() || runtimeBusy || modsBusy || !!setupBusy
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
@@ -3855,8 +4189,75 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   }
 }
 
-async function installUpdate(): Promise<void> {
-  if (updateInstalling) return
+// Fetch only on request. Keep the selected tag local to this dialog, separate
+// from the latest-version banner and any in-flight startup update check.
+async function showPreviousVersions(): Promise<void> {
+  if (updateInstalling || modsBusy || setupBusy || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker'
+  dialog.setAttribute('aria-labelledby', 'version-title')
+  dialog.innerHTML = `
+    <h2 id="version-title">${tx('Previous versions')}</h2>
+    <p role="status">${tx('Loading versions…')}</p>
+    <div class="select-wrap" hidden>
+      <select class="select-native" aria-label="${tx('Choose a version')}"></select>
+      <span class="select-chevron">${icons.chevron}</span>
+    </div>
+    <div class="version-actions">
+      <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" hidden disabled>${tx('Roll back')}</button>
+    </div>`
+  const title = dialog.querySelector('h2')!
+  const status = dialog.querySelector('p')!
+  const picker = dialog.querySelector('select')!
+  const [cancel, next] = dialog.querySelectorAll('button')
+  dialog.onkeydown = event => {
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+  }
+  cancel.onclick = () => dialog.close()
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  try {
+    const versions = await invoke<UpdateInfo[]>('previous_releases')
+    if (!dialog.open) return
+    if (!versions.length) {
+      status.textContent = t('No older versions available.')
+      return
+    }
+    status.textContent = t('Choose a version')
+    picker.add(new Option(t('Choose a version'), '', true, true))
+    for (const { latestVersion, assetSize } of versions) {
+      const size = assetSize ? ' · ' + formatBytes(assetSize) : ''
+      const option = new Option('v' + latestVersion + size, latestVersion)
+      option.dir = 'ltr'
+      picker.add(option)
+    }
+    picker.parentElement!.hidden = next.hidden = false
+    picker.onchange = () => { next.disabled = !picker.value }
+    picker.focus()
+    next.onclick = () => {
+      const version = picker.value
+      if (!versions.some(v => v.latestVersion === version)) return
+      title.textContent = t('Install VODKA v{0}?', version)
+      status.textContent = t('This replaces VODKA and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
+      picker.parentElement!.hidden = true
+      next.textContent = t('Install and restart')
+      cancel.focus()
+      next.onclick = event => {
+        // A double-click on Roll back must not approve the replacement.
+        if (!dialog.open || event.detail > 1) return
+        dialog.close()
+        void installUpdate('v' + version)
+      }
+    }
+  } catch {
+    status.textContent = t('Could not load previous versions. Check your connection and try again.')
+  }
+}
+
+async function installUpdate(version?: string): Promise<void> {
+  if (updateInstalling || modsBusy || setupBusy) return
   if (isBusyProcess()) {
     setNotice(t('Stop VODKA before installing an update.'), true)
     return
@@ -3865,14 +4266,15 @@ async function installUpdate(): Promise<void> {
     setNotice(t('Wait for runtime installation to finish before updating.'), true)
     return
   }
-  updateInstalling = true
+  setUpdateEditingLocked(true)
   updateDismissed = false
   updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
   updateChrome()
   try {
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+    await flushPendingWrites()
+    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, version: version ?? null })
   } catch (error) {
-    updateInstalling = false
+    setUpdateEditingLocked(false)
     updateProgress = undefined
     setNotice(error, true)
     updateChrome()
@@ -3893,13 +4295,15 @@ function wireEvents(): void {
     }
 
     const button = target.closest<HTMLButtonElement>('button')
-    if (!button) return
+    if (!button || (updateInstalling && !button.closest('.win-controls'))) return
 
     try {
       if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ui-scale]')) {
-          b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
+          const selected = b.dataset.uiScale === button.dataset.uiScale
+          b.setAttribute('aria-checked', String(selected))
+          b.tabIndex = selected ? 0 : -1
         }
         await applyUiScale()
         return
@@ -3924,6 +4328,7 @@ function wireEvents(): void {
           list.splice(idx, 1)
           bindingsState.keys[action] = list
           drawSettingsTabContent()
+          el(`bind-${action}-add`)?.focus({ preventScroll: true })
           void persistBindings(t('Keybind removed'))
         }
         return
@@ -3946,9 +4351,11 @@ function wireEvents(): void {
         capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
         selectTab('Settings')
+        if (button.dataset.focusPath) focusPath(button.dataset.focusPath)
+        else el('category-' + settingsTab)?.focus()
       } else if (button.dataset.tab) {
         capturingBind = null
-        selectTab(button.dataset.tab as Tab)
+        selectTab(button.dataset.tab as Tab, button.getAttribute('role') !== 'tab')
       } else if (button.dataset.settingsTab) {
         capturingBind = null
         settingsTab = button.dataset.settingsTab as SettingsTab
@@ -3992,7 +4399,9 @@ function wireEvents(): void {
       } else if (button.dataset.logFilter) {
         logFilter = button.dataset.logFilter as LogFilter
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-log-filter]')) {
-          b.setAttribute('aria-pressed', String(b.dataset.logFilter === logFilter))
+          const selected = b.dataset.logFilter === logFilter
+          b.setAttribute('aria-checked', String(selected))
+          b.tabIndex = selected ? 0 : -1
         }
         appendConsoleLines(logLines, true)
       } else if (button.dataset.preset) {
@@ -4009,11 +4418,25 @@ function wireEvents(): void {
   })
 
   app.addEventListener('change', event => {
+    if (updateInstalling) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target.dataset.launcherLanguage) {
+    if (target.dataset.mod && target instanceof HTMLInputElement) {
+      const action: ModChange = JSON.parse(decodeURIComponent(target.dataset.mod))
+      const checked = target.checked
+      void changeMods(() => setMod(action, checked))
+    } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
+      setAutoScroll(target.checked)
+    } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
+    } else if (target.dataset.titleSwitch && target instanceof HTMLInputElement) {
+      const key = target.dataset.titleSwitch
+      const off = titleSwitchOff[key]
+      if (off) {
+        saveTitleSetting(key, target.checked ? 'on' : off)
+        refreshSettingsViewPreservingFocus()
+      }
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
@@ -4037,7 +4460,16 @@ function wireEvents(): void {
           key === 'aimSensitivity'
             ? Math.min(0.05, Math.max(0.00005, parsed))
             : Math.min(5, Math.max(0.005, parsed))
-        drawSettingsTabContent()
+        // Update in place: rebuilding the tab here drops the focus Tab is about to move.
+        target.value = String(bindingsState[key])
+        const range = document.querySelector<HTMLInputElement>(`input[data-kb-range="${key}"]`)
+        if (range) {
+          const min = Number.parseFloat(range.min)
+          const max = Number.parseFloat(range.max)
+          const shown = Math.min(max, Math.max(min, bindingsState[key]))
+          range.value = String(shown)
+          range.style.setProperty('--fill', `${((shown - min) / (max - min)) * 100}%`)
+        }
         void persistBindings(t('Sensitivity saved'))
       } else {
         target.value = String(bindingsState[key])
@@ -4053,24 +4485,25 @@ function wireEvents(): void {
   })
 
   app.addEventListener('input', event => {
+    if (updateInstalling) return
     const target = event.target as HTMLInputElement
 
-    if (target.id === 'setting-search') {
+    if (target.dataset.path === 'cacheDir') {
+      // Invalidate older checks as soon as typing resumes, before the next blur.
+      cacheEdit = { value: target.value }
+    } else if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
-      const caret = target.selectionStart
       drawSettingsTabContent()
-      const nextInp = el<HTMLInputElement>('setting-search')
-      if (nextInp) {
-        nextInp.focus()
-        if (caret != null) nextInp.setSelectionRange(caret, caret)
-      }
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
       if (key === 'upscaler_sharpening') {
         const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
         saveTitleSetting(key, steps[idx] ?? 'default', undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'first_person_fov') {
+        saveTitleSetting(key, fovSetting(definitions.get(key)?.choices ?? [], idx), undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
@@ -4093,29 +4526,6 @@ function wireEvents(): void {
       const key = target.dataset.swatchPicker
       const isCore = CORE_TOKEN_KEYS.includes(key as (typeof CORE_TOKEN_KEYS)[number])
       applyTokenColorChange(key, target.value, isCore)
-    } else if (target.dataset.kbBool && bindingsState) {
-      const key = target.dataset.kbBool as
-        | 'nativeAim'
-        | 'invertY'
-        | 'menuMouse'
-        | 'keyboardDriving'
-        | 'nativeActions'
-        | 'wheelWeaponSwitch'
-      bindingsState[key] = (target as HTMLInputElement).checked
-      void persistBindings(t('Saved'))
-    } else if (target.dataset.kbNum && bindingsState) {
-      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
-      const parsed = Number.parseFloat(target.value)
-      if (Number.isFinite(parsed) && parsed > 0) {
-        bindingsState[key] =
-          key === 'aimSensitivity'
-            ? Math.min(0.05, Math.max(0.00005, parsed))
-            : Math.min(5, Math.max(0.005, parsed))
-        drawSettingsTabContent()
-        void persistBindings(t('Sensitivity saved'))
-      } else {
-        target.value = String(bindingsState[key])
-      }
     } else if (target.dataset.swatchHex) {
       const key = target.dataset.swatchHex
       if (isValidHex(target.value)) {
@@ -4145,7 +4555,10 @@ function wireEvents(): void {
   document.addEventListener(
     'keydown',
     event => {
+      capturedButton = null
+      if (updateInstalling || (event.target instanceof Element && event.target.closest('dialog.version-picker'))) return
       if (capturingBind) {
+        if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
         event.preventDefault()
         event.stopPropagation()
         if (event.key === 'Escape') {
@@ -4157,73 +4570,76 @@ function wireEvents(): void {
         if (token) commitCapturedKey(token)
         return
       }
-      if (event.key === 'Escape' && paletteOpen) {
-        event.preventDefault()
-        setPaletteOpen(false)
+      if (paletteOpen) {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          setPaletteOpen(false)
+        }
         return
       }
 
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-      event.preventDefault()
-      settingsTab = 'advanced'
-      if (tab !== 'Settings') selectTab('Settings')
-      else drawSettingsTabContent()
-      el<HTMLInputElement>('setting-search')?.focus()
-      return
-    }
-
-    if (!(event.target instanceof HTMLElement) || !event.target.closest('.rail-nav[role="tablist"]')) return
-    const tabIds = TABS.map(t => t.id)
-    const index = tabIds.indexOf(tab)
-    switch (event.key) {
-      case 'ArrowUp':
-      case 'ArrowLeft':
-        selectTab(tabIds[(index + tabIds.length - 1) % tabIds.length], true)
-        break
-      case 'ArrowDown':
-      case 'ArrowRight':
-        selectTab(tabIds[(index + 1) % tabIds.length], true)
-        break
-      case 'Home':
-        selectTab(tabIds[0], true)
-        break
-      case 'End':
-        selectTab(tabIds[tabIds.length - 1], true)
-        break
-      default:
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        settingsTab = 'advanced'
+        if (tab !== 'Settings') selectTab('Settings')
+        else drawSettingsTabContent()
+        el<HTMLInputElement>('setting-search')?.focus()
         return
-    }
-    event.preventDefault()
-  }, true)
+      }
+
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+      const current = event.target
+      if (!(current instanceof HTMLButtonElement)) return
+      const group = current.closest('[role="tablist"], [role="radiogroup"]')
+      if (!group) return
+      const items = [...group.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+      const next = navigationIndex(event.key, items.indexOf(current), items.length, document.documentElement.dir === 'rtl')
+      if (next === null) return
+      event.preventDefault()
+      if (items[next] !== current) {
+        items[next].focus()
+        items[next].click()
+      }
+    },
+    true,
+  )
 
   document.addEventListener(
     'mousedown',
     event => {
+      capturedButton = null
       if (!capturingBind) return
       const target = event.target as HTMLElement | null
-      if (target?.closest('[data-kb-cancel], [data-kb-bind-esc]')) return
+      if (target?.closest('[data-kb-cancel], [data-kb-bind-esc], #notice button')) return
       event.preventDefault()
       event.stopPropagation()
       const token = mouseButtonToToken(event.button)
-      if (token) commitCapturedKey(token)
-    },
-    true,
-  )
-
-  document.addEventListener(
-    'contextmenu',
-    event => {
-      if (capturingBind) {
-        event.preventDefault()
+      if (token) {
+        capturedButton = event.button
+        commitCapturedKey(token)
       }
     },
     true,
   )
+
+  // Capture completes on mousedown. Its follow-up events must not activate
+  // whichever control appears under the pointer after the row is redrawn.
+  for (const type of ['click', 'auxclick', 'contextmenu'] as const) {
+    document.addEventListener(type, event => {
+      if (capturedButton === event.button && (event.detail > 0 || type === 'contextmenu')) {
+        event.preventDefault()
+        event.stopPropagation()
+      } else if (capturingBind && type === 'contextmenu') {
+        event.preventDefault()
+      }
+    }, true)
+  }
 
   document.addEventListener(
     'wheel',
     event => {
       if (!capturingBind || event.deltaY === 0) return
+      if (event.target instanceof Element && event.target.closest('#notice button')) return
       event.preventDefault()
       event.stopPropagation()
       commitCapturedKey(event.deltaY < 0 ? 'WheelUp' : 'WheelDown')
@@ -4232,6 +4648,7 @@ function wireEvents(): void {
   )
 
   window.addEventListener('focus', () => {
+    if (tab === 'Mods') void refreshMods()
     void refreshSettings()
   })
 
@@ -4316,10 +4733,7 @@ async function applyUiScale(): Promise<void> {
 
 function renderUiScaleControl(): string {
   const current = readUiScale()
-  return `<div class="segmented" role="radiogroup" aria-label="${tx('Interface size')}">${UI_SCALE_CHOICES.map(
-    ([value, label]) =>
-      `<button type="button" class="seg-btn" data-ui-scale="${value}" aria-pressed="${value === current}">${tx(label)}</button>`,
-  ).join('')}</div>`
+  return renderChoices('ui-scale', 'size', 'Interface size', current, UI_SCALE_CHOICES.map(([value, label]) => ({ value, label })))
 }
 
 async function syncWindowMaxState(): Promise<void> {
@@ -4342,7 +4756,7 @@ function mountShell(): void {
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
-        <div class="win-controls" aria-label="${tx('Window controls')}">
+        <div class="win-controls" role="group" aria-label="${tx('Window controls')}">
           <button type="button" class="win-btn" data-action="win-min" title="${tx('Minimize')}" aria-label="${tx('Minimize window')}">${icons.winMin}</button>
           <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="${tx('Maximize')}" aria-label="${tx('Maximize window')}">${icons.winMax}</button>
           <button type="button" class="win-btn close" data-action="win-close" title="${tx('Close')}" aria-label="${tx('Close window')}">${icons.winClose}</button>
@@ -4351,7 +4765,7 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA by skuza">
+          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
             <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
             <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
           </div>
@@ -4359,7 +4773,7 @@ function mountShell(): void {
             ${TABS.map(
               item => `
               <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
-                data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
+                data-tab="${item.id}" title="${tx(item.label)}" aria-controls="pane" aria-selected="${item.id === tab}">
                 ${item.icon}
                 <span class="nav-label">${tx(item.label)}</span>
                 <span class="nav-meta">
@@ -4412,7 +4826,7 @@ function mountShell(): void {
             <span class="live-chip-label" id="topbar-live-label"></span>
           </span>
         </button>
-        <button type="button" class="btn text" data-process="shaders" title="${tx('Translate and cache the game\'s shaders ahead of play')}">
+        <button type="button" class="btn text" data-process="shaders" disabled>
           ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
         </button>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
@@ -4422,7 +4836,7 @@ function mountShell(): void {
     </div>
 
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
-    <aside class="palette-drawer" id="palette-drawer" role="dialog" aria-label="${tx('Palette Studio')}" aria-hidden="true">
+    <aside class="palette-drawer" id="palette-drawer" role="dialog" aria-modal="true" aria-label="${tx('Palette Studio')}" aria-hidden="true">
       <div class="drawer-head">
         <span class="drawer-head-title">${icons.palette}<span>${tx('Palette Studio')}</span></span>
         <button type="button" class="btn sm icon-only ghost" data-action="close-palette" aria-label="${tx('Close Palette Studio')}">${icons.close}</button>
@@ -4436,9 +4850,10 @@ function mountShell(): void {
 }
 
 async function changeLanguage(value: string): Promise<void> {
+  const revision = updateRevision
   const scroll = el('canvas')?.scrollTop ?? 0
   const preference = await setLanguage(value, boot.systemLanguage)
-  if (!preference) return
+  if (!preference || revision !== updateRevision) return
   config.language = preference
   saveFlashText = ''
   if (notice && !notice.error) notice = undefined
@@ -4465,12 +4880,14 @@ async function main(): Promise<void> {
     listen<ProcessStatus>('process-status', ({ payload }) => {
       const wasActive = !!process?.active
       process = payload
+      if (tab === 'Mods' && wasActive !== process.active) renderPane()
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       if (!process.active) {
         stopping = false
+        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
         telemetry.startedAt = null
         if (process.failed && process.message) {
-          const refined = refineFailureNotice(process.message)
+          const refined = refineFailureNotice(process)
           setNotice(refined.text, true, refined.actions)
         } else {
           setNotice(process.message, process.failed)
@@ -4536,16 +4953,8 @@ async function main(): Promise<void> {
     void checkForUpdates(false)
   }, 1200)
 
-  // First start: open PC Setup once so new users see the recommended fixes.
-  let setupSeen = true
-  try {
-    setupSeen = localStorage.getItem('vodka.setupSeen') === '1'
-    localStorage.setItem('vodka.setupSeen', '1')
-  } catch {
-    // No storage: skip the first-run jump.
-  }
-  if (!setupSeen) selectTab('Setup')
-  else void refreshSetup()
+  // Keep the Play checklist visible while recommendations load in the background.
+  void refreshSetup()
 
   void invoke<Hardware>('hardware_info')
     .then(result => {
@@ -4553,9 +4962,10 @@ async function main(): Promise<void> {
       if (tab === 'Play') {
         updateFactsBar()
         updateQuickGraphics()
-      } else if (tab === 'Settings' && settingsTab === 'upscaling') {
+      } else if (tab === 'Settings') {
         drawSettingsTabContent()
-      }
+      } else if (tab === 'Runtimes') renderPane()
+      updateChrome()
       const meta = el('topbar-meta')
       if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
     })

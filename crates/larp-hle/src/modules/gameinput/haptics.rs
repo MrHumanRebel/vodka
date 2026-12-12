@@ -243,12 +243,13 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) {
+    let feedback = super::Feedback::current();
+    if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group);
+                take(group, feedback);
             }
         }
     }
@@ -261,7 +262,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
 ///
 /// # Safety
 /// `group` is the title's `PadHaptics` group, during its output step.
-unsafe fn take(group: usize) {
+unsafe fn take(group: usize, feedback: super::Feedback) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
@@ -288,7 +289,9 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        if let Some(ring) = lock().as_mut()
+            && feedback.allows()
+        {
             ring.push(left, right);
         }
     }
@@ -428,15 +431,21 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
     true
 }
 
+/// Drop mixed audio without tearing down the controller or overriding the
+/// user's choice of haptics backend.
+pub(super) fn clear_pending() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+}
+
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
 /// Safe and idempotent when called repeatedly or when haptics was never started.
 #[cfg(windows)]
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    if let Some(ring) = lock().as_mut() {
-        ring.clear();
-    }
+    clear_pending();
     wake_player();
 }
 
@@ -552,6 +561,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
+    use super::super::Feedback;
     use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -739,6 +749,7 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            let mut applied = Feedback::default();
             tracing::info!(
                 name,
                 channels,
@@ -756,6 +767,22 @@ mod player {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
                     break;
+                }
+                // Reset the dedicated controller stream to discard samples
+                // already submitted to WASAPI, including a fast mute/unmute.
+                let now = Feedback::current();
+                if now != applied {
+                    if applied.enabled() {
+                        client.Stop()?;
+                        client.Reset()?;
+                    }
+                    if now.enabled() {
+                        client.Start()?;
+                    }
+                    applied = now;
+                }
+                if !applied.enabled() {
+                    continue;
                 }
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
@@ -779,7 +806,7 @@ mod player {
                 };
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
-                if got > 0 {
+                if got > 0 && applied.allows() {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                     let out = &mut mixed[..got * channels];
@@ -836,6 +863,63 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_slider_mutes_all_feedback_and_discards_pending_data() {
+        use super::super::{Feedback, playstation};
+
+        // Isolate title settings, the audio ring and the live trigger gate
+        // from the other tests. This fixture opens no hardware devices.
+        const CHILD: &str = "LARP_TEST_CONTROLLER_FEEDBACK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_DS_TRIGGERS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let apply = |strength: u32| {
+            let mut block = [0u8; larp_game::settings::BLOCK_SIZE];
+            block[0x230..0x234].copy_from_slice(&strength.to_le_bytes());
+            // SAFETY: complete private settings block, no title initialized.
+            unsafe { crate::settings::applying(block.as_mut_ptr()) };
+        };
+        apply(10);
+        let original = Feedback::current();
+        let motors = original.motors(10, 20);
+        assert_eq!(motors.speeds(), (10, 20));
+        let mut ring = Ring::new(8);
+        ring.push(&[1.0], &[1.0]);
+        *lock() = Some(ring);
+        playstation::set_live_trigger_intensity("strong");
+        playstation::set_levels(original, 1.0, 1.0);
+        let active = playstation::triggers();
+        assert_ne!(active, playstation::Triggers::default());
+
+        apply(0);
+        assert_eq!(motors.speeds(), (0, 0));
+        assert_eq!(lock().as_ref().unwrap().len, 0);
+        assert_eq!(playstation::triggers(), playstation::Triggers::default());
+        playstation::set_levels(Feedback::current(), 1.0, 1.0);
+        apply(1);
+        // A late event from before the mute must also stay silent.
+        playstation::set_levels(original, 1.0, 1.0);
+        assert_eq!(playstation::triggers(), playstation::Triggers::default());
+        assert_eq!(motors.speeds(), (0, 0));
+        let resumed = Feedback::current();
+        assert_eq!(resumed.motors(10, 20).speeds(), (10, 20));
+        playstation::set_levels(resumed, 1.0, 1.0);
+        assert_eq!(playstation::triggers(), active);
+    }
 
     #[test]
     fn ring_keeps_order_and_drops_oldest() {

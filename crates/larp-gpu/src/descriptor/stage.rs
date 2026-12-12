@@ -555,8 +555,11 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            for f in &framed {
+                // Per-frame views describe placed memory inline. Their title object is never needed.
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -977,11 +980,13 @@ impl Drop for Kept {
     /// resource, so a returned staging slot never retains a dangling
     /// descriptor to a destroyed host resource.
     fn drop(&mut self) {
-        if self.staged.resource.is_some()
+        if let Some(resource) = &self.staged.resource
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
+            // Staged::drop publishes the slot to other threads and retires the resource.
+            // Replace the descriptor while we still own both.
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
         }
     }
 }
@@ -2835,6 +2840,79 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires D3D12 and an isolated staging heap; run with --ignored --exact"]
+    fn kept_drop_uses_the_retained_resource_without_title_data() {
+        use crate::descriptor::host::{LAST_NULL_UAV, write_shift};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+
+        let host = crate::host::host().expect("D3D12 device");
+        let views = crate::descriptor::test_view_heap();
+        views.host().expect("shader-visible view heap");
+        let heap = heap().unwrap();
+        let shifts = heap.shifts.as_deref().expect("raw view shifts");
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Bind, 256).unwrap();
+        let mut texture = None;
+        // SAFETY: a single-texel, single-mip UAV on the host device.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_UINT,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            )
+        }
+        .unwrap();
+
+        for (resource, expected) in [
+            (buffer, D3D12_UAV_DIMENSION_BUFFER),
+            (texture.unwrap(), D3D12_UAV_DIMENSION_TEXTURE2D),
+        ] {
+            // #910: by Live::end only the staged host resource can be trusted.
+            // With neither a title object nor a dimension, null_for always writes 2D.
+            let (mut kept, _) = make_kept(View::Unordered(0, 0, None), 0).ok().unwrap();
+            let Staged { slot, index, .. } = kept.staged;
+            let at = cpu(heap, slot).ptr;
+            assert_eq!(
+                LAST_NULL_UAV.take(),
+                Some((at, D3D12_UAV_DIMENSION_TEXTURE2D))
+            );
+            Arc::get_mut(&mut kept).unwrap().staged.resource = Some(resource);
+            write_shift(Some(shifts), index, 12);
+
+            let mut live = Live::default();
+            live.begin();
+            retire(Ended::Kept(kept));
+            assert_eq!(LAST_NULL_UAV.take(), None);
+            assert_eq!(shifts.held_for_test(index), 12);
+            assert!(!heap.free.lock().unwrap().contains(&slot));
+
+            live.end();
+            assert_eq!(LAST_NULL_UAV.take(), Some((at, expected)));
+            assert_eq!(shifts.held_for_test(index), 0);
+            let free = heap.free.lock().unwrap();
+            assert_eq!(free.iter().filter(|&&s| s == slot).count(), 1);
+        }
+    }
 
     #[test]
     fn batched_mip_index_matches_point_changes_for_sparse_and_reused_handles() {

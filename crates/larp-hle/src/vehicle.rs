@@ -387,6 +387,12 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Whether the supported title has a local player and gameplay input is active.
+pub(crate) fn in_world() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);

@@ -5,6 +5,8 @@
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
+    bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -37,7 +39,11 @@ pub(super) fn section(page: Page) -> &'static str {
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         File {
+            bom,
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
             lines: text.lines().map(str::to_owned).collect(),
         }
     }
@@ -99,8 +105,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }

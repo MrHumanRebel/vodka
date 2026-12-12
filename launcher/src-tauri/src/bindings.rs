@@ -36,15 +36,34 @@ pub const ACTION_KEYS: &[&str] = &[
     "SwitchShoulder",
     "Dive",
     "VehicleAim",
+    "Horn",
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
+    "AircraftPitchForward",
+    "AircraftPitchBack",
+    "AircraftGear",
     "Focus",
     "RightStickMouse",
     "LookUp",
     "LookDown",
     "LookLeft",
     "LookRight",
+];
+
+/// These actions have one runtime slot. Older lists use their first key in game.
+pub const SINGLE_KEY_ACTIONS: &[&str] = &[
+    "Headlights",
+    "QuickThrow",
+    "SwitchShoulder",
+    "Dive",
+    "VehicleAim",
+    "Horn",
+    "Handbrake",
+    "AircraftYawLeft",
+    "AircraftYawRight",
+    "AircraftGear",
+    "RightStickMouse",
 ];
 
 /// Newer native/vehicle/minigame action keys whose defaults are filled in when
@@ -55,9 +74,13 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "SwitchShoulder",
     "Dive",
     "VehicleAim",
+    "Horn",
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
+    "AircraftPitchForward",
+    "AircraftPitchBack",
+    "AircraftGear",
     "Focus",
     "RightStickMouse",
 ];
@@ -121,9 +144,13 @@ impl Default for Bindings {
             ("SwitchShoulder", &["X"][..]),
             ("Dive", &["Ctrl"][..]),
             ("VehicleAim", &["Mouse2"][..]),
+            ("Horn", &["N"][..]),
             ("Handbrake", &["Space"][..]),
             ("AircraftYawLeft", &["Q"][..]),
             ("AircraftYawRight", &["E"][..]),
+            ("AircraftPitchForward", &["Shift"][..]),
+            ("AircraftPitchBack", &["Ctrl"][..]),
+            ("AircraftGear", &["G"][..]),
             ("Focus", &["CapsLock", "Mouse4"][..]),
             ("RightStickMouse", &["Alt"][..]),
             ("LookUp", &["I"][..]),
@@ -307,6 +334,8 @@ const ACTION_ALIASES: &[(&str, &str)] = &[
     ("YawLeft", "AircraftYawLeft"),
     ("aircraft_yaw_right", "AircraftYawRight"),
     ("YawRight", "AircraftYawRight"),
+    ("aircraft_gear", "AircraftGear"),
+    ("LandingGear", "AircraftGear"),
     ("right_stick_mouse", "RightStickMouse"),
 ];
 
@@ -331,7 +360,8 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
     let defaults = Bindings::default();
     let mut b = Bindings {
         enabled: defaults.enabled,
-        sensitivity: 0.135,
+        // What the game uses for a file without the line (not the default file's values).
+        sensitivity: 0.045,
         native_aim: true,
         aim_sensitivity: 0.0015,
         invert_y: false,
@@ -341,12 +371,14 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
         native_actions: defaults.native_actions,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
-        sprint_mode: "click".to_owned(),
+        sprint_mode: "tap".to_owned(),
         keys: ACTION_KEYS
             .iter()
             .map(|&k| (k.to_owned(), Vec::new()))
             .collect(),
     };
+    let mut sprint_mode_set = false;
+    let mut sensitivity_set = false;
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
     for (idx, raw_line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -375,6 +407,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
                 .filter(|v: &f32| v.is_finite() && *v > 0.0)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid Sensitivity"))?;
             b.sensitivity = parsed;
+            sensitivity_set = true;
             continue;
         }
         if key.eq_ignore_ascii_case("AimSensitivity") || key.eq_ignore_ascii_case("MouseSensitivity") {
@@ -429,6 +462,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             continue;
         }
         if key.eq_ignore_ascii_case("SprintMode") {
+            sprint_mode_set = true;
             b.sprint_mode = normalize_sprint_mode(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid SprintMode"))?
                 .to_owned();
@@ -443,11 +477,11 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         let entry = b.keys.entry(action.to_owned()).or_default();
         // The game uses the last assignment for single-key actions. Combining
         // an alias with its replacement would produce an unreadable key list.
-        if BACKFILL_ACTIONS.contains(&action) && action != "Focus" {
+        if SINGLE_KEY_ACTIONS.contains(&action) {
             entry.clear();
         }
+        // An unbound row adds no key. Only single-key actions clear earlier rows.
         if is_unbound(val) {
-            entry.clear();
             continue;
         }
         for part in val.split(',') {
@@ -461,9 +495,30 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             }
         }
     }
+    // Match startup recovery without filling intentional gaps in custom maps.
+    if seen_actions.is_empty() && b.enabled {
+        if !sensitivity_set {
+            b.sensitivity = defaults.sensitivity;
+        }
+        if !sprint_mode_set {
+            b.sprint_mode = defaults.sprint_mode;
+        }
+        b.keys = defaults.keys;
+        return Ok(b);
+    }
     // Backfill newly added native/vehicle/minigame action defaults when reading
     // an older bindings.ini that never specified them.
+    // Existing files can already use N for a different action. Keep that
+    // key and serialize Horn = none instead of masking it on the next save.
+    let horn_key_taken = b.keys.values().flatten().any(|key| key == "N" || key == "0x4E");
+    let pitch_explicit = seen_actions.contains("AircraftPitchForward") || seen_actions.contains("AircraftPitchBack");
     for &action in BACKFILL_ACTIONS {
+        if pitch_explicit && matches!(action, "AircraftPitchForward" | "AircraftPitchBack") {
+            continue;
+        }
+        if action == "Horn" && horn_key_taken {
+            continue;
+        }
         if !seen_actions.contains(action)
             && let Some(def_keys) = defaults.keys.get(action)
         {
@@ -513,6 +568,11 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
                 out.push(norm);
             }
         }
+        // Keep old files editable on load, but never write a list the runtime rejects.
+        ensure!(
+            out.len() <= 1 || !SINGLE_KEY_ACTIONS.contains(&canon),
+            "{canon} accepts only one key. Remove extra bindings before saving."
+        );
         normalized_keys.insert(canon.to_owned(), out);
     }
     b.keys = normalized_keys;
@@ -523,6 +583,10 @@ pub fn format_ini(b: &Bindings) -> String {
     let mut out = String::new();
     out.push_str("# Edit while the game is closed, or live via F10 -> Controls.\n");
     out.push_str("# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.\n");
+    out.push_str(&format!(
+        "# These actions accept only one key each: {}\n",
+        SINGLE_KEY_ACTIONS.join(", ")
+    ));
     out.push_str("# A-Z, 0-9, named keys (CapsLock, Shift, Ctrl, Alt, Mouse1..5, WheelUp/WheelDown, F1..F12,\n");
     out.push_str("# Num0..Num9, Arrows), or Windows virtual key codes such as 0xA2.\n");
     out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity\n");
@@ -555,9 +619,13 @@ pub fn format_ini(b: &Bindings) -> String {
         "SwitchShoulder",
         "Dive",
         "VehicleAim",
+        "Horn",
         "Handbrake",
         "AircraftYawLeft",
         "AircraftYawRight",
+        "AircraftPitchForward",
+        "AircraftPitchBack",
+        "AircraftGear",
         "Focus",
         "RightStickMouse",
     ] {
@@ -730,6 +798,60 @@ mod tests {
     }
 
     #[test]
+    fn settings_only_files_restore_keys_without_overwriting_explicit_unbinds() {
+        let recovered = parse("NativeAim = 0\n# no controls\n").unwrap();
+        assert!(!recovered.native_aim);
+        assert_eq!(recovered.sensitivity, 0.135);
+        assert_eq!(parse(&format_ini(&recovered)).unwrap().sensitivity, 0.135);
+        assert_eq!(parse("NativeAim = 0\nSensitivity = 0.09").unwrap().sensitivity, 0.09);
+        assert_eq!(parse("NativeAim = 0\nA = none").unwrap().sensitivity, 0.045);
+        assert_eq!(parse("Enabled = 0").unwrap().sensitivity, 0.045);
+        assert_eq!(recovered.keys, Bindings::default().keys);
+        assert_eq!(recovered.sprint_mode, Bindings::default().sprint_mode);
+        assert_eq!(parse("SprintMode = click").unwrap().sprint_mode, "click");
+        assert!(parse("Enabled = 0").unwrap().keys["A"].is_empty());
+        assert!(parse("A = none").unwrap().keys["A"].is_empty());
+        assert!(parse("MoveUp = Z").unwrap().keys["A"].is_empty());
+    }
+
+    #[test]
+    fn aircraft_defaults_match_legacy_files_and_custom_bindings_roundtrip() {
+        let defaults = Bindings::default();
+        for b in [defaults, parse("MoveUp = Z\nMoveDown = S").unwrap()] {
+            assert_eq!(b.keys["AircraftPitchForward"], ["Shift"]);
+            assert_eq!(b.keys["AircraftPitchBack"], ["Ctrl"]);
+            assert_eq!(b.keys["AircraftGear"], ["G"]);
+            assert_eq!(parse(&format_ini(&b)).unwrap().keys, b.keys);
+        }
+        let custom = parse(
+            "MoveUp = I, Z\nMoveDown = K\nAircraftPitchForward = Num8, LShift\nAircraftPitchForward = P\n\
+             AircraftPitchBack = Num2\nLandingGear = P\naircraft_gear = Mouse5\nHorn = N",
+        ).unwrap();
+        assert_eq!(custom.keys["AircraftPitchForward"], ["Num8", "LShift", "P"]);
+        assert_eq!(custom.keys["AircraftPitchBack"], ["Num2"]);
+        assert_eq!(custom.keys["AircraftGear"], ["Mouse5"]);
+        let saved = format_ini(&validate_and_normalize(custom.clone()).unwrap());
+        assert_eq!(parse(&saved).unwrap(), custom);
+        let partial = parse("AircraftPitchForward = Num8\nAircraftGear = none").unwrap();
+        assert!(partial.keys["AircraftPitchBack"].is_empty());
+        assert!(partial.keys["AircraftGear"].is_empty());
+        assert_eq!(parse(&format_ini(&partial)).unwrap(), partial);
+    }
+
+    #[test]
+    fn legacy_horn_does_not_take_an_existing_key() {
+        for action in ["Y = n", "Y = 0x4e", "A = Shift, N", "Headlights = N"] {
+            let parsed = parse(action).unwrap();
+            assert!(parsed.keys["Horn"].is_empty());
+            let saved = format_ini(&parsed);
+            assert!(saved.contains("Horn = none"));
+            assert_eq!(parse(&saved).unwrap().keys, parsed.keys);
+        }
+        assert_eq!(parse("Y = N\nHorn = P").unwrap().keys["Horn"], ["P"]);
+        assert_eq!(parse("Y = N\nHorn = N").unwrap().keys["Horn"], ["N"]);
+    }
+
+    #[test]
     fn legacy_bindings_backfill_native_actions_without_clobbering_custom_keys() {
         let legacy = "Sensitivity = 0.12\nMoveUp = W\nA = Enter\nSprint = Shift\nSprintMode = click\n";
         let parsed = parse(legacy).expect("legacy ini should parse");
@@ -739,7 +861,33 @@ mod tests {
         assert!(parsed.native_actions);
         assert!(parsed.keyboard_driving);
         assert_eq!(parsed.keys["Headlights"], vec!["H"]);
+        assert_eq!(parsed.keys["Horn"], vec!["N"]);
         assert_eq!(parsed.keys["Focus"], vec!["CapsLock", "Mouse4"]);
+    }
+
+    #[test]
+    fn single_key_actions_remain_editable_but_cannot_save_multiple_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        assert!(SINGLE_KEY_ACTIONS.contains(&"RightStickMouse"));
+        for &action in SINGLE_KEY_ACTIONS {
+            let original = format!("{action} = Alt, Z\nFocus = CapsLock, Mouse4\n");
+            fs::write(&path, &original).unwrap();
+            let mut b = load(&path).unwrap().bindings;
+            assert_eq!(b.keys[action], ["Alt", "Z"]);
+            let error = save(&path, b.clone()).unwrap_err();
+            assert!(error.to_string().contains(action));
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+            b.keys
+                .insert(action.to_owned(), vec!["z".into(), "Z".into()]);
+            let mut fixed = save(&path, b).unwrap().bindings;
+            assert_eq!(fixed.keys[action], ["Z"]);
+            assert_eq!(fixed.keys["Focus"], ["CapsLock", "Mouse4"]);
+            fixed.keys.get_mut(action).unwrap().clear();
+            save(&path, fixed).unwrap();
+            assert!(load(&path).unwrap().bindings.keys[action].is_empty());
+        }
     }
 
     #[test]
@@ -823,5 +971,30 @@ mod tests {
         assert_eq!(parse(&format_ini(&parsed)).unwrap(), parsed);
         assert!(parse("A = NotAKey\n").is_err());
         assert!(parse("just text\n").is_err());
+    }
+
+    #[test]
+    fn settings_a_file_leaves_out_keep_the_games_defaults() {
+        // The game (crates/larp-hle gameinput/mnk.rs `parse_bindings`) reads a
+        // missing Sensitivity as 0.045 and a missing SprintMode as tap. Saving
+        // writes both lines, so loading must not turn them into other values.
+        let parsed = parse("MoveUp = W\nSprint = Shift\n").unwrap();
+        assert_eq!(parsed.sensitivity, 0.045);
+        assert_eq!(parsed.sprint_mode, "tap");
+        let text = format_ini(&parsed);
+        assert!(text.contains("\nSensitivity = 0.045\n"), "{text}");
+        assert!(text.contains("\nSprintMode = tap\n"), "{text}");
+    }
+
+    #[test]
+    fn an_unbound_row_does_not_remove_keys_from_another_row() {
+        // The game adds the keys of every row of a button, axis, Sprint or
+        // Focus; a `none` row adds nothing and removes nothing.
+        let parsed = parse("A = Shift\nA = none\nSprint = none\nSprint = Z\nFocus = Mouse4\nFocus = off\n").unwrap();
+        assert_eq!(parsed.keys["A"], vec!["Shift"]);
+        assert_eq!(parsed.keys["Sprint"], vec!["Z"]);
+        assert_eq!(parsed.keys["Focus"], vec!["Mouse4"]);
+        // Single-key actions: the last row wins, `none` included.
+        assert!(parse("Headlights = H\nHeadlights = none\n").unwrap().keys["Headlights"].is_empty());
     }
 }

@@ -98,9 +98,11 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         // the loader maps the copy away from its preferred base (Wine always
         // does for DYNAMIC_BASE images), and the loader then reads callbacks
         // from there. Make that entry a no-op.
-        let field_rva = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
+        let field_rva = tls
+            .directory_rva
+            .checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32);
         for (entry, target) in dir64_relocations(&bytes, &info) {
-            if target == field_rva {
+            if Some(target) == field_rva {
                 write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
             }
         }
@@ -147,8 +149,11 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
                 break;
             };
             let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64 {
-                out.push((entry, page + u32::from(e & 0xFFF)));
+            // A sum past 4 GiB names nothing in an image.
+            if e >> 12 == DIR64
+                && let Some(target) = page.checked_add(u32::from(e & 0xFFF))
+            {
+                out.push((entry, target));
             }
         }
         at += block;
@@ -171,4 +176,88 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IMAGE_BASE: u64 = 0x1_4000_0000;
+    const OPT: usize = 0x58;
+    /// Relocation section at RVA 0x2000 and file offset 0x600.
+    const DATA: usize = 0x600;
+
+    fn put(bytes: &mut [u8], at: usize, v: &[u8]) {
+        bytes[at..at + v.len()].copy_from_slice(v);
+    }
+    fn u16_at(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    /// A synthetic PE32+ image with separate TLS and relocation sections.
+    /// The callback array remains in the second section even for a bad TLS RVA.
+    fn image(tls_rva: u32, page: u32, entries: &[u16]) -> Vec<u8> {
+        let mut b = vec![0u8; 0xA00];
+        put(&mut b, 0, b"MZ");
+        put(&mut b, 0x3C, &0x40u32.to_le_bytes());
+        put(&mut b, 0x40, b"PE\0\0");
+        put(&mut b, 0x44, &0x8664u16.to_le_bytes());
+        put(&mut b, 0x46, &2u16.to_le_bytes());
+        put(&mut b, 0x54, &0xF0u16.to_le_bytes());
+        put(&mut b, OPT, &0x20Bu16.to_le_bytes());
+        put(&mut b, OPT + 24, &IMAGE_BASE.to_le_bytes());
+        put(&mut b, OPT + 56, &0x3000u32.to_le_bytes());
+        put(&mut b, OPT + 108, &16u32.to_le_bytes());
+        let size = 8 + 2 * entries.len() as u32;
+        let mut directory = |index: usize, rva: u32, size: u32| {
+            put(&mut b, OPT + 112 + 8 * index, &rva.to_le_bytes());
+            put(&mut b, OPT + 116 + 8 * index, &size.to_le_bytes());
+        };
+        directory(dir::BASERELOC, 0x2000, size);
+        directory(9, tls_rva, 40);
+        for (i, rva, file) in [(0, tls_rva, 0x400u32), (1, 0x2000, DATA as u32)] {
+            let at = OPT + 0xF0 + 40 * i;
+            put(&mut b, at + 8, &0x200u32.to_le_bytes());
+            put(&mut b, at + 12, &rva.to_le_bytes());
+            put(&mut b, at + 16, &0x200u32.to_le_bytes());
+            put(&mut b, at + 20, &file.to_le_bytes());
+        }
+        put(&mut b, 0x418, &(IMAGE_BASE + 0x2100).to_le_bytes());
+        put(&mut b, DATA, &page.to_le_bytes());
+        put(&mut b, DATA + 4, &size.to_le_bytes());
+        for (i, entry) in entries.iter().enumerate() {
+            put(&mut b, DATA + 8 + 2 * i, &entry.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn only_the_callback_pointer_relocation_is_cleared() {
+        let original = image(0x1000, 0x1000, &[0xa010, 0xa018, 0x3018, 0]);
+        let prepared = prepare(&original).unwrap();
+        assert_eq!(layout::read_u64(&prepared.bytes, 0x418), Some(0));
+        assert_eq!(u16_at(&prepared.bytes, DATA + 8), 0xa010);
+        assert_eq!(u16_at(&prepared.bytes, DATA + 10), 0);
+        assert_eq!(u16_at(&prepared.bytes, DATA + 12), 0x3018);
+        assert_eq!(prepared.info.tls.unwrap().callbacks_va, IMAGE_BASE + 0x2100);
+    }
+
+    #[test]
+    fn overflowing_relocations_are_skipped_individually() {
+        let original = image(0x1000, 0xffff_fff0, &[0xa010, 0xa008]);
+        let prepared = prepare(&original).unwrap();
+        assert_eq!(
+            dir64_relocations(&original, &prepared.info),
+            [(DATA + 10, 0xffff_fff8)]
+        );
+        assert_eq!(u16_at(&prepared.bytes, DATA + 8), 0xa010);
+    }
+
+    #[test]
+    fn overflowing_tls_field_never_matches_a_low_relocation() {
+        let original = image(0xffff_fff8, 0, &[0xa010, 0]);
+        let prepared = prepare(&original).unwrap();
+        assert_eq!(layout::read_u64(&prepared.bytes, 0x418), Some(0));
+        assert_eq!(u16_at(&prepared.bytes, DATA + 8), 0xa010);
+    }
 }

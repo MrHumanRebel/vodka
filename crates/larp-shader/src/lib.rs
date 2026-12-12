@@ -52,6 +52,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
@@ -98,12 +99,20 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
+    "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
+    "LARP_COHERENT_VIEWS",
     "LARP_F16_NATIVE",
+    "LARP_HEAP_FIRST_LANE",
     "LARP_INTERP_HIGH_HALF",
     "LARP_LOOP_REPORT",
+    "LARP_LOOP_SHAPE",
+    "LARP_LOOP_SHAPE_DEMOTE",
+    "LARP_LOOP_SHAPE_OFF",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
+    "LARP_NO_LIVE_QUADS",
+    "LARP_PLAIN_INTS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

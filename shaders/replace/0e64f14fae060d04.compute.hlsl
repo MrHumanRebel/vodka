@@ -5690,7 +5690,7 @@ void comp_main()
                     }
                     _19399 = _20951;
                 }
-                uint4 _19400 = WaveActiveBallot(_19378);
+                uint4 _19400 = _19379; // larp#3958: reuse pre-branch ballot
                 uint _19401 = _19400.x;
                 uint _19403 = WaveReadLaneAt(_19399, firstbitlow(_19401));
                 uint _19412 = _19403 + countbits(_19401 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -5737,7 +5737,7 @@ void comp_main()
                             }
                             _19465 = _20950;
                         }
-                        uint4 _19466 = WaveActiveBallot(_19446);
+                        uint4 _19466 = _19447; // larp#3958: reuse pre-branch ballot
                         if (!_19417)
                         {
                             uint _19477 = min(asuint(asfloat(_54.Load<uint>((min((((_118 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);

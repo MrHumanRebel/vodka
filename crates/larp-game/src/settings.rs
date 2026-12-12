@@ -57,6 +57,8 @@ pub enum Target {
     TextureDetail,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
+    /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
+    FirstPersonFov,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -76,6 +78,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// F9 performance overlay size relative to the monitor's text scale.
+    PanelScale,
 }
 
 impl Target {
@@ -96,10 +100,11 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
 
@@ -119,11 +124,13 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::PanelScale => false,
         }
     }
 }
@@ -177,21 +184,23 @@ pub fn title_lists(width: u32, height: u32) -> bool {
 /// The largest the title's UI plane (its second set of back buffers) gets
 /// for a `width` x `height` output, for the back-buffer budget: 3840x2160
 /// for the sizes it lists; for any other, the size `larp-ultrawide` lays
-/// the UI out at (4K proportions: at least 3840x2160 both ways, so
-/// 3840x2400 at 16:10), which on Series S its patches size the plane's
-/// target to. (`uiResolution` itself stays 3840x2160: `larp_hle`
-/// `ui_layout`.)
+/// the UI out at with default HUD scale, including the pause map adjustment
+/// at native scale. On Series S the patches set the plane's target to this
+/// size while `larp_hle` keeps `uiResolution` at 3840x2160.
 pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
     if width == 0 || height == 0 || title_lists(width, height) {
         return (3840, 2160);
     }
     let (w, h) = (f64::from(width), f64::from(height));
-    let k = (2160.0 / h)
+    let mut k = (2160.0 / h)
         .max(3840.0 / w)
         .max(1.0)
         .min(16384.0 / w.max(h));
     if (k - 1.0).abs() <= 1e-3 {
-        return (width, height);
+        if u64::from(width) * 9 == u64::from(height) * 16 {
+            return (width, height);
+        }
+        k = 1.01;
     }
     ((w * k).round() as u32, (h * k).round() as u32)
 }
@@ -227,9 +236,8 @@ pub enum When {
     /// The change goes to the same set as one that takes
     /// effect at once.
     Reset,
-    /// At the next start, for the reason given: the field's only reader
-    /// runs once. An option declared so is given at the launch alone
-    /// ([`Setting::at_launch`]).
+    /// At the next start, for the reason given. Only [`Setting::at_launch`]
+    /// options are excluded from the file and menu.
     Start(&'static str),
 }
 
@@ -298,6 +306,13 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+// Keep the INI text and the slider's numeric steps identical.
+macro_rules! degrees {
+    ($($angle:literal),+ $(,)?) => {
+        &[$(c(stringify!($angle), $angle as f64)),+]
+    };
+}
+
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -315,6 +330,14 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+const PANEL_SCALES: &[Choice] = &[
+    c("75%", 0.75),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+    c("200%", 2.0),
+];
+
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
     c("10%", 0.10),
@@ -363,14 +386,15 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size. The 16:10 sizes are not in
-        // that list: `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // buffers again for a changed size. For unlisted sizes (16:10
+        // and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1200", size(1920, 1200)),
@@ -556,6 +580,22 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Base horizontal field of view at 16:9. Zoom still works.",
+        target: Target::FirstPersonFov,
+        choices: degrees![
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+            110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
@@ -722,6 +762,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    Setting {
+        key: "panel_scale",
+        page: Page::Picture,
+        label: "Performance overlay size",
+        about: "Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen.",
+        target: Target::PanelScale,
+        choices: PANEL_SCALES,
+        when: When::Now,
+        env: Some("LARP_PANEL_SCALE"),
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -730,7 +780,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("a crash was reported after changing reflections during play")),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
@@ -827,9 +877,10 @@ mod tests {
     }
 
     #[test]
-    fn resolution_offers_the_titles_sizes_and_16_10_ones() {
+    fn resolution_offers_listed_and_patched_sizes_in_descending_order() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         let sizes: Vec<(u32, u32)> = def.choices.iter().map(|c| size_of(c.value)).collect();
+        assert!(sizes.windows(2).all(|pair| pair[0] > pair[1]));
         for (w, h) in TITLE_SIZES {
             assert!(sizes.contains(&(w, h)), "{w}x{h}");
             assert!(title_lists(w, h));
@@ -838,20 +889,31 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Every size the title does not list is 16:10, inside
-            // larp-ultrawide's range (640-7680 x 360-4320).
+            // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert_eq!(w * 10, h * 16, "{w}x{h}");
+                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));
-        assert_eq!(ui_plane(3840, 2400), (3840, 2400));
+        assert_eq!(ui_plane(3840, 2400), (3878, 2424));
+        assert_eq!(ui_plane(5120, 2160), (5171, 2182));
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
-        assert_eq!(output_choice("3440x1440"), None);
+        assert_eq!(output_choice("3441x1440"), None);
+    }
+
+    #[test]
+    fn ultrawide_preset_requests_the_any_resolution_patches_at_launch() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert!(def.at_launch());
+        assert_eq!(def.env, Some("LARP_RESOLUTION"));
+        let (w, h) = output_choice(" 3440X1440 ").unwrap();
+        assert_eq!((w, h), (3440, 1440));
+        assert!(!title_lists(w, h));
+        assert_eq!(ui_plane(w, h), (5160, 2160));
     }
 
     #[test]
@@ -864,6 +926,23 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+    }
+
+    #[test]
+    fn panel_scale_is_a_live_picture_setting() {
+        let def = SETTINGS.iter().find(|s| s.key == "panel_scale").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::PanelScale);
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_PANEL_SCALE"));
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+        assert_eq!(def.choices.len(), 5);
+        for (choice, percent) in def.choices.iter().zip([75, 100, 125, 150, 200]) {
+            assert_eq!(choice.text, format!("{percent}%"));
+            assert_eq!(choice.value, f64::from(percent) / 100.0);
+        }
     }
 
     #[test]

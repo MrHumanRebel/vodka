@@ -56,23 +56,36 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Profile storage is independent of pipeline descriptions. The actual
+    // post-processing settings are hashed separately in identity_now.
+    "LARP_DATA_DIR",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
     "LARP_UPLOAD_HEAP_RETAIN",
+    "LARP_HOST_RAM_FLOOR_MB",
     "LARP_ASYNC_RESIDENT",
     "LARP_MIPS_READ_POOL",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
+    "LARP_THIN_THREADS",
+    "LARP_THIN_EARLY_PRIORITY",
+    "LARP_THIN_LARGEST_FIRST",
+    "LARP_THIN_TRACE_MS",
+    "LARP_PSO_BIND_TRACE_US",
+    "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
+    "LARP_RR_FRESH_FRAMES",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
+    "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
+    "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -98,6 +111,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VSYNC",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
+    "LARP_PANEL_SCALE",
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
@@ -117,6 +131,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_INFLATE_CACHE_MB",
+    "LARP_INFLATE_STATS",
+    "LARP_ARENA_KEEP",
     "LARP_SUBRENDER_WORKERS",
     "LARP_ASYNC_COMPUTE",
     "LARP_HEAP_DIRECT",
@@ -506,7 +523,9 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    let _ = crate::host::host();
+    // Key the same active shadow variant as the pipeline workers. Without a
+    // selected adapter there is no reliable replacement identity to reuse.
+    crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
@@ -538,6 +557,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());
+    crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
@@ -713,18 +733,22 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
-            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
+            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
-            "LARP_ASYNC_COMPUTE",
+            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
+            "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+            "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
+            "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
+            "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
             "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
-            "LARP_MFG_UNLOCKER", "LARP_RT", "VKD3D_CONFIG",
+            "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }

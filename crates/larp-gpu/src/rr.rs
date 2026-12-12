@@ -19,8 +19,21 @@ use crate::host::HostList;
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 const FFX_HDR: u32 = 1 << 0;
-const FRESH_FRAMES: u64 = 4;
 const GIVE_UP_AFTER: u64 = 30;
+
+// Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
+// caches hold title addresses, not resource identities. Allow a tighter
+// window but never extend the existing four-frame lifetime.
+const MAX_FRESH_FRAMES: u64 = 4;
+
+fn guide_age_limit(value: &str) -> u64 {
+    value.trim().parse::<u64>().unwrap_or(MAX_FRESH_FRAMES).clamp(1, MAX_FRESH_FRAMES)
+}
+
+fn fresh_frames() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("LARP_RR_FRESH_FRAMES").unwrap_or_default()))
+}
 
 /// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
@@ -31,7 +44,7 @@ static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -333,7 +346,7 @@ pub(crate) fn note_view(words: &[u32]) {
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
     }
 }
 
@@ -362,11 +375,14 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-pub(crate) fn view() -> Option<View> {
+fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if camera_off() {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !fresh.contains(&frame) {
+        return None;
+    }
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -405,7 +421,16 @@ pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
+// The dispatch reset arrives after this frame's bindings. Keep them on
+// a camera cut, but discard every address before a target rebuild.
+pub(crate) fn reset_guides(keep_frame: Option<u64>) {
+    gbuffer::reset(keep_frame);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+}
+
 pub(crate) fn release_guides() {
+    reset_guides(None);
     convert::release_targets();
 }
 
@@ -497,15 +522,17 @@ pub(crate) fn gather(
     } else {
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
-    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
-        return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
+    let limit = fresh_frames();
+    let fresh = now.saturating_sub(limit)..=now;
+    if !fresh.contains(&bound.frame) {
+        return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
     if !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
+            && fresh.contains(&frame)
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
@@ -516,7 +543,7 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view();
+    let view = view(&fresh);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -621,6 +648,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fade_override_can_only_shorten_the_guide_lifetime() {
+        for value in ["", "invalid", "-1", "4", "30", "600"] {
+            assert_eq!(guide_age_limit(value), 4);
+        }
+        assert_eq!(guide_age_limit(" 2 "), 2);
+        assert_eq!(guide_age_limit("0"), 1);
+    }
+
+    #[test]
     fn built_in_map_matches_default_gbuffer() {
         let map = Map::parse(BUILT_IN).unwrap();
         assert_eq!(map.pass, vec![29, 28, 28, 28, 34, 28]);
@@ -628,6 +664,19 @@ mod tests {
         assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
+    }
+
+    #[test]
+    fn invalid_mapped_slots_are_rejected_including_optional_inputs() {
+        for (suffix, expected) in [
+            ("roughness:1", "roughness:1: null slot"),
+            ("roughness:3gloss", "roughness:3: slot past pass length 3"),
+            ("roughness:0a,specmv:1", "specmv:1: null slot"),
+            ("roughness:0a,specmv:3", "specmv:3: slot past pass length 3"),
+        ] {
+            let spec = format!("pass:10/_/28,albedo:2,specular:2,normals:0,{suffix}");
+            assert_eq!(Map::parse(&spec).unwrap_err(), expected);
+        }
     }
 
     #[test]

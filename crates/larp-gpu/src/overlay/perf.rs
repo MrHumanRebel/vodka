@@ -521,9 +521,12 @@ mod sampler {
                 {
                     work.spare = Some(figures);
                 }
-                match ready {
-                    Some(ready) if work.session == session && work.output == output => work.drawn.replace(ready),
-                    other => other,
+                // A larger panel can fail to fit at the same output size.
+                // Clear the previous upload even when preparation returns None.
+                if work.session == session && work.output == output {
+                    std::mem::replace(&mut work.drawn, ready)
+                } else {
+                    ready
                 }
             };
             drop(previous);
@@ -717,7 +720,8 @@ mod sampler {
                 _ => None,
             };
             let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
+            // At high frame rates the graph covers less than one second.
+            for &ms in self.minute.iter().rev() {
                 if sum >= RATE_OVER_MS {
                     break;
                 }
@@ -882,6 +886,26 @@ mod sampler {
                     assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
                 }
             }
+        }
+
+        #[test]
+        fn headline_uses_a_second_even_when_the_graph_holds_less() {
+            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
+            // A 100 ms outlier immediately before the window must stay out.
+            s.minute.push_back(100.0);
+            s.minute.extend([10.0; 40]);
+            s.minute.extend([5.0; 120]);
+            s.times.extend([5.0; GRAPH]);
+            let panel = s.panel();
+            let head = &panel.rows[0].spans;
+            assert_eq!(head[0].text, "160");
+            assert_eq!(head.last().unwrap().text, "6.2 ms");
+
+            // At startup only the available intervals contribute.
+            s.minute = VecDeque::from([20.0, 30.0]);
+            s.times.clone_from(&s.minute);
+            let panel = s.panel();
+            assert_eq!(panel.rows[0].spans[0].text, "40");
         }
 
         #[test]

@@ -9,19 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+// Share the runtime's read-only layout parser. Discovery cannot prune saves.
+#[allow(dead_code)]
+#[path = "../../../crates/larp-hle/src/modules/xgamesave/layout.rs"]
+pub(crate) mod save_layout;
+
 pub(crate) const TITLE: &str = "7952987A";
 
-fn linked(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Directory junctions can report is_dir() too.
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    metadata.is_symlink()
-}
+use save_layout::linked;
 
 fn plain_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !linked(&m))
@@ -36,26 +31,75 @@ fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
-/// Recognize the legacy blobs and committed version layout in xgamesave.
-/// This checks for story data, not the contents of any individual save.
-fn has_story_data(slot: &fs::DirEntry) -> bool {
-    let name = slot.file_name();
-    let name = name.to_string_lossy();
+fn modified_seconds(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Use the same version and manifest date as the runtime, without migrating
+/// legacy blobs, pruning older versions or clearing staged writes.
+fn story_date(slot: &fs::DirEntry) -> Option<u64> {
+    let file = slot.file_name();
+    let name = file.to_str()?;
     if !name.starts_with("SARC") || name.contains('.') || !plain_dir(&slot.path()) {
-        return false;
+        return None;
     }
-    entries(&slot.path()).any(|entry| {
-        let file = entry.file_name();
-        let file = file.to_string_lossy();
-        if !name.contains('~') {
-            return !file.contains('.') && data_file(&entry.path());
+    if !name.contains('~') {
+        let legacy = save_layout::legacy_name(name)?;
+        let versioned = save_layout::container_dir(slot.path().parent()?, &legacy);
+        if versioned.try_exists().ok()? {
+            // Runtime migration defers to a committed slot and refuses to
+            // overwrite a torn one. Do not count its stale predecessor.
+            if !plain_dir(&versioned) {
+                return None;
+            }
+            for child in fs::read_dir(&versioned).ok()? {
+                if save_layout::version_number(child.ok()?.file_name().to_str()?).is_some() {
+                    return None;
+                }
+            }
         }
-        file.strip_prefix('v').is_some_and(|n| {
-            !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u64>().is_ok()
-        }) && plain_dir(&entry.path())
-            && data_file(&entry.path().join("manifest"))
-            && data_file(&entry.path().join("0"))
-    })
+        return save_layout::legacy_contents(&slot.path())
+            .ok()?
+            .blobs
+            .into_iter()
+            .filter(|(_, _, size)| *size > 0)
+            .map(|(_, path, _)| modified_seconds(&path))
+            .max();
+    }
+
+    let (path, manifest) = current_version(&slot.path()).ok()??;
+    (!manifest.blobs.is_empty() && data_file(&path.join("0")))
+        .then(|| modified_seconds(&path.join(save_layout::MANIFEST)))
+}
+
+/// Read-only counterpart of xgamesave::current. A first write may have only
+/// a staged version. Once a version number is occupied, one must be readable.
+fn current_version(dir: &Path) -> io::Result<Option<(PathBuf, save_layout::Manifest)>> {
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(n) = save_layout::version_number(&entry.file_name().to_string_lossy()) {
+            versions.push((n, entry.path()));
+        }
+    }
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    versions.sort_unstable_by_key(|(n, _)| std::cmp::Reverse(*n));
+    for (_, path) in versions {
+        // A torn version permits fallback. A read error stops recovery.
+        if let Some(manifest) = save_layout::complete_manifest(&path)? {
+            return Ok(Some((path, manifest)));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "no complete committed save version",
+    ))
 }
 
 pub(crate) fn story_slots(saves: &Path) -> (usize, u64) {
@@ -66,19 +110,96 @@ pub(crate) fn story_slots(saves: &Path) -> (usize, u64) {
     }
     for profile in entries(saves).filter(|e| plain_dir(&e.path())) {
         for title in entries(&profile.path()).filter(|e| plain_dir(&e.path())) {
-            for slot in entries(&title.path()).filter(has_story_data) {
+            for time in entries(&title.path()).filter_map(|slot| story_date(&slot)) {
                 slots += 1;
-                let time = slot
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
                 newest = newest.max(time);
             }
         }
     }
     (slots, newest)
+}
+
+// Unlike best-effort discovery, a staged scan must not skip unreadable entries.
+fn staged_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+// Match xgamesave::versioned_folder. The readable prefix can be truncated
+// by the writer, so the manifest parser checks the hash against the full name.
+fn versioned_name(dir: &Path) -> Option<&str> {
+    let (name, hash) = dir.file_name()?.to_str()?.rsplit_once('~')?;
+    (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+}
+
+fn legacy_save_name(dir: &Path) -> Option<String> {
+    let name = save_layout::legacy_name(dir.file_name()?.to_str()?)?;
+    let slot = name
+        .strip_prefix("SARC")
+        .is_some_and(|digits| digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()));
+    (name == "Player" || slot).then_some(name)
+}
+
+fn validate_legacy(title: &Path, dir: &Path, name: &str) -> io::Result<()> {
+    // Deletion must quarantine the legacy path even for a committed save.
+    if !plain_dir(dir) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Migration leaves the legacy folder alone when a committed version
+    // already owns this name. A staged write alone does not supersede it.
+    let canonical = save_layout::container_dir(title, name);
+    if canonical.try_exists()? && current_version(&canonical)?.is_some() {
+        return Ok(());
+    }
+    save_layout::legacy_contents(dir).map(|_| ())
+}
+
+fn validate_staged_saves(saves: &Path) -> Result<()> {
+    let mut unusable = Vec::new();
+    for profile in staged_dirs(saves)? {
+        for title in staged_dirs(&profile)? {
+            // A file at a container path can block the runtime's next write.
+            // Check every direct entry, including legacy names before migration.
+            for entry in fs::read_dir(&title)? {
+                let entry = entry?;
+                let path = entry.path();
+                if let Some(prefix) = versioned_name(&path) {
+                    let name =
+                        save_layout::legacy_name(prefix).unwrap_or_else(|| prefix.to_owned());
+                    let blocked = if entry.file_type()?.is_dir() {
+                        current_version(&path).is_err()
+                    } else {
+                        // A backup with a hash-like suffix need not occupy the
+                        // actual container path the runtime will try to open.
+                        save_layout::container_dir(&title, &name)
+                            .as_os_str()
+                            .eq_ignore_ascii_case(path.as_os_str())
+                    };
+                    if blocked {
+                        unusable.push(name);
+                    }
+                } else if let Some(name) = legacy_save_name(&path)
+                    && validate_legacy(&title, &path, &name).is_err()
+                {
+                    unusable.push(name);
+                }
+            }
+        }
+    }
+    unusable.sort_unstable();
+    unusable.dedup();
+    ensure!(
+        unusable.is_empty(),
+        "Unusable save containers: {}. Choose another backup.",
+        unusable.join(", ")
+    );
+    Ok(())
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
@@ -142,6 +263,7 @@ pub(crate) fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let staging = tempfile::tempdir_in(&title)?;
     let staged = staging.path().join("saves");
     let copied = copy_tree(&from, &staged).context("Copying the saves")?;
+    validate_staged_saves(&staged)?;
     ensure!(
         story_slots(&staged).0 > 0,
         "No story saves in {}",
@@ -217,6 +339,192 @@ mod tests {
         assert_eq!(fs::read_dir(title).unwrap().count(), 1);
     }
 
+    fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut tree = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let contents = if path.is_dir() {
+                    pending.push(path.clone());
+                    None
+                } else {
+                    Some(fs::read(&path).unwrap())
+                };
+                tree.insert(path.strip_prefix(root).unwrap().to_owned(), contents);
+            }
+        }
+        tree
+    }
+
+    fn write_version(game: &Path, name: &str, version: &str, blobs: &[&str]) -> PathBuf {
+        let dir = save_layout::container_dir(game, name).join(version);
+        write(
+            &dir.join("manifest"),
+            &save_layout::manifest(name, "", blobs),
+        );
+        write(&dir.join("blobs"), &(blobs.len() as u32).to_le_bytes());
+        for (i, blob) in blobs.iter().enumerate() {
+            write(&dir.join(i.to_string()), blob.as_bytes());
+        }
+        dir
+    }
+
+    #[test]
+    fn good_story_sibling_cannot_mask_broken_containers() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let saves = source.join(TITLE).join("saves");
+        let game = saves.join("0009000000000001/default");
+        let current = temp.path().join("current");
+        write(&current.join(TITLE).join(LEGACY), b"original");
+        write_version(&game, "SARC0001", "v1", &["story"]);
+        let player = write_version(&game, "Player", "v2", &["settings"]);
+        write(&player.join("manifest"), b"torn");
+        write_version(&game, "Player", "v3.new", &["uncommitted"]);
+        let slot = write_version(&game, "SARC0000", "v1", &["story", "extra"]);
+        fs::remove_file(slot.join("1")).unwrap();
+        assert_eq!(story_slots(&saves).0, 1);
+
+        let before = snapshot(temp.path());
+        let error = import_saves(&source, &current).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unusable save containers: Player, SARC0000. Choose another backup."
+        );
+        assert_eq!(snapshot(temp.path()), before);
+    }
+
+    #[test]
+    fn read_error_in_a_sibling_stops_recovery_but_a_torn_version_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let saves = source.join(TITLE).join("saves");
+        let game = saves.join("profile/title");
+        let current = temp.path().join("current");
+        write(&current.join(TITLE).join(LEGACY), b"original");
+        write_version(&game, "SARC0001", "v1", &["story"]);
+        write_version(&game, "Player", "v9", &["settings"]);
+        let newer = save_layout::container_dir(&game, "Player").join("v10/manifest");
+        fs::create_dir_all(&newer).unwrap();
+        let error = import_saves(&source, &current).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unusable save containers: Player. Choose another backup."
+        );
+        assert_unchanged(&current.join(TITLE));
+
+        fs::remove_dir(&newer).unwrap();
+        write(&newer, b"torn");
+        write_version(&game, "Settings", "v1", &[]);
+        write_version(&game, "SARC0000", "v1", &["old"]);
+        write_version(&game, "SARC0000", "v2", &[]);
+        let partial = write_version(&game, "SARC0000", "v3", &["story", "extra"]);
+        fs::remove_file(partial.join("1")).unwrap();
+        assert_eq!(story_slots(&saves).0, 1);
+        let before = snapshot(&saves);
+        import_saves(&source, &current).unwrap();
+        assert_eq!(snapshot(&saves), before);
+        assert_eq!(snapshot(&current.join(TITLE).join("saves")), before);
+    }
+
+    #[test]
+    fn broken_legacy_siblings_block_import_until_superseded() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let saves = source.join(TITLE).join("saves");
+        let game = saves.join("profile/title");
+        let current = temp.path().join("current");
+        write(&current.join(TITLE).join(LEGACY), b"original");
+        write_version(&game, "SARC0001", "v1", &["story"]);
+        write(&game.join("SARC0002/save"), b"legacy");
+        write(&game.join("SARC0002/.display"), b"\xff\xfe");
+        write(&game.join("Player/settings"), b"legacy");
+        write(&game.join("Player/.display"), b"\xff");
+        write_version(&game, "Player", "v1.new", &["settings"]);
+        assert_eq!(story_slots(&saves).0, 1);
+
+        let before = snapshot(temp.path());
+        let error = import_saves(&source, &current).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unusable save containers: Player, SARC0002. Choose another backup."
+        );
+        assert_eq!(snapshot(temp.path()), before);
+
+        write_version(&game, "Player", "v1", &["settings"]);
+        write_version(&game, "SARC0002", "v2", &[]);
+        let before = snapshot(&saves);
+        import_saves(&source, &current).unwrap();
+        assert_eq!(snapshot(&saves), before);
+        assert_eq!(snapshot(&current.join(TITLE).join("saves")), before);
+    }
+
+    #[test]
+    fn files_blocking_container_paths_reject_the_whole_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let saves = source.join(TITLE).join("saves");
+        let game = saves.join("profile/title");
+        let current = temp.path().join("current");
+        write(&current.join(TITLE).join(LEGACY), b"original");
+        write_version(&game, "SARC0001", "v1", &["story"]);
+        write(&game.join("Player"), b"conflict");
+        write(&game.join("SARC0000"), b"conflict");
+        let reject = |expected: &str| {
+            assert_eq!(story_slots(&saves).0, 1);
+            let before = snapshot(temp.path());
+            let error = import_saves(&source, &current).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Unusable save containers: {expected}. Choose another backup.")
+            );
+            assert_eq!(snapshot(temp.path()), before);
+        };
+        reject("Player, SARC0000");
+
+        fs::remove_file(game.join("Player")).unwrap();
+        write_version(&game, "SARC0000", "v1", &[]);
+        reject("SARC0000");
+
+        // Isolate the versioned path collision from the legacy checks.
+        fs::remove_file(game.join("SARC0000")).unwrap();
+        let canonical = save_layout::container_dir(&game, "Player");
+        write(&canonical, b"conflict");
+        reject("Player");
+
+        fs::remove_file(canonical).unwrap();
+        write(&game.join("Player.bak"), b"backup");
+        write(&game.join("SARC0000.old"), b"backup");
+        write(&game.join("Player~0123456789abcdef"), b"unrelated");
+        let before = snapshot(&saves);
+        import_saves(&source, &current).unwrap();
+        assert_eq!(snapshot(&current.join(TITLE).join("saves")), before);
+    }
+
+    #[test]
+    fn unrelated_legacy_and_uncommitted_entries_are_copied_verbatim() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let saves = source.join(TITLE).join("saves");
+        let game = saves.join("profile/title");
+        let current = temp.path().join("current");
+        write(&game.join("SARC0001/save"), b"legacy");
+        write(&game.join("Player/settings"), b"legacy");
+        write(&game.join("PlayerNotes/v1/manifest"), b"unrelated");
+        write(&game.join("SARCnotes/.display"), b"\xff");
+        write(&game.join("notes~x/v1/manifest"), b"notes");
+        write(&game.join("old~0123456789abcdef.gone/v1/manifest"), b"gone");
+        let staged = save_layout::container_dir(&game, "Settings");
+        write(&staged.join("v1.new/manifest"), b"staged");
+        write(&staged.join("v01/manifest"), b"not committed");
+        let nested = save_layout::container_dir(&game.join("archive"), "Player");
+        write(&nested.join("v1/manifest"), b"unrelated");
+        let before = snapshot(&saves);
+        import_saves(&source, &current).unwrap();
+        assert_eq!(snapshot(&current.join(TITLE).join("saves")), before);
+    }
+
     #[test]
     fn only_live_story_slots_are_discovered_and_imported() {
         let temp = tempfile::tempdir().unwrap();
@@ -248,6 +556,95 @@ mod tests {
             fs::read(source.join(TITLE).join(LEGACY)).unwrap(),
             b"legacy"
         );
+    }
+
+    #[test]
+    fn unusable_legacy_slots_never_displace_active_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let saves = source.join(TITLE).join("saves");
+        let game = saves.join("profile/game");
+        let old = game.join("SARC0001");
+        let current = temp.path().join("current");
+        let title = current.join(TITLE);
+        write(&title.join(LEGACY), b"original");
+        let reject = || {
+            assert_eq!(story_slots(&saves).0, 0);
+            assert!(import_saves(&source, &current).is_err());
+            assert_unchanged(&title);
+        };
+        write(&old.join("my notes"), b"personal notes");
+        reject();
+        write(&old.join("save"), b"story");
+        write(&old.join(".display"), b"\xff\xfe");
+        reject();
+        write(&old.join(".display"), b"Slot 1");
+        assert_eq!(story_slots(&saves).0, 1);
+        let versioned = save_layout::container_dir(&game, "SARC0001").join("v1");
+        write(&versioned.join("manifest"), b"torn");
+        reject();
+        write(
+            &versioned.join("manifest"),
+            &save_layout::manifest("SARC0001", "", &["save"]),
+        );
+        write(&versioned.join("0"), b"current");
+        assert_eq!(story_slots(&saves).0, 1);
+    }
+
+    #[test]
+    fn unreadable_newer_manifest_blocks_import_even_with_an_older_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let saves = source.join(TITLE).join("saves");
+        let slot = save_layout::container_dir(&saves.join("profile/game"), "SARC0001");
+        let current = temp.path().join("current");
+        let title = current.join(TITLE);
+        write(&title.join(LEGACY), b"original");
+        write(&slot.join("v1/0"), b"good");
+        write(
+            &slot.join("v1/manifest"),
+            &save_layout::manifest("SARC0001", "", &["save"]),
+        );
+        let bad = slot.join("v2/manifest");
+        fs::create_dir_all(&bad).unwrap();
+        assert!(save_layout::complete_manifest(&slot.join("v2")).is_err());
+        assert_eq!(story_slots(&saves), (0, 0));
+        assert!(import_saves(&source, &current).is_err());
+        assert_unchanged(&title);
+
+        fs::remove_dir(&bad).unwrap();
+        assert_eq!(story_slots(&saves).0, 1);
+        for bytes in [b"".as_slice(), b"torn"] {
+            write(&bad, bytes);
+            assert_eq!(story_slots(&saves).0, 1);
+        }
+    }
+
+    #[test]
+    fn newer_empty_version_hides_old_story_until_a_complete_save_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let saves = temp.path().join(TITLE).join("saves");
+        let slot = save_layout::container_dir(&saves.join("profile/game"), "SARC0001");
+        write(&slot.join("v1/0"), b"story");
+        write(
+            &slot.join("v1/manifest"),
+            &save_layout::manifest("SARC0001", "", &["save"]),
+        );
+        assert_eq!(story_slots(&saves).0, 1);
+        write(
+            &slot.join("v2/manifest"),
+            &save_layout::manifest("SARC0001", "", &[]),
+        );
+        assert_eq!(story_slots(&saves), (0, 0));
+
+        write(&slot.join("v3/0"), b"story");
+        write(
+            &slot.join("v3/manifest"),
+            &save_layout::manifest("SARC0001", "", &["save", "extra"]),
+        );
+        assert_eq!(story_slots(&saves), (0, 0));
+        write(&slot.join("v3/1"), b"data");
+        assert_eq!(story_slots(&saves).0, 1);
     }
 
     #[test]

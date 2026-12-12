@@ -51,8 +51,8 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 
 /// Radians per mouse count at a zoom scale of 1 (Darner's default).
 const DEFAULT_SENS: f32 = 0.0015;
-/// Counts older than this when the look runs again are dropped: the
-/// cameras did not run (a map, a cut-scene), and the camera must not jump.
+/// Discard an inactive burst of mouse motion after 100 ms. This is an
+/// input freshness limit, not a minimum camera frame rate.
 const STALE_US: u64 = 100_000;
 /// If `look_pull` has not run for this long while captured in-world, the title
 /// has locked the gameplay camera (e.g. hotwiring, lockpicking, fishing).
@@ -101,6 +101,46 @@ impl AtomicPair {
     }
 }
 
+/// A slow render frame can outlast STALE_US even with continuous raw input
+/// (#824). Use the last motion packet to distinguish that from an idle mouse.
+/// The camera's existing minigame timeout still bounds accumulated movement.
+struct LookMotion {
+    counts: AtomicPair,
+    last_motion_us: AtomicU64,
+}
+
+impl LookMotion {
+    const fn new() -> Self {
+        Self { counts: AtomicPair::new(), last_motion_us: AtomicU64::new(0) }
+    }
+
+    fn add(&self, dx: i32, dy: i32, now: u64) {
+        if dx != 0 || dy != 0 {
+            // Publish before the release on the counts. A drain that takes
+            // this packet sees a timestamp at least as recent as the packet.
+            self.last_motion_us.store(now, Ordering::Relaxed);
+            self.counts.add(dx, dy);
+        }
+    }
+
+    fn take(&self, last_look: u64, now: u64) -> Option<(i32, i32)> {
+        let counts = self.counts.take();
+        let gap = now.saturating_sub(last_look);
+        if gap >= MINIGAME_LOCK_US
+            || (gap > STALE_US && now.saturating_sub(self.last_motion_us.load(Ordering::Relaxed)) > STALE_US)
+        {
+            return None;
+        }
+        Some(counts)
+    }
+
+    fn clear(&self) {
+        // A timestamp without counts cannot move the camera. Avoid erasing
+        // the timestamp of a new packet racing this clear.
+        self.counts.clear();
+    }
+}
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -111,7 +151,7 @@ static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
 /// Only a tick in which every camera block disabled look routes the mouse
 /// to the stick. A live block unlocks it immediately (see TickLock).
 static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
-static RAW_DELTA: AtomicPair = AtomicPair::new();
+static RAW_DELTA: LookMotion = LookMotion::new();
 static STICK_DELTA: AtomicPair = AtomicPair::new();
 /// When the look last ran (µs since start), and the block, engine tick (ms),
 /// and counts it took: a second camera blending in during the same engine tick
@@ -354,7 +394,6 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
         || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
         || STICK_ROUTED.load(Ordering::Relaxed)
         || radial_wheel_active()
-        || now.saturating_sub(last) > STALE_US
     {
         discard_raw();
         return (0, 0);
@@ -364,7 +403,11 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
         return (last_dx, last_dy);
     }
-    let (dx, dy) = RAW_DELTA.take();
+    let Some((dx, dy)) = RAW_DELTA.take(last, now) else {
+        *latch = (0, 0, 0, 0, 0);
+        larp_gpu::framewarp::discard_mouse();
+        return (0, 0);
+    };
     // Only a fresh drain advances the watermark. A second camera can reuse
     // this latch while new raw packets are already queued for the next tick.
     larp_gpu::framewarp::mark_input_consumed(scale);
@@ -437,25 +480,6 @@ pub(crate) fn set_sensitivity(rad: f32) -> f32 {
 /// Updates live vertical look inversion (`InvertY`).
 pub(crate) fn set_invert_y(on: bool) {
     INVERT_Y.store(on, Ordering::Relaxed);
-}
-
-/// Scales the live 1:1 `AimSensitivity` multiplier by `factor` (clamped to
-/// `0.00005..=0.05` radians/count) and returns the new value.
-pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
-    let mut cur = SENS_BITS.load(Ordering::Relaxed);
-    loop {
-        let base = if cur == 0 { DEFAULT_SENS } else { f32::from_bits(cur) };
-        let next = (base * factor).clamp(0.00005, 0.05);
-        match SENS_BITS.compare_exchange_weak(
-            cur,
-            next.to_bits(),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return next,
-            Err(observed) => cur = observed,
-        }
-    }
 }
 
 /// Whether the mouse is captured for the look now.
@@ -816,7 +840,7 @@ fn raw_input(lparam: isize) {
             // Serialize the pair of writes with the drain in take_delta.
             let _guard = larp_gpu::framewarp::active()
                 .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
-            RAW_DELTA.add(mouse.lLastX, mouse.lLastY);
+            RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
             larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
         }
     }
@@ -1790,6 +1814,39 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    #[test]
+    fn slow_camera_ticks_still_receive_recent_motion() {
+        let motion = super::LookMotion::new();
+        let mut last = 1_000_000;
+        // Frame intervals reported in #824, followed by an ordinary frame.
+        for interval in [103_700, 109_300, 105_700, 110_800, 131_200, 33_300] {
+            let now = last + interval;
+            motion.add(2, -3, last + 1_000);
+            motion.add(-7, 9, now - 2_500);
+            assert_eq!(motion.take(last, now), Some((-5, 6)));
+            assert_eq!(motion.take(now, now + 1), Some((0, 0)));
+            last = now;
+        }
+    }
+
+    #[test]
+    fn stale_motion_and_camera_transitions_do_not_jump() {
+        let motion = super::LookMotion::new();
+        motion.add(10, 30, 1_000);
+        motion.add(0, 0, 115_000); // button-only report cannot refresh motion
+        assert_eq!(motion.take(500, 120_000), None);
+        motion.add(-1, 2, 130_000);
+        assert_eq!(motion.take(120_000, 135_000), Some((-1, 2)));
+
+        // Motion during a long cutscene must not leak into the next camera.
+        let resume = 135_000 + super::MINIGAME_LOCK_US;
+        motion.add(30, -7, resume - 1);
+        assert_eq!(motion.take(135_000, resume), None);
+        motion.add(5, 6, resume + 1);
+        motion.clear();
+        assert_eq!(motion.take(resume, resume + 40_000), Some((0, 0)));
+    }
 
     #[test]
     fn mouse_owner_tells_ours_from_another_window_or_none() {

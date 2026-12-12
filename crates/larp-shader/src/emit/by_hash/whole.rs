@@ -244,4 +244,25 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+
+    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
+    // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
+    // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
+    // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
+    // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
+    // rows alone.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+
+    // VGLALALA/vodka-rdna #39 (c72843e4).
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
+    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
+    // every skip kept and the two host waves exchanging, the squares were gone (frontier
+    // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

@@ -24,6 +24,9 @@
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
+    // - CS_TraceShadowRays_ScreenSpaceOnlyFullRes (whole.rs, WaveWide): the read of LDS[0] at
+    //   0x6324, whose address v1 is set to 0 at 0x631c under the EXEC of 0x6318 only.
+    0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
     //   the translation leaves out (0xf4 / 0xf8 with the reads 0x11c-0x188, 0x1e4 / 0x1e8 with
@@ -58,4 +61,8 @@
     0xf8f50ab85e7b10bb, // CS_DrawBatch
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo (#3531 / #2404)
     0xbad01f53f53248e5, // plane-shot LDS fault (#3531 / #2410)
+    // TemporalResolve1_Alpha and CS_CalcRTClassificationListCounts: a group-memory read from
+    // lanes outside EXEC (frontier 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
+    0x34992f2b65a789a5, // TemporalResolve1_Alpha
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
 ]

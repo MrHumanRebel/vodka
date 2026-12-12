@@ -4,6 +4,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    pub vendor_id: Option<u32>,
     vram_bytes: Option<usize>,
     logical_cores: usize,
     os: String,
@@ -49,7 +50,8 @@ pub fn detect() -> Hardware {
                             .ok()
                     })
                     .filter_map(|adapter| adapter.GetDesc1().ok())
-                    .find(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+                    .find(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                        && (desc.DedicatedVideoMemory > 0 || matches!(desc.VendorId, 0x10de | 0x1002 | 0x8086)))
             })
     };
     let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
@@ -71,6 +73,7 @@ pub fn detect() -> Hardware {
                 .trim_end_matches('\0')
                 .to_owned()
         }),
+        vendor_id: adapter.as_ref().map(|desc| desc.VendorId),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
@@ -81,6 +84,7 @@ pub fn detect() -> Hardware {
 pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
+        vendor_id: None,
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),

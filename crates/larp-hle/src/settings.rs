@@ -27,7 +27,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -85,6 +85,8 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
+            None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
+            Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -129,6 +131,16 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+// Whole degrees, with zero reserved for the game's own camera. The camera
+// reads this on its hot path, including during an uncommitted F10 preview.
+static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+
+/// Horizontal first-person FOV at 16:9, or None to leave the game in control.
+pub fn first_person_fov() -> Option<f32> {
+    let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    (degrees != 0).then_some(f32::from(degrees))
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -151,6 +163,18 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
         .map(Some)
+}
+
+/// LARP_PANEL_SCALE accepts either a percentage (120 or 120%) or the
+/// equivalent factor (1.2). A bare percentage is unique to this setting.
+fn parse_panel_scale_env(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Ok(percent) = text.parse::<f64>()
+        && (75.0..=200.0).contains(&percent)
+    {
+        return Some(percent / 100.0);
+    }
+    parse_scale_env(text, 0.75, 2.0)
 }
 
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
@@ -236,8 +260,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
+        Target::FirstPersonFov => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::PanelScale => parse_panel_scale_env(&text),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -272,6 +298,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -289,6 +316,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -310,29 +338,78 @@ fn ours_status(target: Target) -> String {
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
+        | Target::FirstPersonFov
         | Target::ScreenEffect(_)
         | Target::DrawScale
+        | Target::PanelScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
 }
 
-/// Writes the file's text, through a new file put in its place.
-fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.contains('\0') => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "settings.ini contains NUL bytes (expected UTF-8)",
+        )),
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Flush a private sibling file, then check that the source has not changed
+/// while writing. Never truncate a different writer's pending .ini.new file.
+fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let new = path.with_extension(format!("ini.{}.{id}.new", std::process::id()));
+    let mut file = std::fs::File::create_new(&new)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if read_settings(path)?.as_deref() != previous {
+            return Err(std::io::Error::other("settings.ini changed while saving"));
+        }
+        std::fs::rename(&new, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(new);
+    }
+    result
+}
+
+/// A launcher edit or a temporary sharing violation at startup can make the
+/// in-memory file stale. Apply only the F10 choice to the latest readable text.
+fn save_choice(
+    path: &Path,
+    file: &mut file::File,
+    def: &Setting,
+    value: &str,
+) -> std::io::Result<()> {
+    let previous = read_settings(path)?;
+    let mut pending = match &previous {
+        Some(text) => file::File::parse(text),
+        None => file::File::parse(&file.text()),
+    };
+    pending.set(def.key, value, def.page);
+    save(path, previous.as_deref(), &pending.text())?;
+    *file = pending;
+    Ok(())
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let text = match read_settings(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
             let text = file::default_text();
-            match save(&path, &text) {
+            match save(&path, None, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
                     path.display()
@@ -637,12 +714,14 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::PanelScale => None,
         }
     }
 }
@@ -673,12 +752,14 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::PanelScale => {}
         }
     }
 }
@@ -751,6 +832,12 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // Vibration & Haptics Strength, confirmed at all 11 positions in
+    // 1.0.2.1. The title copies this u32 at +0x1d708fe. Observe it even
+    // when no launcher settings override is active.
+    // SAFETY: block is BLOCK_SIZE bytes and contains this field at +0x230.
+    let strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    crate::modules::gameinput::set_feedback_strength(strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
@@ -1102,6 +1189,109 @@ mod tests {
     use super::*;
 
     #[test]
+    fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::PanelScale).unwrap();
+        assert_eq!(parse(def, "50%"), None);
+        assert_eq!(parse(def, "default"), Some(None));
+        assert!(file::default_text().contains("panel_scale = default\n"));
+        for (text, factor) in [
+            ("120", 1.2), ("120%", 1.2), ("1.2", 1.2), (" 75 % ", 0.75),
+            ("0.75", 0.75), ("200", 2.0), ("2", 2.0), ("200%", 2.0),
+        ] {
+            assert_eq!(parse_panel_scale_env(text), Some(factor), "{text}");
+        }
+        for text in ["50", "74.99%", "200.01", "0.5", "3", "1.2%", "big", "", "NaN", "inf"] {
+            assert_eq!(parse_panel_scale_env(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn panel_scale_menu_saves_resets_and_respects_the_environment() {
+        use larp_gpu::overlay::panel_scale;
+        use std::fs;
+
+        // Isolate the menu state and environment from concurrent settings tests.
+        const CHILD: &str = "LARP_TEST_PANEL_SCALE";
+        let Ok(case) = std::env::var(CHILD) else {
+            for value in ["50", "1.236"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, value)
+                    .env("LARP_PANEL_SCALE", value)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("larp-panel-{}.ini", std::process::id()));
+        let text = "[picture]\nfirst_person_fov = 91\npanel_scale = 75%\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row = SETTINGS.iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .position(|s| s.target == Target::PanelScale)
+            .unwrap();
+        press(TOGGLE);
+        for _ in 0..row {
+            press(DOWN);
+        }
+        if case == "50" {
+            // An invalid override leaves the saved choice editable.
+            assert_eq!(panel_scale(), 75);
+            for (label, percent) in [
+                ("100%", 100), ("125%", 125), ("150%", 150), ("200%", 200), ("default", 100), ("75%", 75),
+            ] {
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(panel_scale(), percent);
+                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("75%", label));
+                assert!(!QUEUED.load(Ordering::Acquire));
+            }
+        } else {
+            assert_eq!(panel_scale(), 124);
+            press(CONFIRM);
+            press(RIGHT);
+            press(CONFIRM);
+            assert_eq!(panel_scale(), 124);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        press(TOGGLE);
+        assert_eq!(first_person_fov(), Some(91.0));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn first_person_fov_has_a_native_default_and_whole_degree_choices() {
+        let def = SETTINGS.iter().find(|s| s.key == "first_person_fov").unwrap();
+        assert_eq!(def.target, Target::FirstPersonFov);
+        assert!(!def.target.in_block());
+        assert_eq!(def.when, When::Now);
+        assert_eq!(parse(def, "default"), Some(None));
+        assert!(file::default_text().contains("first_person_fov = default\n"));
+        assert_eq!(file::values(def), "default, 70 to 120");
+        for (i, value) in (70..=120).enumerate() {
+            assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
+            assert_eq!(def.choices[i].value, f64::from(value));
+        }
+        assert_eq!(parse(def, "90.0"), parse(def, "90"));
+        for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
+            assert_eq!(parse(def, invalid), None);
+        }
+    }
+
+    #[test]
     fn game_default_is_a_display_label_only_for_the_upscaler() {
         for (key, expected) in [("upscaler", "Game Default (TAAU)"), ("reflex", "off")] {
             let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
@@ -1194,6 +1384,58 @@ mod tests {
         assert_eq!(listed_within(1680, 1050), (1664, 936));
         assert_eq!(listed_within(1280, 800), (1280, 720));
         assert_eq!(listed_within(800, 600), (1280, 720));
+    }
+
+    #[test]
+    fn bom_is_not_part_of_a_section_or_the_first_key() {
+        use larp_game::settings::Page;
+        let mut file = file::File::parse("\u{feff}hdr = on\n[picture]\nb = 1\n");
+        let first = file.entries().next().unwrap();
+        assert_eq!((first.line, first.key, first.value), (1, "hdr", "on"));
+        file.set("hdr", "off", Page::Picture);
+        assert_eq!(file.text(), "\u{feff}hdr = off\n[picture]\nb = 1\n");
+        let mut file = file::File::parse("\u{feff}[picture]\r\na = 1\r\n");
+        file.set("b", "2", Page::Picture);
+        assert_eq!(file.text(), "\u{feff}[picture]\r\na = 1\r\nb = 2\r\n");
+        assert_eq!(file::File::parse("\u{feff}; comment\n").strays().count(), 0);
+        assert_eq!(file::File::parse("plain = text\n").text(), "plain = text\n");
+    }
+
+    #[test]
+    fn menu_preserves_unreadable_settings_and_merges_after_recovery() {
+        use std::fs;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-ini-{}-{unique}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.ini");
+        let def = SETTINGS.iter().find(|s| s.target == Target::FirstPersonFov).unwrap();
+        let mut parsed = file::File::parse("");
+        for bytes in [b"\xff\xfeh\0d\0r\0".as_slice(), b"h\0d\0r\0", b"; \xe9"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(save_choice(&path, &mut parsed, def, "85").is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+
+        let actual = "\u{feff}[picture]\r\n; keep this\r\nhdr = on\r\nfirst_person_fov = 80\r\n";
+        fs::write(&path, actual).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            assert!(save_choice(&path, &mut parsed, def, "85").is_err());
+            drop(lock);
+            assert_eq!(fs::read_to_string(&path).unwrap(), actual);
+        }
+        save_choice(&path, &mut parsed, def, "85").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
+        assert!(save(&path, Some(actual), "stale").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(&path).unwrap();
+        save(&path, None, actual).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), actual);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

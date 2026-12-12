@@ -756,3 +756,294 @@ fn bcpack_throughput_compare() {
         }
     }
 }
+
+#[test]
+fn decode_refuses_bad_arguments() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let mut dst = [0u8; 32];
+    for bc in [0, 2, 8, 255] {
+        assert_eq!(
+            decode(bc, &[0; 64], &mut dst, &t),
+            Err(Error("unsupported BC format"))
+        );
+    }
+    let whole = Error("destination is not a whole number of blocks");
+    for bc in [1, 3, 4, 5, 6, 7] {
+        let (block, ..) = bc_params(bc);
+        assert_eq!(decode(bc, &[0; 64], &mut [], &t), Err(whole));
+        assert_eq!(decode(bc, &[0; 64], &mut dst[..block - 1], &t), Err(whole));
+        assert_eq!(decode(bc, &[0; 64], &mut dst[..block + 1], &t), Err(whole));
+        for simd in [false, true] {
+            assert_eq!(
+                decode_impl(bc, &[], &mut dst[..block], &t, simd),
+                Err(Error("the stream ends early or is corrupt"))
+            );
+        }
+    }
+}
+
+#[test]
+fn tables_refuse_files_that_are_not_tables() {
+    assert_eq!(BUILTIN.len(), TABLES_SIZE);
+    for len in [0, 1, TABLES_SIZE - 1, TABLES_SIZE + 1] {
+        let bytes = vec![0u8; len];
+        assert_eq!(
+            Tables::parse_with(&bytes, false).err(),
+            Some(Error("table file has the wrong size"))
+        );
+    }
+    // Model `m`'s bucket `b` is the u16 at `(m * 9 + b) * 2`.
+    let freq_at = |m: usize, b: usize| (m * BUCKETS + b) * 2;
+    for (m, b) in [(0, 0), (0, 1), (127, 8), (64, 3)] {
+        let mut bytes = BUILTIN.to_vec();
+        bytes[freq_at(m, b)..][..2].fill(0);
+        assert_eq!(
+            Tables::parse_with(&bytes, false).err(),
+            Some(Error("a model has an empty bucket")),
+            "model {m} bucket {b}"
+        );
+        let mut bytes = BUILTIN.to_vec();
+        let f = u16::from_le_bytes([bytes[freq_at(m, b)], bytes[freq_at(m, b) + 1]]);
+        let other = if f == u16::MAX { f - 1 } else { f + 1 };
+        bytes[freq_at(m, b)..][..2].copy_from_slice(&other.to_le_bytes());
+        assert_eq!(
+            Tables::parse_with(&bytes, false).err(),
+            Some(Error("a model does not tile 65536")),
+            "model {m} bucket {b}"
+        );
+    }
+    // Buckets past a model's alphabet are not read: model 0 has two.
+    let mut bytes = BUILTIN.to_vec();
+    bytes[freq_at(0, 2)..freq_at(1, 0)].fill(0xa5);
+    assert!(Tables::parse_with(&bytes, false).is_ok());
+}
+
+/// The window table and the reciprocals against their definitions: a slot's
+/// bucket is the last that starts at or below it, and the offset inside the
+/// bucket divides exactly.
+#[test]
+fn slot_lookup_matches_a_linear_search_and_a_division() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    for m in 0..MODELS {
+        let used = m / 16 + 2;
+        assert_eq!(t.start[m][0], 0);
+        assert!(t.start[m][used..].iter().all(|&s| s == 1 << 16));
+        let edges = t.start[m][1..used].iter().flat_map(|&s| [s - 1, s]);
+        for slot in (0..1u32 << 16).step_by(61).chain(edges).chain([0xffff]) {
+            let b = bucket_of(&t, m as u8, slot);
+            let linear = (0..used).rfind(|&b| t.start[m][b] <= slot).unwrap();
+            assert_eq!(b, linear, "model {m} slot {slot}");
+            let offset = slot - t.start[m][b];
+            let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
+            assert_eq!(q, offset / t.freq[m][b], "model {m} slot {slot}");
+            if b > 0 {
+                assert!(q < 1 << (b - 1), "model {m} slot {slot}");
+            }
+        }
+    }
+}
+
+#[test]
+fn references_reach_history_then_the_dictionary() {
+    // One symbol each: the endpoint reference is a zigzag step from the
+    // index reference, modulo 256.
+    assert_eq!(references(&[0, 0], false), (0, 0));
+    assert_eq!(references(&[0, 7], false), (7, 7));
+    assert_eq!(references(&[1, 7], false), (6, 7));
+    assert_eq!(references(&[2, 7], false), (8, 7));
+    assert_eq!(references(&[1, 0], false), (255, 0));
+    assert_eq!(references(&[2, 255], false), (0, 255));
+    // Two 4-bit symbols each, the first on the even bits.
+    assert_eq!(references(&[0, 0, 1, 0], true), (1, 1));
+    assert_eq!(references(&[0, 0, 0, 1], true), (2, 2));
+    assert_eq!(references(&[0, 0, 15, 15], true), (255, 255));
+    assert_eq!(references(&[1, 0, 3, 0], true), (4, 5));
+    assert_eq!(references(&[0, 1, 0xf3, 0xf0], true), (6, 5));
+    for (a, b) in (0..=255u8).zip((0..=255u8).cycle().skip(77)) {
+        let naive = (0..4).fold(0, |acc, k| {
+            acc | (a >> k & 1) << (2 * k) | (b >> k & 1) << (2 * k + 1)
+        });
+        assert_eq!(interleave(a, b), naive, "{a} {b}");
+    }
+
+    let history: [usize; HISTORY] = std::array::from_fn(|i| 1000 + i);
+    let dictionary: Vec<usize> = (2000..2000 + DICTIONARY).collect();
+    let zero = 0;
+    let at = |i, r| *pick(i, r, &history, &dictionary, &zero);
+    assert_eq!(at(0, 0), 0);
+    assert_eq!(at(700, 0), 0);
+    // Block 0 has only the dictionary; block 3 three blocks of history.
+    assert_eq!(at(0, 1), 2000);
+    assert_eq!(at(0, 255), 2254);
+    assert_eq!(at(3, 3), 1000);
+    assert_eq!(at(3, 1), 1002);
+    assert_eq!(at(3, 4), 2000);
+    assert_eq!(at(3, 255), 2251);
+    assert_eq!(at(254, 255), 2000);
+    assert_eq!(at(255, 255), 1000);
+    // The history is a ring of the last 256 blocks.
+    assert_eq!(at(256, 1), 1255);
+    assert_eq!(at(256, 255), 1001);
+    assert_eq!(at(1000, 232), 1000);
+}
+
+#[test]
+fn residuals_unfold_as_zigzag() {
+    assert_eq!([0, 1, 2, 3, 4, 31].map(|v| zz::<5>(v)), [0, 31, 1, 30, 2, 16]);
+    assert_eq!([0, 1, 2, 63].map(|v| zz::<6>(v)), [0, 63, 1, 32]);
+    assert_eq!([0, 1, 2, 254, 255].map(|v| zz::<8>(v)), [0, 255, 1, 127, 128]);
+}
+
+#[test]
+fn index_sums_wrap_at_their_width_and_rescale_the_reference() {
+    // The chunked decoder adds 16 lanes at once; check one lane of it.
+    let add_index = |cur: i16, bits: u8, refv: i16, ref_bits: u8| {
+        let mut dst = [0i16; 16];
+        add_indices_16(&[cur; 16], bits, &[refv; 16], ref_bits, &mut dst);
+        dst[0]
+    };
+    assert_eq!(add_index(1, 3, 2, 3), 3);
+    assert_eq!(add_index(3, 3, 3, 3), -2);
+    assert_eq!(add_index(-4, 3, -1, 3), 3);
+    assert_eq!(add_index(7, 4, 1, 4), -8);
+    // A 2-bit reference under a 3-bit index counts double, and the reverse
+    // loses its low bit.
+    assert_eq!(add_index(0, 3, 1, 2), 2);
+    assert_eq!(add_index(1, 3, -1, 2), -1);
+    assert_eq!(add_index(0, 2, 3, 3), 1);
+    assert_eq!(add_index(0, 2, -4, 3), -2);
+    // No reference, or one whose width is no width; no index at all.
+    assert_eq!(add_index(-3, 4, 5, 0), -3);
+    assert_eq!(add_index(2, 4, 5, 17), 2);
+}
+
+#[test]
+fn bc7_precisions_follow_the_mode_the_p_bit_and_the_rotation() {
+    // Mode in bits 0-2, rotation in bits 3-4.
+    assert_eq!(bc7_precision(0), [5, 4, 4, 0]);
+    assert_eq!(bc7_precision(1), [7, 6, 6, 0]);
+    assert_eq!(bc7_precision(2), [5, 5, 5, 0]);
+    assert_eq!(bc7_precision(6), [8, 7, 7, 7]);
+    assert_eq!(bc7_precision(7), [6, 5, 5, 5]);
+    assert_eq!(bc7_precision(4), [5, 5, 5, 6]);
+    assert_eq!(bc7_precision(4 | 1 << 3), [6, 5, 5, 5]);
+    assert_eq!(bc7_precision(4 | 2 << 3), [5, 6, 5, 5]);
+    assert_eq!(bc7_precision(5 | 3 << 3), [7, 7, 8, 7]);
+    // The other control bits play no part.
+    assert_eq!(bc7_precision(5 | 0xffe0), [7, 7, 7, 8]);
+}
+
+/// A stream whose lanes decode to `records`: one fragment per lane at the
+/// lane's full alphabet.
+fn encode_records(t: &Tables, bc: u8, records: &[u8]) -> Vec<u8> {
+    let (_, widths, per) = bc_params(bc);
+    let stride = widths.len() * per;
+    let lane_bytes = widths
+        .iter()
+        .enumerate()
+        .map(|(j, &width)| {
+            let mut syms: Vec<u8> = records
+                .chunks_exact(stride)
+                .flat_map(|r| &r[j * per..(j + 1) * per])
+                .copied()
+                .collect();
+            // A pad symbol: a lane that is done waits instead of asking for more.
+            syms.push(0);
+            let shape = (0..16)
+                .find(|&s| t.freq[usize::from(width) * 16 + usize::from(s)][0] > 1)
+                .unwrap();
+            encode_fragment(t, width, 0, shape, true, &syms).into()
+        })
+        .collect();
+    interleave_lanes(
+        t,
+        widths,
+        per,
+        records.len() / stride,
+        lane_bytes,
+        Some(records),
+    )
+}
+
+/// Whole streams through [`decode`]: a block that names a dictionary entry,
+/// the same block one further on (the entry is one more back), a block of
+/// zero residuals on its predecessor, and a block on nothing.
+#[test]
+fn blocks_rebuild_from_the_dictionary_and_from_history() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    // Per rank table, the symbol of index residuals of zero.
+    let still = |rank: &[u8]| rank.iter().position(|&v| v == 0).unwrap() as u8;
+    let (still1, still3a, still3c) = (still(&t.rank1), still(&t.rank3a), still(&t.rank3c));
+    let (still4, still5) = (still(&t.rank4), still(&t.rank5));
+    let valid_ctrl7: Vec<usize> = (0..512).filter(|&i| t.ctrl7[i] != 0).collect();
+    let mut rng = Rng(0x0BAD_5EED_CAFE_F00D);
+    for round in 0..24 {
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let (block, widths, per) = bc_params(bc);
+            let stride = widths.len() * per;
+            let entry = 1 + rng.range(DICTIONARY - 1);
+            // The reference symbols naming `r` for both endpoints and indices.
+            let refer = |rec: &mut [u8], r: usize| {
+                if per == 2 {
+                    let even = (0..4).fold(0, |acc, k| acc | (r >> (2 * k) & 1) << k) as u8;
+                    let odd = (0..4).fold(0, |acc, k| acc | (r >> (2 * k + 1) & 1) << k) as u8;
+                    rec[..4].copy_from_slice(&[0, 0, even, odd]);
+                } else {
+                    rec[..2].copy_from_slice(&[0, r as u8]);
+                }
+            };
+            let mut records = vec![0u8; 4 * stride];
+            let (first, rest) = records.split_at_mut(stride);
+            for (j, &width) in widths.iter().enumerate() {
+                for p in 0..per {
+                    first[j * per + p] = rng.small_sym(1 << (width + 1));
+                }
+            }
+            if bc == 6 {
+                first[30] = rng.range(14) as u8;
+            } else if bc == 7 {
+                let code = valid_ctrl7[rng.range(valid_ctrl7.len())];
+                first[30] = (code & 31) as u8;
+                first[31] = (code >> 5) as u8;
+            }
+            refer(first, entry);
+            let (second, rest) = rest.split_at_mut(stride);
+            second.copy_from_slice(first);
+            refer(second, entry + 1);
+            let (third, fourth) = rest.split_at_mut(stride);
+            refer(third, 1);
+            for rec in [third, fourth] {
+                match bc {
+                    1 => rec[8..].fill(still1),
+                    3 => {
+                        rec[6..14].fill(still3a);
+                        rec[20..].fill(still3c);
+                    }
+                    4 => rec[4..].fill(still4),
+                    5 => rec[8..].fill(still5),
+                    // The mode and the partition are the block's own.
+                    _ => rec[30..].copy_from_slice(&first[30..]),
+                }
+            }
+
+            let src = encode_records(&t, bc, &records);
+            let mut out = vec![0xeeu8; 4 * block];
+            decode(bc, &src, &mut out, &t).unwrap();
+            let mut scalar = vec![0x11u8; 4 * block];
+            decode_impl(bc, &src, &mut scalar, &t, false).unwrap();
+            assert_eq!(out, scalar, "BC{bc} round {round}");
+            let blocks: Vec<&[u8]> = out.chunks_exact(block).collect();
+            assert_eq!(blocks[0], blocks[1], "BC{bc} round {round}");
+            assert_eq!(blocks[1], blocks[2], "BC{bc} round {round}");
+            // Endpoints 0 are stored 128 up in BC4 halves; all else is 0.
+            let nothing: &[u8] = match bc {
+                1 => &[0; 8],
+                3 => &[0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                4 => &[0x80, 0x80, 0, 0, 0, 0, 0, 0],
+                5 => &[0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0, 0, 0, 0, 0, 0],
+                _ => continue,
+            };
+            assert_eq!(blocks[3], nothing, "BC{bc} round {round}");
+        }
+    }
+}

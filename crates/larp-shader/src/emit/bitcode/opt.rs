@@ -617,7 +617,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -6084,6 +6084,20 @@ impl Module {
                 if self.is_host_table_read(idx) {
                     return in_header;
                 }
+                // A constant read through a handle the program picks from the
+                // view heap only runs where the slot holds a constant view: the
+                // scalar load reads the host's table of strides first and reads
+                // the slot as raw bytes where it holds a buffer view. Moved out
+                // of that branch, the read takes a buffer view's descriptor for
+                // a constant view's, and the card fetches from an address that
+                // no allocation owns. A read of a bound constant view has no
+                // such guard and may move.
+                if short.starts_with("cbufferLoadLegacy") {
+                    return in_header
+                        || args
+                            .get(1)
+                            .is_some_and(|&h| self.singleton_binding(h).is_some());
+                }
                 true
             }
             _ => true,
@@ -11182,6 +11196,109 @@ mod pr3145_tests {
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
             .count();
         assert_eq!(hdr_loads, 1);
+    }
+
+    #[test]
+    fn a_constant_read_from_a_heap_slot_stays_in_its_branch_of_a_loop() {
+        let Kit {
+            mut m,
+            b: pre,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            heap_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let cb_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let cbuffer = m.function(
+            "dx.op.cbufferLoadLegacy.i32",
+            cb_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let gid_ty = m.func_ty(i32t, vec![i32t]);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let four = m.i32(4);
+        let cbv_kind = m.i8(2);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, cbv_kind]);
+        let thirteen = m.i32(13);
+        let size = m.i32(0x1_0000);
+        let props = m.aggregate(props_ty, &[thirteen, size]);
+        let op_create = m.i32(217);
+        let op_heap = m.i32(218);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let f_false = m.bool(false);
+
+        let hdr = m.new_block();
+        let arm = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let slot = m.call(pre, gid_fn, vec![zero]);
+        let raw_heap = m.call(pre, create_heap, vec![op_heap, slot, f_false, f_false]);
+        let heap = m.call(pre, annotate, vec![op_ann, raw_heap, props]);
+        let raw_bound = m.call(pre, create, vec![op_create, bind, zero, f_false]);
+        let bound = m.call(pre, annotate, vec![op_ann, raw_bound, props]);
+        m.terminate(pre, Term::Br(hdr));
+
+        let iv = m.phi(hdr, i32t);
+        let constant_view = m.cmp(hdr, pred::EQ, slot, zero);
+        m.terminate(hdr, Term::CondBr(constant_view, arm, latch));
+
+        let from_heap = m.call(arm, cbuffer, vec![op_cb, heap, zero]);
+        let from_bound = m.call(arm, cbuffer, vec![op_cb, bound, zero]);
+        m.call(arm, writes, vec![from_heap, from_bound]);
+        m.terminate(arm, Term::Br(latch));
+
+        let next_iv = m.bin(latch, Bin::Add, iv, one);
+        m.set_phi(iv, vec![(zero, pre), (next_iv, latch)]);
+        let more = m.cmp(latch, pred::IULT, next_iv, four);
+        m.terminate(latch, Term::CondBr(more, hdr, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE);
+
+        let reads_in = |b: usize| -> Vec<V> {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.cbufferLoadLegacy.i32")
+                })
+                .map(|&id| V::Inst(id))
+                .collect()
+        };
+        assert_eq!(
+            reads_in(arm),
+            vec![from_heap],
+            "the heap slot's constant read stays behind its check"
+        );
+        assert_eq!(
+            reads_in(pre),
+            vec![from_bound],
+            "the bound constant view's read leaves the loop"
+        );
     }
 
     #[test]

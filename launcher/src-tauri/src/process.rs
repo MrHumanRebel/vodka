@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
-    config::{self, Config, GAME_EXE},
+    config::{self, Config, GAME_EXE, PlayStationInput},
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -44,6 +44,8 @@ struct Status {
     done: Option<u64>,
     total: Option<u64>,
     failed: bool,
+    cancelled: bool,
+    startup_error: Option<StartupError>,
 }
 
 #[derive(Serialize, Clone)]
@@ -75,7 +77,17 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    // PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too.
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for c in text.chars() {
+        quoted.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// A declined UAC prompt exits 1223 (ERROR_CANCELLED), not `exit $null` (0).
@@ -117,6 +129,54 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
         "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
         audit.foreign_files.len(),
     ));
+}
+
+const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
+
+// A manual uninstall can leave the backup and INI beside the restored
+// loader. Only read contents when the two nonempty files are the same size.
+fn different_loaders(game_dir: &Path) -> std::io::Result<bool> {
+    let original = game_dir.join("amd_fidelityfx_loader_xbox_original.dll");
+    let active = game_dir.join("amd_fidelityfx_loader_xbox.dll");
+    let (a, b) = (original.metadata()?, active.metadata()?);
+    if !a.is_file() || !b.is_file() || a.len() == 0 || b.len() == 0 {
+        return Ok(false);
+    }
+    if a.len() != b.len() {
+        return Ok(true);
+    }
+    let (mut original, mut active) = (File::open(original)?, File::open(active)?);
+    let (mut left, mut right) = ([0; 8192], [0; 8192]);
+    let mut remaining = a.len();
+    while remaining > 0 {
+        let n = remaining.min(left.len() as u64) as usize;
+        original.read_exact(&mut left[..n])?;
+        active.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(true);
+        }
+        remaining -= n as u64;
+    }
+    Ok(false)
+}
+
+/// TrueKeys needs WM_INPUT on the game window (#250). Its INI can survive an
+/// uninstall, and the original loader may have been renamed before the replacement
+/// was installed. Require all three files before changing the Play child.
+fn apply_truekeys_compat(
+    child: &mut Command,
+    kind: Kind,
+    game_dir: &Path,
+    user_value: Option<&std::ffi::OsStr>,
+) -> bool {
+    if kind != Kind::Play || user_value.is_some() || game_dir.as_os_str().is_empty() {
+        return false;
+    }
+    if !game_dir.join("truekeys.ini").is_file() || !different_loaders(game_dir).unwrap_or(false) {
+        return false;
+    }
+    child.env(RAW_MOUSE_THREAD, "0");
+    true
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
@@ -257,6 +317,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
+    "LARP_MODS_DIR",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
@@ -281,12 +342,17 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
         "VODKA Executable is set to vodka-launcher.exe (the launcher itself). Select vodka.exe in Settings -> Game & Paths."
     );
+    if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
+        anyhow::bail!(reason);
+    }
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
     child
@@ -422,8 +488,17 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_MFG_UNLOCKER", mfg);
         // VODKA already configures the unlocker: keep its first-launch menu closed.
         let ini = root.join(MFG_UI_INI);
-        let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text) {
+        // Only a missing file is an empty one: a file that cannot be read as
+        // text keeps the user's settings instead of being replaced.
+        let text = match fs::read_to_string(&ini) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+            Err(error) => {
+                eprintln!("could not read {}: {error}", ini.display());
+                None
+            }
+        };
+        if let Some(seen) = text.as_deref().and_then(mfg_menu_marked_seen) {
             if let Err(error) = fs::write(&ini, seen) {
                 eprintln!("could not write {}: {error}", ini.display());
             }
@@ -469,6 +544,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             if launch.perf_overlay { "1" } else { "0" },
         )
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    // Optional mods never block shader preparation or Play. A missing
+    // custom folder is reported in Mods and can be cleared there.
+    if launch.disable_native_mods {
+        child.env(NATIVE_MODS_OVERRIDE, "1");
+    } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
+        child.env("LARP_MODS_DIR", dir);
+    }
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }
@@ -486,6 +568,24 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
+    }
+    // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
+    // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
+    // is a diagnostic override and still reaches the game with this off.
+    if launch.gpu_crash_diagnostics {
+        child.env("LARP_D3D12_DRED", "1");
+    }
+    // Auto inherits both overrides, including a disabled HID reader. Native
+    // wins over SDL in the runtime, so reset that preference when requesting
+    // SDL. Auto mode still allows HID fallback if SDL cannot open the pad.
+    match launch.ds_input {
+        PlayStationInput::Auto => {}
+        PlayStationInput::Native => {
+            child.env("LARP_DUALSENSE", "native").env("LARP_DS_SDL", "0");
+        }
+        PlayStationInput::Sdl => {
+            child.env("LARP_DUALSENSE", "auto").env("LARP_DS_SDL", "1");
+        }
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
@@ -529,6 +629,25 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+// Older runtimes accept these Full and Fast spellings too. Balanced needs
+// a newer runtime and must never silently run a different preparation mode.
+fn prepare_args(mode: &str) -> &'static [&'static str] {
+    match mode {
+        "fast" => &[],
+        "balanced" => &["--prepare-mode", "balanced"],
+        _ => &["--pipelines"],
+    }
+}
+
+fn unsupported_preparation(lower: &str) -> bool {
+    (lower.contains("--prepare-mode") && lower.contains("unexpected argument"))
+        || (lower.contains("prepare-shaders")
+            && (lower.contains("unrecognized subcommand")
+                || lower.contains("unknown command")
+                || lower.contains("unexpected argument")
+                || lower.contains("unknown subcommand")))
 }
 
 fn progress(text: &str) -> Option<(u64, u64)> {
@@ -575,16 +694,197 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum StartupError {
+    Agility,
+    GameBuild,
+}
+
+/// Evidence for #908 must arrive in order from the same child's stderr.
+#[derive(PartialEq)]
+enum SdkFailure {
+    Host,
+    Thrown,
+    Xdxr,
+}
+
+fn packs_breakpoint(header: &str) -> bool {
+    header
+        .strip_prefix("larp: unhandled exception 0x80000003 at larp-image-")
+        .and_then(|site| site.strip_suffix(".dll+0x4da6315"))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    /// The most recent Rust panic. Earlier panics may have been caught.
+    panic: Option<String>,
+    /// The latest runtime fault header and any following title output.
+    fault: Vec<String>,
+    terminal: Option<StartupError>,
+    sdk: Option<SdkFailure>,
+    /// #927: receipt time, stderr line number and archive offset of the last two failures.
+    packs: [Option<(Instant, u64, u64)>; 2],
+    stderr_lines: u64,
+    packs_breakpoint: Option<Instant>,
+}
+
+impl Diagnostics {
+    fn observe(&mut self, line: &Line, lower: &str) {
+        if let Some(at) = lower.find("panicked at ") {
+            self.panic = Some(line.text[at..].trim().to_owned());
+        }
+        let trimmed = lower.trim();
+        if trimmed.starts_with("larp: unhandled exception ")
+            || trimmed.starts_with("larp: host gpu failure:")
+            || trimmed.starts_with("larp: windows commit limit reached")
+            || trimmed.starts_with("llvm error: out of memory")
+        {
+            // #908: the runtime can continue after device creation failed. Only
+            // the matching throw in this child can tie a later fault to the SDK.
+            self.sdk = (self.sdk == Some(SdkFailure::Host)
+                && line.source == "stderr"
+                && sdk_throw(trimmed))
+            .then_some(SdkFailure::Thrown);
+            // Consume the pair once, even on a different fault. Allow for the
+            // first-chance stack (up to 40 frames plus registers and TLS).
+            let [older, _] = std::mem::take(&mut self.packs);
+            self.packs_breakpoint = (line.source == "stderr"
+                && older.is_some_and(|(at, n, _)| {
+                    at.elapsed() <= Duration::from_secs(2) && self.stderr_lines - n < 64
+                })
+                && packs_breakpoint(trimmed))
+            .then(Instant::now);
+            self.fault.clear();
+            self.fault
+                .push(line.text.trim().trim_start_matches("larp: ").to_owned());
+        } else if !self.fault.is_empty()
+            && self.fault.len() < 9
+            && trimmed.starts_with("title said:")
+        {
+            if self.sdk == Some(SdkFailure::Thrown)
+                && line.source == "stderr"
+                && trimmed == "title said: d3d12 xdxr error:"
+            {
+                self.sdk = Some(SdkFailure::Xdxr);
+            }
+            self.fault.push(line.text.trim().to_owned());
+        }
+
+        if line.source != "stderr" || trimmed.is_empty() {
+            return;
+        }
+        // A plain exit 1 must end with the diagnostic, not an earlier warning
+        // or text quoted by the title. Tracing may prepend a UTC timestamp.
+        let trace = trimmed
+            .split_once(' ')
+            .filter(|(stamp, _)| {
+                stamp.ends_with('z') && stamp.starts_with(|c: char| c.is_ascii_digit())
+            })
+            .map_or(trimmed, |(_, rest)| rest.trim_start());
+        if self.fault.is_empty() {
+            self.observe_storage(trace);
+        }
+        self.terminal = if trace.starts_with(
+            "error larp_gpu::host: host device: no d3d12 device; command lists will not run error=",
+        ) {
+            self.sdk = (self.fault.is_empty() && trace.ends_with("(0x887e0003)"))
+                .then_some(SdkFailure::Host);
+            self.sdk.is_some().then_some(StartupError::Agility)
+        } else {
+            if trace.starts_with("info larp_gpu::host: host device: d3d12 device made")
+                || trimmed.starts_with("error:")
+            {
+                self.sdk = None;
+            }
+            match trimmed {
+                "error: the d3d12 sdk version configuration of the host exe is invalid."
+                | "error: the d3d12 sdk version configuration of the host exe is invalid. (0x887e0003)" => {
+                    Some(StartupError::Agility)
+                }
+                "error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound" => {
+                    Some(StartupError::GameBuild)
+                }
+                _ => None,
+            }
+        };
+    }
+
+    fn observe_storage(&mut self, trace: &str) {
+        self.stderr_lines += 1;
+        // Only fail_with_read reports a terminal zlib failure. A retry can
+        // succeed, and the request's free-form name is not the file identity.
+        if let Some(reason) =
+            trace.strip_prefix("warn larp_hle::modules::dstorage: dstorage: request failed: ")
+        {
+            if let Some(offset) = reason
+                .strip_prefix("zlib (")
+                .and_then(|s| s.split_once(") options="))
+                .and_then(|(_, fields)| fields.strip_prefix("0x1 archive=\"packs.rpf\" offset="))
+                .and_then(|fields| fields.strip_suffix(" hr=0x8007000d"))
+                .and_then(|rest| rest.split_once(' '))
+                .and_then(|(offset, _)| offset.parse::<u64>().ok())
+            {
+                self.packs = [
+                    self.packs[1],
+                    Some((Instant::now(), self.stderr_lines, offset)),
+                ];
+            } else {
+                self.packs = [None; 2];
+            }
+        } else if let Some(fields) = trace.strip_prefix(
+            "warn larp_hle::modules::dstorage::inflate_cache: dstorage: retried archive read \
+             with zlib-rs archive=\"packs.rpf\" offset=",
+        ) {
+            // Multiple streaming requests can be in flight for the same archive.
+            if fields.ends_with(" recovered=true") {
+                let offset = fields.split_once(' ').and_then(|(n, _)| n.parse::<u64>().ok());
+                if offset.is_none() || self.packs.iter().flatten().any(|p| Some(p.2) == offset) {
+                    self.packs = [None; 2];
+                }
+            }
+        }
+    }
+
+    fn packs_hint(&self, kind: Kind, code: Option<i32>) -> Option<&'static str> {
+        // The title can spend several seconds writing its crash report.
+        if kind != Kind::Play
+            || code.map(|c| c as u32) != Some(0x8000_0003)
+            || self.packs_breakpoint?.elapsed() > Duration::from_secs(15)
+        {
+            return None;
+        }
+        let lower = self.fault.join("\n").to_ascii_lowercase();
+        (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
+            .then_some("The game could not read packs.rpf. Verify your game files and try again.")
+    }
+
+    fn startup_error(&self, kind: Kind, code: Option<i32>, tail: &str) -> Option<StartupError> {
+        if kind == Kind::Profile || self.panic.is_some() {
+            return None;
+        }
+        match code.map(|raw| raw as u32) {
+            Some(1) if tail.is_empty() => self
+                .terminal
+                .filter(|error| kind == Kind::Play || *error == StartupError::Agility),
+            Some(0xE06D_7363) if kind == Kind::Play && self.sdk == Some(SdkFailure::Xdxr) => {
+                let lower = tail.to_ascii_lowercase();
+                (!commit_failure(&lower) && cpp_specific_hint(&lower).is_none())
+                    .then_some(StartupError::Agility)
+            }
+            _ => None,
+        }
+    }
+}
+
 struct RunReport {
     exit: ExitStatus,
     pid: u32,
     started: u64,
     unknown_prepare: bool,
     compatibility_mode: bool,
-    /// The most recent Rust panic. Earlier panics may have been caught.
-    panic: Option<String>,
-    /// The latest runtime fault header and any following title output.
-    fault: Vec<String>,
+    diagnostics: Diagnostics,
 }
 
 struct Output {
@@ -644,6 +944,16 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
+        // A portable config may have been created on an RTX machine. Only
+        // change this launch, preserving the saved choices for that PC.
+        let mut config = config;
+        let nvidia = crate::hardware::detect().vendor_id == Some(0x10de);
+        ensure!(kind != Kind::Profile || nvidia, "NVIDIA profile requires an NVIDIA GPU.");
+        if !nvidia {
+            config.launch.use_mfg_unlocker = false;
+            config.launch.dlss_int8 = "off".into();
+            config.launch.dlss_preset = DEFAULT.into();
+        }
         let first = prepare_command(&config, &root, kind)?;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
@@ -664,6 +974,8 @@ impl Runner {
                 done: None,
                 total: None,
                 failed: false,
+                cancelled: false,
+                startup_error: None,
             },
         };
         *active = Active {
@@ -680,7 +992,7 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
-            let result = runner.run(first, &config, &root, &mut output);
+            let result = runner.run(first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
@@ -689,6 +1001,7 @@ impl Runner {
             }
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
+            output.status.cancelled = active.cancelled;
             let message = if active.cancelled {
                 if kind == Kind::Play {
                     "Game stopped".into()
@@ -709,7 +1022,16 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
+                            let (message, startup_error) =
+                                diagnose_exit(kind, &report, &root, &config.paths.data_dir);
+                            output.status.startup_error = startup_error;
+                            if let Some(hint) = report.diagnostics.packs_hint(kind, report.exit.code())
+                            {
+                                output.note(message);
+                                hint.to_owned()
+                            } else {
+                                message
+                            }
                         }
                     }
                     Err(error) => {
@@ -730,9 +1052,20 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
+        nvidia: bool,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
+        if apply_truekeys_compat(
+            &mut first,
+            kind,
+            &config.paths.game_dir,
+            std::env::var_os(RAW_MOUSE_THREAD).as_deref(),
+        ) {
+            output.note(
+                "TrueKeys files detected. Selected game-window mouse input for this launch (LARP_MOUSE_RAW_THREAD=0).",
+            );
+        }
         match kind {
             Kind::Play => {
                 let bindings = &config.paths.bindings;
@@ -743,14 +1076,16 @@ impl Runner {
                     ));
                 }
                 warn_foreign_shaders(config, root, output);
-                ensure_nvprofile(&config.paths.larp_exe, root, output);
+                if nvidia {
+                    ensure_nvprofile(&config.paths.larp_exe, root, output);
+                }
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
                 first
                     .arg("prepare-shaders")
                     .arg(&config.paths.game_dir)
-                    .arg("--pipelines");
+                    .args(prepare_args(&config.launch.prepare_mode));
             }
             Kind::Profile => {
                 first.arg("nvprofile");
@@ -773,15 +1108,19 @@ impl Runner {
             && report.unknown_prepare
             && !self.active.lock().unwrap().cancelled
         {
+            ensure!(
+                config.launch.prepare_mode != "balanced",
+                "Balanced requires a newer vodka.exe. Update or choose Fast or Full."
+            );
             output.status.done = None;
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
-            output.note("This LARP build uses translate --pipelines. Compatibility mode reports shader and pipeline results, and may leave the gameplay cache unchanged.");
+            output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
             let mut fallback = prepare_command(config, root, kind)?;
             fallback
                 .arg("translate")
                 .arg(&config.paths.game_dir)
-                .arg("--pipelines");
+                .args(prepare_args(&config.launch.prepare_mode));
             let mut report = self.execute(fallback, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -820,8 +1159,7 @@ impl Runner {
         thread::spawn(move || read_lines(stdout, "stdout", send));
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
-        let mut panic: Option<String> = None;
-        let mut fault: Vec<String> = Vec::new();
+        let mut diagnostics = Diagnostics::default();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -845,25 +1183,8 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
-                if let Some(at) = lower.find("panicked at ") {
-                    panic = Some(line.text[at..].trim().to_owned());
-                }
-                let trimmed = lower.trim_start();
-                if trimmed.starts_with("larp: unhandled exception ")
-                    || trimmed.starts_with("larp: host gpu failure:")
-                    || trimmed.starts_with("larp: windows commit limit reached")
-                    || trimmed.starts_with("llvm error: out of memory")
-                {
-                    fault.clear();
-                    fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
-                } else if !fault.is_empty() && fault.len() < 9 && trimmed.starts_with("title said:") {
-                    fault.push(line.text.trim().to_owned());
-                }
-                unknown_prepare |= lower.contains("prepare-shaders")
-                    && (lower.contains("unrecognized subcommand")
-                        || lower.contains("unknown command")
-                        || lower.contains("unexpected argument")
-                        || lower.contains("unknown subcommand"));
+                diagnostics.observe(line, &lower);
+                unknown_prepare |= unsupported_preparation(&lower);
                 if output.status.kind == Kind::Shaders {
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
@@ -907,8 +1228,7 @@ impl Runner {
             started,
             unknown_prepare,
             compatibility_mode: false,
-            panic,
-            fault,
+            diagnostics,
         })
     }
 }
@@ -924,12 +1244,12 @@ fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
     })
 }
 
-fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {
     // Prefer the child's own output. It survives a fault before the file was flushed.
-    if !report.fault.is_empty() {
-        return diagnose_run(kind, report.exit.code(), report.panic.as_deref(), &report.fault.join("\n"));
+    if !report.diagnostics.fault.is_empty() {
+        return report.diagnostics.fault.join("\n");
     }
-    let tail = [data_dir, root]
+    [data_dir, root]
         .into_iter()
         .filter(|dir| !dir.as_os_str().is_empty())
         .find_map(|dir| {
@@ -941,8 +1261,21 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
             latest_crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
                 .map(str::to_owned)
         })
-        .unwrap_or_default();
-    diagnose_run(kind, report.exit.code(), report.panic.as_deref(), &tail)
+        .unwrap_or_default()
+}
+
+fn diagnose_exit(
+    kind: Kind,
+    report: &RunReport,
+    root: &Path,
+    data_dir: &Path,
+) -> (String, Option<StartupError>) {
+    let tail = crash_tail(report, root, data_dir);
+    let code = report.exit.code();
+    let diagnostics = &report.diagnostics;
+    // Keep the original diagnosis in launcher.log even when the UI offers recovery.
+    let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
+    (message, diagnostics.startup_error(kind, code, &tail))
 }
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also
@@ -981,6 +1314,12 @@ fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
     Some((module, u64::from_str_radix(offset, 16).ok()?))
 }
 
+fn commit_failure(lower: &str) -> bool {
+    lower.contains("os error 1455")
+        || lower.contains("paging file is too small")
+        || lower.contains("windows commit limit reached")
+}
+
 fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: &str) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
@@ -990,10 +1329,7 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
     if matches!(hex, 0x887A_0005..=0x887A_0007) {
         return format!("GPU failure (0x{hex:08X}). Check the driver and see launcher.log for details.");
     }
-    if lower.contains("os error 1455")
-        || lower.contains("paging file is too small")
-        || lower.contains("windows commit limit reached")
-    {
+    if commit_failure(&lower) {
         return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed in PC Setup (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
     }
     if lower.contains("llvm error: out of memory") {
@@ -1029,6 +1365,9 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
                 kind.label()
             )
         }
+        0xC000_0005 if kind == Kind::Shaders && module == "amdxc64.dll" => {
+            "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.".into()
+        }
         0xC000_0005 if kind == Kind::Shaders => {
             "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
         }
@@ -1036,7 +1375,7 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
             if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
-                "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
+                "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
@@ -1065,7 +1404,7 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which the game requires (RTX 20-series / RX 6000-series or newer).".into()
         }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
@@ -1097,14 +1436,10 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         message.push_str(&format!(" ({thrown})"));
     }
     message.push_str(". ");
-    let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
-    } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
-        "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set vodka.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
-    } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
-        "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
-    } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
-        "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
+    let hint = if let Some(hint) = cpp_specific_hint(&lower) {
+        hint
+    } else if lower.lines().next().is_some_and(sdk_throw) {
+        "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK in Runtimes."
     } else {
         "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
     };
@@ -1112,9 +1447,339 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     message
 }
 
+fn sdk_throw(line: &str) -> bool {
+    let header = line.strip_prefix("larp: ").unwrap_or(line);
+    header.starts_with("unhandled exception 0xe06d7363 at ")
+        && header.ends_with(" (c++ .j = 0x887e0003 thrown)")
+}
+
+fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
+    if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
+        Some(
+            "The GPU driver reset: update your graphics driver, use Series S on 8 GB cards, and close browsers and overlays.",
+        )
+    } else if lower.contains("8007000e")
+        || lower.contains("bad_alloc")
+        || lower.contains("out of memory")
+    {
+        Some(
+            "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps.",
+        )
+    } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
+        Some(
+            "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver.",
+        )
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOST: &str = "2026-12-12T10:41:33.655710Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=Fehler (0x887E0003)";
+    const SDK: &str = "Error: The D3D12 SDK version configuration of the host exe is invalid.";
+    const PIECES: &str = "Error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound";
+    const THROW: &str = "larp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ .J = 0x887e0003 thrown)";
+    const XDXR: &str = "  title said: D3D12 XDXR Error:";
+    const CPP: i32 = 0xE06D_7363_u32 as i32;
+
+    fn diagnostics(stderr: &[&str]) -> Diagnostics {
+        let mut diagnostics = Diagnostics::default();
+        let (send, receive) = mpsc::channel();
+        read_lines(stderr.join("\r\n").as_bytes(), "stderr", send);
+        for line in receive {
+            diagnostics.observe(&line, &line.text.to_ascii_lowercase());
+        }
+        diagnostics
+    }
+
+    fn recovery(kind: Kind, code: i32, stderr: &[&str]) -> Option<StartupError> {
+        let d = diagnostics(stderr);
+        d.startup_error(kind, Some(code), &d.fault.join("\n"))
+    }
+
+    const PACKS_FAILURE: &str = "2026-12-12T12:06:13.169408Z  WARN larp_hle::modules::dstorage: dstorage: request failed: zlib (invalid stored block lengths) options=0x1 archive=\"packs.rpf\" offset=4166680592 source_size=426 read=426 destination_size=672 intermediate_size=0 tag=0 name=\"\" hr=0x8007000d";
+    const RETRY: &str = "WARN larp_hle::modules::dstorage::inflate_cache: dstorage: retried archive read with zlib-rs archive=\"packs.rpf\" offset=4166680592 requested=426 read=426 trailer_read=0 digest=abcd changed=false written=672 recovered=true";
+    const BREAK: &str = "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x4da6315";
+    const BREAK_EXIT: Option<i32> = Some(0x8000_0003_u32 as i32);
+
+    #[test]
+    fn packs_hint_requires_terminal_file_failures_before_the_game_breakpoint() {
+        let other = PACKS_FAILURE.replace("4166680592", "4166681024");
+        let first = BREAK.replace("unhandled", "first-chance");
+        let retry = RETRY.replace(
+            "written=672 recovered=true",
+            "recovered=false reason=\"invalid stored block lengths\"",
+        );
+        // Ten failures in #927, each with its own retry on development builds.
+        let mut lines = [&retry[..], PACKS_FAILURE, &retry, &other].repeat(5);
+        lines.push(&first);
+        lines.extend(["  #0  larp-image-b99f876b74d4a77f.dll+0x4da6315"; 40]);
+        lines.extend([BREAK, "INFO title: BacktraceBreakpad"]);
+        let d = diagnostics(&lines);
+        assert_eq!(
+            d.packs_hint(Kind::Play, BREAK_EXIT),
+            Some("The game could not read packs.rpf. Verify your game files and try again.")
+        );
+        assert_eq!(d.packs_hint(Kind::Shaders, BREAK_EXIT), None);
+        assert_eq!(d.packs_hint(Kind::Profile, BREAK_EXIT), None);
+        assert_eq!(d.packs_hint(Kind::Play, Some(0xc0000005_u32 as i32)), None);
+        assert_eq!(d.packs_hint(Kind::Play, None), None);
+        assert_eq!(d.fault, [BREAK.trim_start_matches("larp: ")]);
+
+        let hint = |lines: &[&str]| diagnostics(lines).packs_hint(Kind::Play, BREAK_EXIT);
+        let other_record = RETRY.replace("4166680592", "4166668784");
+        assert!(hint(&[PACKS_FAILURE, &other, &other_record, BREAK]).is_some());
+        let unrelated = BREAK.replace("4da6315", "4da63150");
+        for lines in [
+            vec![BREAK],
+            vec![PACKS_FAILURE, BREAK],
+            vec![&retry, &retry, BREAK],
+            vec![RETRY, RETRY, BREAK],
+            vec![PACKS_FAILURE, &other, RETRY, BREAK],
+            vec![PACKS_FAILURE, &other, &first],
+            vec![BREAK, PACKS_FAILURE, &other],
+            vec![PACKS_FAILURE, &other, &unrelated, BREAK],
+            vec![PACKS_FAILURE, &other, BREAK, &unrelated],
+            vec![PACKS_FAILURE, &other, BREAK, "title said: os error 1455"],
+        ] {
+            assert_eq!(hint(&lines), None, "{lines:?}");
+        }
+        for failure in [
+            PACKS_FAILURE.replace("archive=\"packs.rpf\" ", ""),
+            PACKS_FAILURE
+                .replace("packs.rpf", "other.rpf")
+                .replace("name=\"\"", "name=\"packs.rpf\""),
+            PACKS_FAILURE.replace("options=0x1", "options=0x400001"),
+            PACKS_FAILURE.replace("0x8007000d", "0x80070057"),
+            PACKS_FAILURE.replace("zlib (invalid stored block lengths)", "zlib before BCPack"),
+            format!("INFO title: {PACKS_FAILURE}"),
+        ] {
+            assert_eq!(hint(&[PACKS_FAILURE, &failure, BREAK]), None, "{failure}");
+        }
+        for fault in [
+            unrelated,
+            BREAK.replace("larp-image-", "other-"),
+            BREAK.replace("0x80000003", "0xc0000005"),
+        ] {
+            assert_eq!(hint(&[PACKS_FAILURE, &other, &fault]), None, "{fault}");
+        }
+    }
+
+    #[test]
+    fn packs_evidence_is_recent_and_scoped_to_one_childs_stderr() {
+        let observe = |d: &mut Diagnostics, source, text: &str| {
+            d.observe(
+                &Line { source, text: text.into() },
+                &text.to_ascii_lowercase(),
+            );
+        };
+        for stdout in 0..3 {
+            let mut d = Diagnostics::default();
+            for (i, text) in [PACKS_FAILURE, PACKS_FAILURE, BREAK].into_iter().enumerate() {
+                observe(&mut d, if i == stdout { "stdout" } else { "stderr" }, text);
+            }
+            assert_eq!(d.packs_hint(Kind::Play, BREAK_EXIT), None);
+        }
+        let mut stale = diagnostics(&[PACKS_FAILURE, PACKS_FAILURE]);
+        stale.packs[0].as_mut().unwrap().0 -= Duration::from_secs(3);
+        observe(&mut stale, "stderr", BREAK);
+        assert_eq!(stale.packs_hint(Kind::Play, BREAK_EXIT), None);
+        let mut busy = diagnostics(&[PACKS_FAILURE, PACKS_FAILURE]);
+        for _ in 0..64 {
+            observe(&mut busy, "stderr", "INFO title: running");
+        }
+        observe(&mut busy, "stderr", BREAK);
+        assert_eq!(busy.packs_hint(Kind::Play, BREAK_EXIT), None);
+        let mut late = diagnostics(&[PACKS_FAILURE, PACKS_FAILURE, BREAK]);
+        *late.packs_breakpoint.as_mut().unwrap() -= Duration::from_secs(16);
+        assert_eq!(late.packs_hint(Kind::Play, BREAK_EXIT), None);
+    }
+
+    #[test]
+    fn startup_recovery_is_separate_from_the_original_process_message() {
+        for (error, key) in [
+            (Some(StartupError::Agility), serde_json::json!("agility")),
+            (Some(StartupError::GameBuild), serde_json::json!("gameBuild")),
+            (None, serde_json::Value::Null),
+        ] {
+            let status = serde_json::to_value(Status {
+                kind: Kind::Play,
+                active: false,
+                failed: true,
+                cancelled: false,
+                message: THROW.into(),
+                done: None,
+                total: None,
+                startup_error: error,
+            })
+            .unwrap();
+            assert_eq!(status["message"], THROW);
+            assert_eq!(status["startupError"], key);
+        }
+    }
+
+    #[test]
+    fn startup_recovery_requires_the_terminal_stderr_of_the_right_command() {
+        for line in [HOST, SDK, &format!("{SDK} (0x887E0003)")] {
+            for kind in [Kind::Play, Kind::Shaders] {
+                assert_eq!(recovery(kind, 1, &[line]), Some(StartupError::Agility));
+            }
+        }
+        assert_eq!(
+            recovery(Kind::Play, 1, &[PIECES]),
+            Some(StartupError::GameBuild)
+        );
+        assert_eq!(recovery(Kind::Shaders, 1, &[PIECES]), None);
+        for text in [HOST, SDK, PIECES] {
+            assert_eq!(recovery(Kind::Profile, 1, &[text]), None);
+            assert_eq!(
+                recovery(Kind::Play, 1, &[text, "Error: missing file"]),
+                None
+            );
+            assert_eq!(
+                recovery(Kind::Play, 1, &["panicked at main.rs:1", text]),
+                None
+            );
+            assert_eq!(recovery(Kind::Play, 1, &[THROW, text]), None);
+            for code in [0, 78, 101, 0xC000_0005_u32 as i32, CPP] {
+                assert_eq!(recovery(Kind::Play, code, &[text]), None);
+            }
+            let mut d = Diagnostics::default();
+            d.observe(
+                &Line {
+                    source: "stdout",
+                    text: text.into(),
+                },
+                &text.to_ascii_lowercase(),
+            );
+            assert_eq!(d.startup_error(Kind::Play, Some(1), ""), None);
+        }
+        for text in [
+            "build          unknown (abc)",
+            "Error: unrelated (0x887E0003)",
+            &HOST.replace("887E0003", "887A0005"),
+            &format!("INFO title: {HOST}"),
+            &format!("title said: {PIECES}"),
+            &format!("{PIECES} (ignored)"),
+        ] {
+            assert_eq!(recovery(Kind::Play, 1, &[text]), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn sdk_recovery_correlates_the_current_host_failure_with_the_final_xdxr_throw() {
+        let lines = [
+            HOST,
+            "INFO title: D3D12 XDXR Error:",
+            THROW,
+            "  #0 KERNELBASE.dll+0xc56ca",
+            XDXR,
+            "  title said: Unexpected internal Failure: D3D12SerializeVersionedRootSignature()",
+        ];
+        assert_eq!(
+            recovery(Kind::Play, CPP, &lines),
+            Some(StartupError::Agility)
+        );
+        assert_eq!(
+            recovery(Kind::Play, CPP, &[HOST, THROW, XDXR, XDXR]),
+            Some(StartupError::Agility)
+        );
+        assert_eq!(recovery(Kind::Shaders, CPP, &lines), None);
+        for index in 0..3 {
+            let mut d = Diagnostics::default();
+            for (i, text) in [HOST, THROW, XDXR].into_iter().enumerate() {
+                let source = if i == index { "stdout" } else { "stderr" };
+                d.observe(
+                    &Line {
+                        source,
+                        text: text.into(),
+                    },
+                    &text.to_ascii_lowercase(),
+                );
+            }
+            assert_eq!(
+                d.startup_error(Kind::Play, Some(CPP), &d.fault.join("\n")),
+                None
+            );
+        }
+        let tail = diagnostics(&lines).fault.join("\n");
+        let message = diagnose_run(Kind::Play, Some(CPP), None, &tail);
+        assert!(message.contains("0xE06D7363") && message.contains("D3D12 XDXR Error:"));
+        for lines in [
+            vec![THROW, XDXR],
+            vec![HOST, THROW],
+            vec![HOST, XDXR, THROW],
+            vec![
+                HOST,
+                "INFO larp_gpu::host: host device: D3D12 device made",
+                THROW,
+                XDXR,
+            ],
+            vec![HOST, "panicked at shader.rs:1", THROW, XDXR],
+            vec![HOST, THROW, XDXR, "larp: host GPU failure: device removed"],
+            vec![HOST, THROW, XDXR, "title said: os error 1455"],
+            vec![HOST, THROW, XDXR, "title said: bad_alloc"],
+            vec![HOST, THROW, XDXR, "title said: 0x887a0005"],
+            vec![HOST, THROW, XDXR, THROW, XDXR],
+            vec![
+                HOST,
+                THROW,
+                XDXR,
+                "larp: unhandled exception 0xe06d7363 at other.dll+0x1",
+                XDXR,
+            ],
+        ] {
+            assert_eq!(recovery(Kind::Play, CPP, &lines), None, "{lines:?}");
+        }
+        let other = THROW.replace("887e0003", "8007000e");
+        assert_eq!(recovery(Kind::Play, CPP, &[HOST, &other, XDXR]), None);
+        let message = diagnose_run(Kind::Play, Some(CPP), None, &format!("{other}\n{XDXR}"));
+        assert!(message.contains("out of memory") && !message.contains("Agility"));
+        let unrelated = "unhandled exception 0xe06d7363 at other.dll+0x1\ntitle said: D3D12 XDXR Error: 0x887E0003";
+        assert!(!diagnose_run(Kind::Play, Some(CPP), None, unrelated).contains("Agility"));
+    }
+
+    #[test]
+    fn matching_crash_file_suppresses_plain_startup_recovery() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("7952987A");
+        fs::create_dir(&data).unwrap();
+        let report = RunReport {
+            #[cfg(unix)]
+            exit: ExitStatus::from_raw(1 << 8),
+            #[cfg(windows)]
+            exit: ExitStatus::from_raw(1),
+            pid: 42,
+            started: 17,
+            unknown_prepare: false,
+            compatibility_mode: false,
+            diagnostics: diagnostics(&[PIECES]),
+        };
+        let diagnose = || diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""));
+        let log = data.join("crashes.log");
+        fs::write(
+            &log,
+            "unix time 16, process 42\nwindows commit limit reached",
+        )
+        .unwrap();
+        assert_eq!(diagnose().1, Some(StartupError::GameBuild));
+        fs::write(
+            &log,
+            "unix time 17, process 42\nwindows commit limit reached",
+        )
+        .unwrap();
+        let (message, hint) = diagnose();
+        assert!(message.contains("os error 1455"));
+        assert_eq!(hint, None);
+    }
 
     #[test]
     fn breakpoint_hints_require_the_actual_game_fault_site() {
@@ -1217,6 +1882,22 @@ mod tests {
     }
 
     #[test]
+    fn shader_prepare_identifies_only_the_faulting_amd_compiler() {
+        let code = Some(0xC000_0005_u32 as i32);
+        let site = "larp: unhandled exception 0xc0000005 at amdxc64.dll+0xd5aab3 (read 0x0: nothing mapped there)";
+        let message = diagnose_run(Kind::Shaders, code, None, site);
+        assert!(message.contains("AMD shader compiler"), "{message}");
+        assert!(!message.contains("pagefile"));
+        for unrelated in [
+            "larp: first-chance exception 0xc0000005 at amdxc64.dll+0xd5aab3",
+            "larp: unhandled exception 0xc0000005 at other.dll+0x18\n#1 amdxc64.dll+0xd5aab3",
+            "larp: unhandled exception 0xc000001d at amdxc64.dll+0xd5aab3",
+        ] {
+            assert!(!diagnose_run(Kind::Shaders, code, None, unrelated).contains("AMD"));
+        }
+    }
+
+    #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
         let message = diagnose_run(Kind::Shaders, Some(0xC000_0005_u32 as i32), None, "");
         assert!(message.contains("Prepare Shaders again"), "{message}");
@@ -1236,6 +1917,17 @@ mod tests {
     }
 
     #[test]
+    fn shader_preparation_uses_legacy_flags_where_supported() {
+        assert_eq!(prepare_args("full"), ["--pipelines"]);
+        assert!(prepare_args("fast").is_empty());
+        assert_eq!(prepare_args("balanced"), ["--prepare-mode", "balanced"]);
+        assert!(unsupported_preparation("error: unexpected argument '--prepare-mode' found"));
+        assert!(unsupported_preparation("unrecognized subcommand 'prepare-shaders'"));
+        assert!(!unsupported_preparation("prepare-shaders failed to open the cache"));
+        assert!(!unsupported_preparation("unexpected argument '--workers'"));
+    }
+
+    #[test]
     fn shader_progress_accepts_both_cli_formats() {
         assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
         assert_eq!(
@@ -1244,6 +1936,68 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn truekeys_requires_both_loaders_and_the_ini() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path();
+        let ini = game.join("truekeys.ini");
+        let original = game.join("amd_fidelityfx_loader_xbox_original.dll");
+        let loader = game.join("amd_fidelityfx_loader_xbox.dll");
+        let check = |dir: &Path, expected: bool| {
+            let mut child = command("vodka.exe");
+            assert_eq!(apply_truekeys_compat(&mut child, Kind::Play, dir, None), expected);
+            let change = child.get_envs().find(|(key, _)| *key == RAW_MOUSE_THREAD);
+            if expected {
+                assert_eq!(change.unwrap().1, Some("0".as_ref()));
+            } else {
+                assert!(change.is_none());
+            }
+        };
+        check(Path::new(""), false);
+        check(game, false);
+        fs::write(&ini, b"").unwrap();
+        check(game, false);
+        fs::write(&loader, b"restored").unwrap();
+        check(game, false); // Uninstalled, with a leftover INI.
+        fs::rename(&loader, &original).unwrap();
+        check(game, false); // Interrupted before installing the replacement.
+        fs::copy(&original, &loader).unwrap();
+        check(game, false); // Manual restore kept both the backup and INI.
+        fs::write(&loader, []).unwrap();
+        check(game, false);
+        fs::write(&loader, b"replaced").unwrap();
+        check(game, true); // Equal length, different contents.
+        fs::write(&loader, b"replacement").unwrap();
+        check(game, true);
+        fs::remove_file(&ini).unwrap();
+        check(game, false);
+    }
+
+    #[test]
+    fn truekeys_preserves_user_overrides_and_skips_non_play_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path();
+        for file in [
+            "truekeys.ini",
+            "amd_fidelityfx_loader_xbox_original.dll",
+            "amd_fidelityfx_loader_xbox.dll",
+        ] {
+            fs::write(game.join(file), file.as_bytes()).unwrap();
+        }
+        assert!(!is_managed_larp_env(RAW_MOUSE_THREAD));
+        for (kind, value) in [
+            (Kind::Play, Some("1")),
+            (Kind::Play, Some("0")),
+            (Kind::Play, Some("")),
+            (Kind::Profile, None),
+            (Kind::Shaders, None),
+        ] {
+            let mut child = command("vodka.exe");
+            assert!(!apply_truekeys_compat(&mut child, kind, game, value.map(AsRef::as_ref)));
+            assert!(!child.get_envs().any(|(key, _)| key == RAW_MOUSE_THREAD));
+        }
     }
 
     #[test]
@@ -1370,6 +2124,9 @@ mod tests {
         );
     }
 
+    /// These overrides pass through unless the user explicitly selects a mode.
+    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
     fn prepare_command_literal_keys() -> Vec<String> {
@@ -1403,6 +2160,10 @@ mod tests {
             assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
         }
         for key in &literals {
+            if OPTIONAL_OVERRIDES.contains(&key.as_str()) {
+                assert!(!is_managed_larp_env(key), "{key} must pass through by default");
+                continue;
+            }
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
         for def in SETTINGS {
@@ -1435,6 +2196,7 @@ mod tests {
         launch.dlss_int8 = "m-int8".into();
         launch.ultimate_edition = true;
         launch.allow_tearing = false;
+        launch.ds_input = PlayStationInput::Native;
         launch.ds_triggers = false;
         launch.ds_haptics = false;
         launch.ds_trigger_strength = "weak".into();
@@ -1442,6 +2204,7 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.gpu_crash_diagnostics = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -1449,11 +2212,78 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_KEPT_MIPS_MB", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in [
+            "LARP_RESOLUTION",
+            "LARP_NO_TEARING",
+            "LARP_MIP_BIAS",
+            "LARP_KEPT_MIPS_MB",
+            "LARP_DSTORAGE_CACHE_GB",
+            "LARP_D3D12_DRED",
+            "LARP_DUALSENSE",
+            "LARP_DS_SDL",
+        ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
+            if OPTIONAL_OVERRIDES.contains(&key.as_str()) {
+                continue;
+            }
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+    }
+
+    #[test]
+    fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!config.launch.gpu_crash_diagnostics, "off by default");
+        let launch_env = |child: &Command, name: &str| {
+            child
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value.map(|v| v.to_owned()))
+        };
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), None);
+        assert_eq!(config.launch.ds_input, PlayStationInput::Auto);
+        for key in ["LARP_DUALSENSE", "LARP_DS_SDL", "LARP_SDL_PATH"] {
+            // No explicit assignment or removal, even when inherited.
+            assert!(!child.get_envs().any(|(k, _)| k.eq_ignore_ascii_case(key)));
+        }
+        config.launch.gpu_crash_diagnostics = true;
+        for (mode, hid, sdl) in [
+            (PlayStationInput::Native, "native", "0"),
+            (PlayStationInput::Sdl, "auto", "1"),
+        ] {
+            config.launch.ds_input = mode;
+            for enabled in [true, false] {
+                config.launch.ds_triggers = enabled;
+                config.launch.ds_haptics = enabled;
+                config.launch.ds_trigger_strength = "weak".into();
+                config.launch.ds_lightbar = "amber".into();
+                let child = prepare_command(&config, &root, Kind::Play).unwrap();
+                assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), Some("1".into()));
+                assert_eq!(launch_env(&child, "LARP_DUALSENSE"), Some(hid.into()));
+                assert_eq!(launch_env(&child, "LARP_DS_SDL"), Some(sdl.into()));
+                assert_eq!(launch_env(&child, "LARP_DS_TRIGGER_STRENGTH"), Some("weak".into()));
+                assert_eq!(launch_env(&child, "LARP_DS_LIGHTBAR"), Some("amber".into()));
+                for key in ["LARP_DS_TRIGGERS", "LARP_DS_HAPTICS"] {
+                    assert_eq!(launch_env(&child, key), (!enabled).then(|| "0".into()));
+                }
+            }
         }
     }
 
@@ -1466,11 +2296,61 @@ mod tests {
             "LARP_SLFG_NO_CAMERA",
             "LARP_SHADER_OPT",
             "LARP_NO_MODS",
+            "LARP_D3D12_DRED",
         ] {
             assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
         }
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+    }
+
+    #[test]
+    fn unreadable_mfg_settings_are_left_alone() {
+        // The unlocker's ini can hold bytes that are not UTF-8 (an ANSI or
+        // UTF-16 file): a failed read must not replace the user's settings.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        for (dir, file) in [("mfg", "MFGUnlocker.dll"), ("streamline", "sl.interposer.dll"), ("shader-replace", "x")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(file), b"dll").unwrap();
+        }
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ini = root.join(MFG_UI_INI);
+        let ansi = b"[Overlay]\r\nLayoutScale=1.5\r\nFont=Caf\xe9\r\n[Hotkeys]\r\nMenu=45\r\n";
+        fs::write(&ini, ansi).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(child.get_envs().any(|(key, value)| key == "LARP_MFG_UNLOCKER" && value.is_some()));
+        assert_eq!(fs::read(&ini).unwrap(), ansi);
+
+        // A missing file is still created, and a readable one still updated.
+        fs::remove_file(&ini).unwrap();
+        prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(fs::read(&ini).unwrap(), b"[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
+        fs::write(&ini, b"[Overlay]\r\nLayoutScale=1.5\r\n").unwrap();
+        prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(fs::read(&ini).unwrap(), b"[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n");
+    }
+
+    #[test]
+    fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
+        assert_eq!(ps_single_quote(r"C:\Games\VODKA 1"), r"'C:\Games\VODKA 1'");
+        assert_eq!(ps_single_quote(r"C:\It's"), r"'C:\It''s'");
+        // PowerShell also ends a single-quoted string at U+2018, U+2019,
+        // U+201A and U+201B, and reads a doubled one as that character.
+        assert_eq!(ps_single_quote("C:\\O\u{2019}Brien"), "'C:\\O\u{2019}\u{2019}Brien'");
+        assert_eq!(ps_single_quote("\u{2018}a\u{201A}b\u{201B}"), "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'");
     }
 }

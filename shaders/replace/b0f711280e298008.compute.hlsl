@@ -1573,7 +1573,8 @@ void comp_main()
                         // (_2205, _2200, _2210).
                         float3 site1_origin = float3(_485, _483, _487);
                         float3 site1_direction = float3(_2205, _2200, _2210);
-                        float site1_tmin = _2712;
+                        // Clamp the ray start to +0 but keep NaN for the ordered interval test.
+                        float site1_tmin = (_2712 > 0.0f || isnan(_2712)) ? _2712 : 0.0f;
                         float site1_tmax = _2730;
                         bool site1_hit = false;
                         uint site1_contribution = 0u;
@@ -1701,7 +1702,7 @@ void comp_main()
                                 // (_2205, _2200, _2210).
                                 float3 site2_origin = float3(_485, _483, _487);
                                 float3 site2_direction = float3(_2205, _2200, _2210);
-                                float site2_tmin = _2772;
+                                float site2_tmin = (_2772 > 0.0f || isnan(_2772)) ? _2772 : 0.0f;
                                 float site2_tmax = _2773;
                                 bool site2_hit = false;
                                 uint site2_contribution = 0u;
@@ -2170,7 +2171,7 @@ void comp_main()
                                     // (_8974, _8969, _8979).
                                     float3 site3_origin = float3(_485, _483, _487);
                                     float3 site3_direction = float3(_8974, _8969, _8979);
-                                    float site3_tmin = _2712;
+                                    float site3_tmin = (_2712 > 0.0f || isnan(_2712)) ? _2712 : 0.0f;
                                     float site3_tmax = _9430;
                                     bool site3_hit = false;
                                     uint site3_contribution = 0u;
@@ -2266,7 +2267,7 @@ void comp_main()
                                             // (_8974, _8969, _8979).
                                             float3 site4_origin = float3(_485, _483, _487);
                                             float3 site4_direction = float3(_8974, _8969, _8979);
-                                            float site4_tmin = _9435;
+                                            float site4_tmin = (_9435 > 0.0f || isnan(_9435)) ? _9435 : 0.0f;
                                             float site4_tmax = _9436;
                                             bool site4_hit = false;
                                             uint site4_contribution = 0u;

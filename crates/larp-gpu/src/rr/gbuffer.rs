@@ -49,6 +49,10 @@ impl SizeCache {
         self.entries.push(bound);
     }
 
+    fn reset(&mut self, keep_frame: Option<u64>) {
+        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+    }
+
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
         self.entries.iter().find(|b| b.size == render).cloned()
     }
@@ -59,6 +63,10 @@ impl SizeCache {
 }
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
+
+pub(super) fn reset(keep_frame: Option<u64>) {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
+}
 
 pub(crate) fn latest() -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
@@ -83,8 +91,20 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 /// The probe observes all passes. Normal tracking needs a depth view and
 /// exactly the configured number of color slots, including null slots.
 pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
-    probe_frames().is_some()
-        || (has_depth && super::ready() && super::map().and_then(Result::ok).is_some_and(|map| map.pass.len() == targets))
+    probe_frames().is_some() || tracking_map(targets, has_depth && super::ready(), super::map).is_some()
+}
+
+// Only the parsed layout is fixed for the run. Recheck readiness at each
+// binding and again once the host views have been resolved.
+fn tracking_map<'a>(
+    targets: usize,
+    eligible: bool,
+    configured: impl FnOnce() -> Option<Result<&'a Map, &'a str>>,
+) -> Option<&'a Map> {
+    if !eligible {
+        return None;
+    }
+    configured()?.ok().filter(|map| map.pass.len() == targets)
 }
 
 fn probe_frames() -> Option<u64> {
@@ -148,13 +168,15 @@ fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
     if !has_depth || slots.len() != map.pass.len() {
         return None;
     }
-    if !slots.iter().zip(&map.pass).all(|(s, &f)| (s.resource == 0 && f == 0) || (s.resource != 0 && s.view_format == f)) {
+    if !slots.iter().zip(&map.pass).all(|(s, &f)| {
+        if f == 0 { s.resource == 0 } else { s.resource != 0 && s.view_format == f }
+    }) {
         return None;
     }
     let mut size: Option<[u32; 2]> = None;
     for (_, slot) in map.slots() {
         let s = slots.get(slot)?;
-        if s.resource == 0 {
+        if s.resource == 0 || s.width == 0 || s.height == 0 {
             return None;
         }
         let target = [u32::try_from(s.width).ok()?, s.height];
@@ -237,16 +259,13 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 }
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
-pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let map = if super::ready() && depth_resource != 0 {
-        super::map().and_then(Result::ok).filter(|map| {
-            slots.len() == map.pass.len() && slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
-                if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }
-            })
+pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32, complete: bool) {
+    let eligible = complete && depth_resource != 0 && super::ready();
+    let map = tracking_map(slots.len(), eligible, super::map).filter(|map| {
+        slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
+            if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }
         })
-    } else {
-        None
-    };
+    });
     let want_probe = probe_frames();
     if map.is_none() && want_probe.is_none() {
         return;
@@ -305,19 +324,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tracking_rechecks_eligibility_and_requires_an_exact_valid_layout() {
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        let configured = || Some(Ok(&map));
+        assert!(tracking_map(6, false, || panic!("disabled or missing depth")).is_none());
+        assert_eq!(tracking_map(6, true, configured), Some(&map));
+        assert!(tracking_map(6, false, configured).is_none());
+        assert_eq!(tracking_map(6, true, configured), Some(&map));
+        assert!(tracking_map(5, true, configured).is_none());
+        assert!(tracking_map(7, true, configured).is_none());
+        assert!(tracking_map(6, true, || None).is_none());
+        assert!(tracking_map(6, true, || Some(Err("invalid"))).is_none());
+    }
+
+    #[test]
+    fn separate_roughness_must_match_size_but_unused_targets_need_only_match_format() {
+        let map = Map::parse("pass:10/28/41/34,albedo:1,specular:1,normals:0,roughness:2").unwrap();
+        let mut slots = [10, 28, 41, 34].map(|format| Slot {
+            resource: format as usize, view_format: format, format, width: 1280, height: 720,
+        });
+        slots[3].width = 640;
+        assert_eq!(fits(&slots, &map, true), Some([1280, 720]));
+        slots[3].view_format = 28;
+        assert_eq!(fits(&slots, &map, true), None);
+        slots[3].view_format = 34;
+        slots[2].width = 640;
+        assert_eq!(fits(&slots, &map, true), None);
+        for slot in &mut slots {
+            slot.width = u64::from(u32::MAX) + 1;
+        }
+        assert_eq!(fits(&slots, &map, true), None);
+        for slot in &mut slots {
+            slot.width = 0;
+        }
+        assert_eq!(fits(&slots, &map, true), None);
+    }
+
+    #[test]
     fn a_completed_probe_detaches_its_samples_and_cannot_restart() {
         let capture = Capture::default();
         let slots = [Slot { resource: 1, view_format: 28, format: 28, width: 1280, height: 720 }; 3];
         assert!(capture.record(1, &slots[..2], 1, 40, "small", 2).is_none());
+        let mut small = slots;
+        small[2].width = 639;
+        assert!(capture.record(2, &small, 1, 40, "small", 2).is_none());
         assert!(capture.record(5, &slots, 1, 40, "main", 2).is_none());
+        assert!(capture.record(5, &[], 0, 0, "depthless", 2).is_none());
         assert!(capture.record(6, &slots, 2, 40, "main", 2).is_none());
         let (first, report) = std::thread::scope(|scope| {
             let finish = || capture.record(7, &[], 0, 0, "later", 2);
             let other = scope.spawn(finish);
             finish().xor(other.join().unwrap()).expect("exactly one report")
         });
-        assert_eq!((first, report.bindings), (5, 2));
-        assert_eq!(report.entries.len(), 1);
+        assert_eq!((first, report.bindings), (5, 3));
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries["depthless"].first_order, 2);
+        assert_eq!(report.entries["main"].count, 2);
+        assert_eq!(report.entries["main"].example, slots);
         assert_eq!(report.entries["main"].depth_resource, 2);
         assert!(capture.finished.load(Relaxed));
         assert!(capture.record(8, &slots, 1, 40, "late", 2).is_none());
@@ -333,8 +396,25 @@ mod tests {
         assert_eq!(fits(&slots, &map, true), Some([1280, 720]));
         assert_eq!(fits(&slots, &map, false), None);
         assert_eq!(fits(&slots[..3], &map, true), None);
+        slots[1].resource = 1;
+        assert_eq!(fits(&slots, &map, true), None);
+        slots[1].resource = 0;
         slots[3].height = 360;
         assert_eq!(fits(&slots, &map, true), None);
+    }
+
+    #[test]
+    fn a_cut_keeps_only_new_bindings_and_a_target_reset_forgets_all_addresses() {
+        let mut cache = SizeCache::default();
+        let main = [1920, 1080];
+        let aux = [1280, 720];
+        cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
+        cache.record(Bound { frame: 13, slots: smallvec::smallvec![2], size: aux });
+        cache.reset(Some(13));
+        assert!(cache.latest_for(main).is_none());
+        assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
+        cache.reset(None);
+        assert!(cache.latest().is_none());
     }
 
     #[test]

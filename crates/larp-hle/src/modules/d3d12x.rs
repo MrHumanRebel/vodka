@@ -19,6 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     larp_gpu::on_failure(host_gpu_failed);
+    larp_gpu::on_window_gone(super::lifecycle::window_gone);
     device::create(adapter, parameters, iid, out)
 }
 
@@ -44,8 +45,9 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 
 pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 /// Offline shader cache warming helpers (`larp prepare-shaders`).
-pub use larp_gpu::prepare_offline_host as prepare_host_for_cache;
-pub use larp_gpu::shader_cache::{stats as shader_cache_stats, warm_container};
+pub use larp_gpu::shader_cache::{
+    prepare_host_for_cache, stats as shader_cache_stats, warm_container,
+};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

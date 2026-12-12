@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub mod loops;
 pub mod opt;
 mod pairs;
 
@@ -118,6 +119,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// Internal and written: a per-invocation variable (`init` is undef).
+    private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -812,8 +815,22 @@ impl Module {
             ptr,
             space,
             init: None,
+            private: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// A per-invocation variable (an internal, written global, `static` in
+    /// HLSL terms), first undefined.
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let undef = self.undef(ty);
+        let V::Const(u) = undef else { unreachable!() };
+        let g = self.global(name, ty, 0);
+        if let V::Global(n) = g {
+            self.globals[n as usize].init = Some(u);
+            self.globals[n as usize].private = true;
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -1310,7 +1327,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.private), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

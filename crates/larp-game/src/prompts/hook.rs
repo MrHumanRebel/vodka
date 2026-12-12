@@ -474,6 +474,8 @@ fn combined(
     base: Option<Style>,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
+    driving: &OnceCell<Option<Vec<u8>>>,
+    fonts: &OnceCell<Fonts>,
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
         kept.combined
@@ -490,7 +492,19 @@ fn combined(
             return base_movie;
         }
     }
-    let (movie, exported) = match with_alternates(base_movie, looks) {
+    // Prepare the five extra driving caps once, shared by the combined
+    // movies. On a cache hit no font is opened and no movie is redrawn.
+    let driving = driving.get_or_init(|| {
+        let bound = super::DRIVING_KEYS.get()?;
+        if !looks.iter().any(|(style, _)| *style == Some(Style::KeyCaps)) {
+            return None;
+        }
+        let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+        super::draw_key_caps(original, &glyph, &|controls| {
+            super::labels_for(Some(bound), controls)
+        }).ok()
+    });
+    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -542,8 +556,9 @@ unsafe fn keep(memory: &InMemory) {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
+            let driving = OnceCell::new();
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks)));
+                served.push((base, combined(original, base, base_movie, &looks, &driving, &fonts)));
             }
         }
     }
@@ -688,6 +703,13 @@ fn live_names() -> &'static [Box<[u8]>] {
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
+    }
+    if let Some(number) = super::cap_number(name) {
+        let marker = match pick() {
+            Some(Style::KeyCaps) => super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)).marker(number),
+            controller => look_index(controller),
+        };
+        return Some(LOOK_MARKERS[marker]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;

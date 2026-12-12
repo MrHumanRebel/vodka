@@ -5,18 +5,16 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! Reports with **logs and specs** get fixed far faster; without them we usually can't do anything.
+        Please include logs and specs from the same run. Check for updates before reporting.
 
-        **Before you post:** update to the latest VODKA (launcher sidebar → Check updates) and open **PC Setup** in the launcher; it fixes the most common causes of crashes (pagefile, NVIDIA profile, GPU choice).
-
-        VODKA is **NVIDIA only**. On AMD, please use [LarpCity's AMD build](https://github.com/larpcity/larp/releases).
+        On Windows, check **PC Setup** for recommendations. For experimental Radeon or Linux builds, include the build ID. On Linux, include your distribution, Wine or Proton version, and vkd3d-proton version.
 
   - type: input
     id: version
     attributes:
       label: VODKA version
-      description: Shown at the bottom of the launcher sidebar.
-      placeholder: v0.4.13
+      description: Include the release tag or build ID. On Windows, check the bottom of the launcher sidebar.
+      placeholder: v0.6.3
     validations:
       required: true
 
@@ -31,8 +29,8 @@ body:
   - type: input
     id: driver
     attributes:
-      label: NVIDIA driver version
-      description: Shown in PC Setup, or NVIDIA App → Drivers.
+      label: GPU driver version
+      description: Include your driver name and version, such as NVIDIA, AMD Software or Mesa.
       placeholder: "621.47"
     validations:
       required: true
@@ -48,7 +46,7 @@ body:
   - type: input
     id: windows
     attributes:
-      label: Windows version
+      label: Operating system and version
       placeholder: Windows 11 24H2
     validations:
       required: true
@@ -110,8 +108,9 @@ body:
       label: Logs (required)
       description: |
         **Drag and drop the files into this box** (zip them if GitHub refuses a file):
-        - `launcher.log`: launcher → **Console → Open Logs Folder**
-        - `crashes.log` (if it crashed): `<your data folder>\7952987A\crashes.log` (data folder is in Settings → Game & Paths)
+        - Windows: `launcher.log` from **Console → Open Logs Folder**
+        - Linux: attach terminal output from the affected run. Append `> vodka.log 2>&1` to your launch command to save it.
+        - For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.
       placeholder: Drop launcher.log and crashes.log here
     validations:
       required: true
@@ -123,7 +122,5 @@ body:
       options:
         - label: I'm on the latest VODKA version.
           required: true
-        - label: I opened PC Setup and applied the recommended fixes (or say below why not).
+        - label: On Windows, I reviewed PC Setup.
           required: false
-        - label: I use an NVIDIA graphics card.
-          required: true

@@ -35,6 +35,44 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
+    /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
+    pub mods_dir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayStationInput {
+    #[default]
+    Auto,
+    Native,
+    Sdl,
+}
+
+// Read the old checkbox only when the new selection is absent. A serde
+// alias would reject configs containing both keys as a duplicate field.
+mod ds_input {
+    use super::PlayStationInput;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PlayStationInput, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SavedInput {
+            ds_input: Option<PlayStationInput>,
+            #[serde(default)]
+            ds_prefer_native: bool,
+        }
+        let saved = SavedInput::deserialize(deserializer)?;
+        Ok(saved.ds_input.unwrap_or(if saved.ds_prefer_native {
+            PlayStationInput::Native
+        } else {
+            PlayStationInput::Auto
+        }))
+    }
+
+    pub fn serialize<S: Serializer>(mode: &PlayStationInput, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map([("dsInput", mode)])
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -54,15 +92,20 @@ pub struct LaunchOptions {
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    pub prepare_mode: String,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
     pub ultrawide: bool,
+    pub disable_native_mods: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
     pub weather_fix: bool,
+    pub gpu_crash_diagnostics: bool,
+    #[serde(flatten, with = "ds_input")]
+    pub ds_input: PlayStationInput,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -89,15 +132,19 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 8,
             lazy_pipelines: false,
+            prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
             ultrawide: false,
+            disable_native_mods: false,
             allow_tearing: true,
             vsync: false,
             async_compute: true,
             weather_fix: false,
+            gpu_crash_diagnostics: false,
+            ds_input: PlayStationInput::Auto,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -215,22 +262,23 @@ impl Config {
                 PathBuf::new()
             }
         });
-        let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
-            let packaged = game_dir.join("data");
-            if packaged.is_absolute() && packaged.is_dir() {
-                packaged
-            } else {
-                base.join("data")
-            }
-        });
+        let data_dir = from_env("LARP_DATA_DIR")
+            .or_else(|| existing_subdir(&game_dir, "data"))
+            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
+            .unwrap_or_else(|| base.join("data"));
+        // A portable install keeps its cache beside the launcher (#709).
+        let cache_dir = from_env("LARP_CACHE_DIR")
+            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
+            .unwrap_or_else(|| base.join("cache"));
         Self {
             paths: Paths {
                 game_dir,
                 larp_exe,
                 data_dir,
                 bindings,
-                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                cache_dir,
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
+                mods_dir: PathBuf::new(),
             },
             ..Self::default()
         }
@@ -240,7 +288,9 @@ impl Config {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
-                let mut config: Self = serde_json::from_slice(&bytes)
+                // serde_json rejects a UTF-8 byte order mark, which Windows editors add.
+                let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+                let mut config: Self = serde_json::from_slice(json)
                     .with_context(|| format!("Reading {}", path.display()))?;
                 let beside = env::current_exe()
                     .ok()
@@ -334,6 +384,10 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
+            matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
+            "Choose a supported shader preparation mode"
+        );
+        ensure!(
             (5..=8).contains(&options.subrender_workers),
             "Subrender workers must be between 5 and 8"
         );
@@ -397,6 +451,13 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// `<dir>/<name>` when `dir` is absolute and already holds that folder:
+/// the `data` and `cache` folders of a packaged or portable install.
+fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let sub = dir.join(name);
+    (sub.is_absolute() && sub.is_dir()).then_some(sub)
+}
+
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
     let dir = writable_dir(path)?;
     writable_dir(&dir.join("7952987A"))?;
@@ -446,6 +507,12 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         }
         "cacheDir" => {
             writable_dir(path)?;
+        }
+        "modsDir" => {
+            ensure!(
+                path.as_os_str().is_empty() || absolute(path)?.is_dir(),
+                "Select a mods folder"
+            );
         }
         "shaderReplace" => {
             ensure!(
@@ -501,6 +568,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playstation_input_migrates_the_checkbox_and_round_trips_one_choice() {
+        use PlayStationInput::{Auto, Native, Sdl};
+        for (json, expected) in [
+            (r#"{}"#, Auto),
+            (r#"{"launch":{}}"#, Auto),
+            (r#"{"launch":{"dsPreferNative":false}}"#, Auto),
+            (r#"{"launch":{"dsPreferNative":true}}"#, Native),
+            (r#"{"launch":{"dsPreferNative":true,"dsInput":"sdl"}}"#, Sdl),
+            (r#"{"launch":{"dsInput":"auto","dsPreferNative":true}}"#, Auto),
+        ] {
+            let config: Config = serde_json::from_str(json).unwrap();
+            assert_eq!(config.launch.ds_input, expected);
+        }
+        let mut config = Config::default();
+        config.launch.ds_triggers = false;
+        config.launch.ds_haptics = false;
+        config.launch.ds_trigger_strength = "weak".into();
+        config.launch.ds_lightbar = "amber".into();
+        for (mode, value) in [(Native, "native"), (Sdl, "sdl"), (Auto, "auto")] {
+            config.launch.ds_input = mode;
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["dsInput"], value);
+            assert!(saved["launch"].get("dsPreferNative").is_none());
+            assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn old_configs_keep_full_preparation_and_modes_round_trip() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {"lazyPipelines": true}}"#).unwrap();
+        assert_eq!(config.launch.prepare_mode, "full");
+        for mode in ["fast", "balanced", "full"] {
+            config.launch.prepare_mode = mode.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["prepareMode"], mode);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.prepare_mode, mode);
+            assert!(restored.launch.lazy_pipelines);
+        }
+        config.launch.prepare_mode = "unsupported".into();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
@@ -540,6 +653,20 @@ mod tests {
             assert_eq!(config.launch.game_language, "auto");
             config.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn loads_a_config_saved_with_a_utf8_bom() {
+        // Windows PowerShell and older Notepad write UTF-8 with a byte order mark.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            "\u{feff}{\"language\":\"de\",\"launch\":{\"console\":\"series-x\"}}",
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.language, "de");
+        assert_eq!(loaded.launch.console, "series-x");
     }
 
     #[test]
@@ -590,6 +717,29 @@ mod tests {
         assert_eq!(
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
+        );
+    }
+
+    #[test]
+    fn existing_subdir_finds_portable_folders_only_when_present() {
+        let install = tempfile::tempdir().unwrap();
+        fs::create_dir(install.path().join("cache")).unwrap();
+        fs::write(install.path().join("data"), b"").unwrap();
+
+        assert_eq!(
+            existing_subdir(install.path(), "cache"),
+            Some(install.path().join("cache"))
+        );
+        assert_eq!(
+            existing_subdir(install.path(), "data"),
+            None,
+            "a file is not a folder"
+        );
+        assert_eq!(existing_subdir(install.path(), "missing"), None);
+        assert_eq!(
+            existing_subdir(Path::new(""), "src"),
+            None,
+            "an unset directory never resolves against the working directory"
         );
     }
 }

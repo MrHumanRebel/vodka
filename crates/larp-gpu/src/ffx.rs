@@ -244,6 +244,15 @@ pub fn api() -> Option<&'static Api> {
     API.get()
 }
 
+/// Whether the host device is removed. The runtime is then not called: its
+/// frame generation makes objects of the device, which a removed device
+/// does not make, and calls them through the null it was given (an access
+/// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
+/// `this` null, while the title's work had removed the device).
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
+}
+
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;

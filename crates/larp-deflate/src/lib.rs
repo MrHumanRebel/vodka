@@ -58,3 +58,44 @@ impl Drop for Decompressor {
         unsafe { libdeflate_free_decompressor(self.0) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Python's `zlib.compress(b"hello hello hello hello")`, then three bytes that are not the stream's.
+    const HELLO: [u8; 19] = [
+        0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08,
+        0xb1, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn zlib_stream_and_its_errors() {
+        let text = b"hello hello hello hello";
+        let stream = &HELLO[..16];
+        let mut d = Decompressor::new().unwrap();
+        let mut out = [0xaau8; 32];
+        assert_eq!(d.zlib(stream, &mut out), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+        // Trailing input is ignored. With an exact fit, guard the end of the output slice.
+        out.fill(0xaa);
+        assert_eq!(d.zlib(&HELLO, &mut out[..text.len()]), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+        assert!(out[text.len()..].iter().all(|&b| b == 0xaa));
+
+        // Insufficient space, then bad data: cut short, a wrong checksum, no stream.
+        assert_eq!(d.zlib(stream, &mut out[..text.len() - 1]), Err(Error(3)));
+        assert_eq!(d.zlib(stream, &mut []), Err(Error(3)));
+        assert_eq!(d.zlib(&stream[..15], &mut out), Err(Error(1)));
+        assert_eq!(d.zlib(&stream[..5], &mut out), Err(Error(1)));
+        let mut wrong = HELLO;
+        wrong[15] ^= 1;
+        assert_eq!(d.zlib(&wrong, &mut out), Err(Error(1)));
+        assert_eq!(d.zlib(&[], &mut out), Err(Error(1)));
+        assert_eq!(d.zlib(&[0; 16], &mut out), Err(Error(1)));
+        // The decompressor is good for the next stream after an error.
+        out.fill(0xaa);
+        assert_eq!(d.zlib(stream, &mut out), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+    }
+}

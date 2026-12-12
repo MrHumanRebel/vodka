@@ -1,0 +1,42 @@
+name: Linux checks
+
+on:
+  pull_request:
+    paths:
+      - 'linux/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - 'crates/larp-core/**'
+      - 'crates/larp-formats/**'
+      - 'crates/larp-opus/**'
+      - 'crates/larp-deflate/**'
+      - 'third-party/opus-1.5.2/**'
+      - 'third-party/libdeflate-1.27/**'
+      - 'crates/larp-pipeline/**'
+      - 'crates/larp-tracy/**'
+      - '.github/workflows/linux.yml'
+      - 'apps/larp/src/main.rs'
+      - 'scripts/build-release.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shell scripts
+        run: |
+          for script in linux/*.sh linux/tests/*.sh; do bash -n "$script"; done
+          shellcheck -x linux/*.sh linux/tests/*.sh
+      - name: Test launcher and compiler setup without a game or network
+        run: bash linux/tests/launcher.sh
+      - name: Test paths, decoders and conversion cache on Linux
+        run: cargo test --locked --lib -p larp-core -p larp-formats -p larp-pipeline -p larp-deflate -p larp-opus

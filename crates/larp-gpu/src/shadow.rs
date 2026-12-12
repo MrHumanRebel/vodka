@@ -332,12 +332,6 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
-    // copy is not made either: the copy stays on the host. Uploads that
-    // return host memory are never gated on this.
-    if !crate::host::host_ram_ok() {
-        return None;
-    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -843,14 +837,15 @@ pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<
     outside_ranges(&[(from, to)], skip)
 }
 
-/// The requested ranges must be sorted and disjoint, as returned by `cut`.
+// Tequila v0.2.0 (#641). `cut` returns disjoint requests in address order,
+// so a pending write need only be sorted once and retired at its right edge.
 fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
-    let mut skip = skip.into_iter().peekable();
-    let mut out = Vec::new();
+    let mut pending = skip.as_slice();
+    let mut out = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges {
         let mut at = from;
-        while let Some(&(a, b)) = skip.peek() {
+        while let Some(&(a, b)) = pending.first() {
             if a >= to {
                 break;
             }
@@ -859,10 +854,10 @@ fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> V
             }
             at = at.max(b);
             if b > to {
-                // This write may cover more than one requested range.
+                // The same write may also cover the next request.
                 break;
             }
-            skip.next();
+            pending = &pending[1..];
         }
         if at < to {
             out.push((at, to));
@@ -2078,10 +2073,11 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let available = crate::host::sample_shadow_ram(!map.is_empty());
         if map.is_empty() {
             return;
         }
-        let ram_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let ram_ms = crate::host::ram_idle_ms(available);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3813,11 +3809,7 @@ impl Shadow {
         let count = ranges.len();
         let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
         let busy = self.busy(from, to);
-        let free = if busy.is_empty() {
-            ranges
-        } else {
-            outside_ranges(&ranges, busy)
-        };
+        let free = if busy.is_empty() { ranges } else { outside_ranges(&ranges, busy) };
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -5533,6 +5525,51 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     filled
 }
 
+/// A new mirror always needs its CPU side. A promotion already has a
+/// usable mirror, so reserve its card side first or keep the old copy.
+/// A RAM refusal never enters `card_for`, charges VRAM or marks a spill
+/// for the per-frame mover to retry.
+fn mirror_buffers<H, C>(
+    card_only: bool,
+    ram_ok: bool,
+    make_host: impl FnOnce() -> Option<H>,
+    make_card: impl FnOnce() -> Option<C>,
+    undo_card_charge: impl FnOnce(),
+) -> Option<(H, Option<C>)> {
+    let try_card = || if ram_ok { make_card() } else { None };
+    if !card_only {
+        return Some((make_host()?, try_card()));
+    }
+    let card = try_card()?;
+    let Some(host) = make_host() else {
+        undo_card_charge();
+        return None;
+    };
+    Some((host, Some(card)))
+}
+
+#[test]
+fn host_ram_floor_keeps_required_buffers_and_skips_promotion_work() {
+    let no_card = || -> Option<()> { panic!("attempted card allocation") };
+    let no_undo = || panic!("no charge to undo");
+    let first = mirror_buffers(false, false, || Some(42), no_card, no_undo);
+    assert_eq!(first, Some((42, None)));
+    let no_host = || -> Option<u32> { panic!("reallocated an existing host mirror") };
+    assert_eq!(mirror_buffers(true, false, no_host, no_card, no_undo), None);
+    assert_eq!(mirror_buffers(false, true, || None::<u32>, no_card, no_undo), None);
+    assert_eq!(mirror_buffers(false, true, || Some(42), || Some(7), no_undo), Some((42, Some(7))));
+}
+
+#[test]
+fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
+    let mut rolled_back = false;
+    let failed = mirror_buffers(true, true, || None::<u32>, || Some(7), || rolled_back = true);
+    assert_eq!(failed, None);
+    assert!(rolled_back);
+    let spilled = mirror_buffers(false, true, || Some(42), || None::<u32>, || panic!("no charge"));
+    assert_eq!(spilled, Some((42, None)));
+}
+
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
 /// the PC's memory of its size on 64 KiB (views ending in the buffer's last
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
@@ -5556,34 +5593,34 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 fn mirrored_with(start: u64, len: u64, mode: PlaceMode) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
+    let card_only = mode == PlaceMode::CardOnly;
     let mut spilled = mode == PlaceMode::SharedOnly;
-    let mut on_card = None;
-    if mode == PlaceMode::CardOnly {
-        // If placement fails, the caller still has a usable system shadow.
-        on_card = Some(card_for(size, &mut spilled)?);
-    }
     let mut slab = None;
-    let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
-        // pool. A failed mapping drops the resource and its slab charge.
-        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
-        if data.is_null() {
-            return None;
-        }
-        slab = Some(place);
-        Some((buffer, data.cast::<u8>()))
-    });
-    let Some((buffer, data)) = placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size)) else {
-        if on_card.is_some() {
-            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        }
-        return None;
+    let make_host = || {
+        let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
+            // pool. A failed mapping drops the resource and its slab charge.
+            unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+            if data.is_null() {
+                return None;
+            }
+            slab = Some(place);
+            Some((buffer, data.cast::<u8>()))
+        });
+        placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size))
     };
+    let ((buffer, data), on_card) = mirror_buffers(
+        card_only,
+        crate::host::shadow_ram_ok(),
+        make_host,
+        || if mode == PlaceMode::SharedOnly { None } else { card_for(size, &mut spilled) },
+        || {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        },
+    )?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match on_card.or_else(|| {
-        if mode == PlaceMode::SharedOnly { None } else { card_for(size, &mut spilled) }
-    }) {
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
@@ -6411,13 +6448,15 @@ mod taken_memory_tests {
     use super::*;
 
     #[test]
-    fn pending_writes_can_span_disjoint_requests() {
-        let ranges = [(2, 8), (10, 12), (15, 20), (22, 30), (32, 34)];
-        let busy = vec![(25, 28), (5, 17), (6, 11), (23, 26), (17, 18), (30, 32)];
+    fn outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes() {
+        let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
+        let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
         assert_eq!(
             outside_ranges(&ranges, busy),
-            [(2, 5), (18, 20), (22, 23), (28, 30), (32, 34)]
+            [(2, 3), (14, 15), (19, 20), (21, 23), (30, 31), (33, 36)]
         );
+        assert_eq!(outside_ranges(&ranges, vec![]), ranges);
+        assert!(outside_ranges(&ranges, vec![(0, 40)]).is_empty());
     }
 
     #[test]

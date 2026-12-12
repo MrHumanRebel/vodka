@@ -31,9 +31,22 @@ jobs:
             });
             const author = issue.user.login;
             const texts = [issue.body || '', ...comments.filter(c => c.user.login === author).map(c => c.body || '')];
-            // A filename or an unfinished Markdown upload is not a link.
-            const attached = /https?:\/\/(?:github\.com\/user-attachments\/files\/\d+\/|(?:gist\.github\.com|pastebin\.com|paste\.ee)\/[^\s)]+|[^\s)]+\.(?:log|zip|7z|txt)(?=[?#)\s>]|$))/i;
-            const hasLogs = texts.some(t => attached.test(t));
+            // A release link, failed upload or bare filename isn't a log (#830).
+            function hasAttachment(text) {
+              for (const [link] of text.matchAll(/https?:\/\/[^\s<>)]+/gi)) {
+                let url;
+                try { url = new URL(link); } catch { continue; }
+                const { hostname, pathname } = url;
+                if (/\/releases\/download\//i.test(pathname)) continue;
+                if (/^(gist\.github\.com|pastebin\.com|paste\.ee)$/.test(hostname) && pathname.length > 1) return true;
+                if (/^(?:www\.)?github\.com$/.test(hostname) &&
+                    !/^\/(?:user-attachments|[^/]+\/[^/]+)\/files\/\d+\//i.test(pathname)) continue;
+                if (/^(raw\.githubusercontent\.com|codeload\.github\.com)$/.test(hostname)) continue;
+                if (/\.(log|zip|7z|txt|(?:log|txt|tar)\.gz)[.,;:]?$/i.test(pathname)) return true;
+              }
+              return false;
+            }
+            const hasLogs = texts.some(hasAttachment);
 
             if (hasLogs) {
               if (labels.includes('needs-logs')) {
@@ -51,9 +64,10 @@ jobs:
                 '<!-- vodka-needs-logs -->',
                 `Thanks for the report @${author}! Please attach the logs below in your post or a reply. Wait for the upload to finish before submitting. A ZIP works too.`,
                 '',
-                '- `launcher.log`: launcher → **Console → Open Logs Folder**',
-                '- `crashes.log` (if it crashed): `<your data folder>\\7952987A\\crashes.log` (the data folder is in Settings → Game & Paths)',
+                '- Windows: `launcher.log` from **Console → Open Logs Folder**',
+                '- Linux: attach terminal output. Append `> vodka.log 2>&1` to your launch command to save it.',
+                '- For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.',
                 '',
-                'Also make sure you are on the latest version and have tried **PC Setup → Apply all recommended** in the launcher.',
+                'Include your VODKA version, graphics card, driver and operating system. On Linux, include Wine or Proton and vkd3d-proton versions.',
               ].join('\n'),
             });

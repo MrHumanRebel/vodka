@@ -82,3 +82,63 @@ impl Drop for Decoder {
         unsafe { opus_decoder_destroy(self.st) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `OPUS_BAD_ARG`, `OPUS_BUFFER_TOO_SMALL`, `OPUS_INVALID_PACKET`.
+    const BAD_ARG: Error = Error(-1);
+    const BUFFER_TOO_SMALL: Error = Error(-2);
+    const INVALID_PACKET: Error = Error(-4);
+
+    #[test]
+    fn decoders_are_made_for_opus_rates_and_one_or_two_channels() {
+        for rate in [8_000, 12_000, 16_000, 24_000, 48_000] {
+            for channels in [1, 2] {
+                assert_eq!(
+                    Decoder::new(rate, channels).map(|d| d.channels()),
+                    Ok(channels)
+                );
+            }
+        }
+        for (rate, channels) in [(44_100, 2), (0, 1), (48_000, 0), (48_000, 3)] {
+            assert_eq!(
+                Decoder::new(rate, channels).err(),
+                Some(BAD_ARG),
+                "{rate} Hz, {channels}"
+            );
+        }
+    }
+
+    #[test]
+    fn packets_decode_to_their_frames_or_an_error() {
+        // A table-of-contents byte alone: one empty 20 ms CELT fullband stereo frame, which is silence.
+        let silence = [0xfc];
+        for (rate, frames) in [(48_000, 960), (16_000, 320)] {
+            let mut d = Decoder::new(rate, 2).unwrap();
+            let mut pcm = vec![1.0f32; 2 * 960 + 2];
+            assert_eq!(d.decode(&silence, 960, &mut pcm), Ok(frames));
+            assert!(pcm[..2 * frames].iter().all(|&s| s == 0.0));
+            // No more than the frames decoded is written.
+            assert!(pcm[2 * frames..].iter().all(|&s| s == 1.0));
+            // Room for fewer frames than the packet holds, by the count or by the output's length.
+            assert_eq!(
+                d.decode(&silence, frames - 1, &mut pcm),
+                Err(BUFFER_TOO_SMALL)
+            );
+            assert_eq!(
+                d.decode(&silence, 960, &mut pcm[..2 * frames - 1]),
+                Err(BUFFER_TOO_SMALL)
+            );
+            assert_eq!(d.decode(&silence, 960, &mut []), Err(BAD_ARG));
+            // Code 3 (a frame count follows) without its count, then with a count of zero.
+            assert_eq!(d.decode(&[0xff], 960, &mut pcm), Err(INVALID_PACKET));
+            assert_eq!(d.decode(&[0xff, 0x00], 960, &mut pcm), Err(INVALID_PACKET));
+            assert_eq!(d.reset_state(), Ok(()));
+            pcm.fill(1.0);
+            assert_eq!(d.decode(&silence, 960, &mut pcm), Ok(frames));
+            assert!(pcm[..2 * frames].iter().all(|&s| s == 0.0));
+        }
+    }
+}

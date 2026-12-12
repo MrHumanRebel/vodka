@@ -779,7 +779,8 @@ void comp_main()
                             // t min v20 (0x2358), t max v21 = 4096 - v20 (0x191C, 0x2360). Mask, culling, accept-first and
                             // opacity as site 1. Outputs at X: v25 (triangle) committed ? 1 : 0; v21 the committed t,
                             // else its value at E.
-                            float rq_tmin = _1101;
+                            // Clamp the ray start to +0 but keep NaN for the ordered interval test.
+                            float rq_tmin = (_1101 > 0.0f || isnan(_1101)) ? _1101 : 0.0f;
                             float rq_tmax = asfloat(_4549);
                             float3 rq_origin = float3(_1090, _1100, _1098);
                             float3 rq_direction = float3(_932, _927, _939);
@@ -1361,7 +1362,7 @@ void comp_main()
                                             // of structure view 1. The ray: site 3's origin and direction, t min v21 (0x4768), t max
                                             // v22 = 4096 - v21 (0x3D28, 0x4770). Outputs at X: v26 (triangle) committed ? 1 : 0; v22 the
                                             // committed t, else its value at E.
-                                            float rq_tmin = _8294;
+                                            float rq_tmin = (_8294 > 0.0f || isnan(_8294)) ? _8294 : 0.0f;
                                             float rq_tmax = asfloat(_11690);
                                             float3 rq_origin = float3(_8293, _8291, _8289);
                                             float3 rq_direction = float3(_932, _927, _939);

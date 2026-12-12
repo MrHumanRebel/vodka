@@ -37,7 +37,12 @@ $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).S
 Push-Location -LiteralPath $repo
 try {
     if ($Scope -ne 'Launcher') {
-        Invoke-Check $cargo @('test', '--locked', '--lib', '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game')
+        Invoke-Check $cargo @(
+            'test', '--locked', '--lib',
+            '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
+            '-p', 'larp-deflate', '-p', 'larp-opus',
+            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
+        )
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
     }
 

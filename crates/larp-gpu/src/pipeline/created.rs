@@ -39,7 +39,6 @@
 //! short), and the next append writes over it.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -251,41 +250,73 @@ fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> i
     index_records(BufReader::with_capacity(IO_BUFFER, file), tag, key)
 }
 
-/// Follow replay's stopping rules. Reuse storage for one record, growing
-/// only with bytes actually read, even if the last length is torn.
+/// The save index leaves the record buffer in place for the next read.
 fn index_records(
-    mut input: impl Read,
+    input: impl Read,
     tag: &[u8; 8],
     key: fn(&[u8]) -> Option<String>,
 ) -> io::Result<(HashSet<String>, u64)> {
     let mut keys = HashSet::new();
-    let mut body = Vec::new();
-    input.by_ref().take(tag.len() as u64).read_to_end(&mut body)?;
-    if body.as_slice() != tag {
-        return Ok((keys, 0));
-    }
-    let mut whole = tag.len() as u64;
-    loop {
-        let mut len = [0; 4];
-        match input.read_exact(&mut len) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
-        }
-        let len = u64::from(u32::from_le_bytes(len));
-        body.clear();
-        if input.by_ref().take(len).read_to_end(&mut body)? as u64 != len {
-            break;
-        }
-        let Some(key) = key(&body) else { break };
+    let whole = read_records(input, tag, |body| {
+        let Some(key) = key(body) else { return false };
         keys.insert(key);
-        whole += 4 + len;
-    }
+        true
+    })?;
     Ok((keys, whole))
 }
 
+/// Only a short read ending in Ok(0) is a torn tail. Propagate actual
+/// errors (even UnexpectedEof) so a failed save scan cannot truncate the file.
+fn read_field(input: &mut impl Read, mut field: &mut [u8]) -> io::Result<bool> {
+    while !field.is_empty() {
+        match input.read(field) {
+            Ok(0) => return Ok(false),
+            Ok(n) => field = &mut field[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Stop before the first incomplete or rejected record. Both indexes need
+/// only one copy of consecutive empty records, but every length counts.
+fn read_records(
+    mut input: impl Read,
+    tag: &[u8; 8],
+    mut accept: impl FnMut(&mut Vec<u8>) -> bool,
+) -> io::Result<u64> {
+    let mut header = [0; 8];
+    if !read_field(&mut input, &mut header)? || &header != tag {
+        return Ok(0);
+    }
+    let mut whole = tag.len() as u64;
+    let mut body = Vec::new();
+    let mut previous_empty = false;
+    let mut len = [0; 4];
+    while read_field(&mut input, &mut len)? {
+        let len = u32::from_le_bytes(len) as usize;
+        if len == 0 && previous_empty {
+            whole += 4;
+            continue;
+        }
+        previous_empty = len == 0;
+        body.clear();
+        // A torn length can claim up to 4 GiB. Grow large records only as
+        // bytes arrive, reserving a complete buffer only for small records.
+        if body.capacity() == 0 && len <= IO_BUFFER {
+            body.try_reserve_exact(len).map_err(io::Error::other)?;
+        }
+        if input.by_ref().take(len as u64).read_to_end(&mut body)? != len || !accept(&mut body) {
+            break;
+        }
+        whole += 4 + len as u64;
+    }
+    Ok(whole)
+}
+
 fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, |body| Some(listed(body, &mut HashMap::new())?.key()))?;
+    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
     let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
         Some(blake3::hash(body).to_hex()[..16].to_owned())
     })?;
@@ -422,123 +453,250 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     Some(Ok((count, disk.keys.len())))
 }
 
-/// The stored containers of a file's bytes by their hash as logged, and
-/// the length up to the last whole one. Parallelizes blake3 hashing across
-/// up to 8 threads for large shader stores (`larpcity/larp#4038`).
-fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
-    if !bytes.starts_with(SHADERS_TAG) {
-        return (HashMap::new(), 0);
-    }
-    let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
-    let mut whole = SHADERS_TAG.len();
-    let mut slices: Vec<&[u8]> = Vec::new();
-    while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
-        whole += 4 + container.len();
-        slices.push(container);
-    }
-    if slices.is_empty() {
-        return (HashMap::new(), whole as u64);
-    }
-    let max_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    let threads = max_threads.min(slices.len() / 64).max(1);
-    let mut stored = HashMap::with_capacity(slices.len());
-    if threads <= 1 || bytes.len() < 256 * 1024 {
-        for container in slices {
-            stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+// Bound both the payload and the number of records awaiting hashing.
+// Duplicate containers can be released between batches, even in a long file.
+const BATCH_BYTES: usize = 16 * IO_BUFFER;
+const BATCH_RECORDS: usize = 4096;
+
+fn parse_shaders(input: impl Read) -> io::Result<(HashMap<String, StoredShader>, u64)> {
+    let mut stored = HashMap::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let whole = read_records(input, SHADERS_TAG, |body| {
+        // Do not pin spare capacity from incremental growth in a shared shader.
+        body.shrink_to_fit();
+        bytes += body.len();
+        batch.push(std::mem::take(body));
+        if batch.len() == BATCH_RECORDS || bytes >= BATCH_BYTES {
+            index_shader_batch(&mut stored, &mut batch, bytes, threads);
+            bytes = 0;
         }
-        return (stored, whole as u64);
+        true
+    })?;
+    index_shader_batch(&mut stored, &mut batch, bytes, threads);
+    Ok((stored, whole))
+}
+
+/// Hash large batches in parallel, then insert in file order. A repeated
+/// short key must always select the last complete record, even across batches.
+fn index_shader_batch(
+    stored: &mut HashMap<String, StoredShader>,
+    batch: &mut Vec<Vec<u8>>,
+    bytes: usize,
+    max_threads: usize,
+) {
+    let mut insert = |hash: blake3::Hash, container| {
+        stored.insert(hash.to_hex()[..16].to_owned(), StoredShader::Bytes(hash, container));
+    };
+    let threads = max_threads.min(batch.len() / 64);
+    if threads <= 1 || bytes < 256 * 1024 {
+        for container in batch.drain(..) {
+            insert(blake3::hash(&container), container);
+        }
+        return;
     }
-    let chunk_size = (slices.len() / (threads * 4)).clamp(16, 256);
-    let chunks: Vec<&[&[u8]]> = slices.chunks(chunk_size).collect();
-    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Mutex<Option<Vec<String>>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|s| {
+
+    let chunk_size = (batch.len() / (threads * 4)).clamp(16, 256);
+    let mut hashes: Vec<Vec<blake3::Hash>> = vec![Vec::new(); batch.len().div_ceil(chunk_size)];
+    let work = Mutex::new(batch.chunks(chunk_size).zip(&mut hashes));
+    std::thread::scope(|scope| {
         for _ in 0..threads {
-            s.spawn(|| loop {
-                let idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&chunk) = chunks.get(idx) else { break };
-                let mut hashes = Vec::with_capacity(chunk.len());
-                for &container in chunk {
-                    hashes.push(blake3::hash(container).to_hex()[..16].to_owned());
-                }
-                *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(hashes);
+            scope.spawn(|| loop {
+                let Some((chunk, output)) = work.lock().unwrap_or_else(|e| e.into_inner()).next() else {
+                    break;
+                };
+                output.extend(chunk.iter().map(|container| blake3::hash(container)));
             });
         }
     });
-    for (chunk, slot) in chunks.into_iter().zip(results) {
-        let hashes = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("all chunks hashed");
-        for (&container, hash) in chunk.iter().zip(hashes) {
-            stored.insert(hash, container.to_vec());
-        }
+    for (container, hash) in batch.drain(..).zip(hashes.into_iter().flatten()) {
+        insert(hash, container);
     }
-    (stored, whole as u64)
 }
 
 /// A listed shader may be used by thousands of pipelines. The listing thread
 /// hands over its bytes once and caches the shared shader for this replay.
 /// The short key identifies a record in this file. The shared table still
 /// compares full content hashes with shaders supplied by the title.
-pub(crate) struct StoredShader {
-    bytes: Cell<Vec<u8>>,
-    shader: OnceCell<Arc<Shader>>,
+pub(crate) enum StoredShader {
+    Bytes(blake3::Hash, Vec<u8>),
+    Shared(Arc<Shader>),
 }
 
 impl StoredShader {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes: Cell::new(bytes), shader: OnceCell::new() }
+    pub(crate) fn resolve(&mut self, stage: &'static str) -> Arc<Shader> {
+        match self {
+            Self::Shared(shader) => Arc::clone(shader),
+            Self::Bytes(hash, bytes) => {
+                let shader = super::shared_shader(stage, *hash, Cow::Owned(std::mem::take(bytes)));
+                *self = Self::Shared(Arc::clone(&shader));
+                shader
+            }
+        }
     }
-
-    pub(crate) fn resolve(&self, stage: &'static str) -> Arc<Shader> {
-        self.shader.get_or_init(|| super::shader(stage, Cow::Owned(self.bytes.take()))).clone()
-    }
-}
-
-pub(crate) fn containers() -> HashMap<String, StoredShader> {
-    read_containers().into_iter().map(|(key, bytes)| (key, StoredShader::new(bytes))).collect()
 }
 
 /// The container of every shader a listed creation names, by its hash as
 /// logged; empty with no cache folder or no file.
-fn read_containers() -> HashMap<String, Vec<u8>> {
+pub(crate) fn containers() -> HashMap<String, StoredShader> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
+    parse_shaders(BufReader::with_capacity(IO_BUFFER, file)).unwrap_or_default().0
 }
 
 #[cfg(test)]
 mod replay_tests {
     use super::*;
 
+    fn push(file: &mut Vec<u8>, bytes: &[u8]) {
+        file.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        file.extend_from_slice(bytes);
+    }
+
+    fn container<'a>(stored: &'a HashMap<String, StoredShader>, bytes: &[u8]) -> &'a [u8] {
+        let hash = blake3::hash(bytes);
+        let StoredShader::Bytes(full, body) = &stored[&hash.to_hex()[..16]] else {
+            panic!("replay should resolve shaders lazily");
+        };
+        assert_eq!(*full, hash);
+        assert_eq!(body, bytes);
+        body
+    }
+
+    #[test]
+    fn replay_stops_at_every_torn_header_length_and_body() {
+        let mut file = SHADERS_TAG.to_vec();
+        let mut ends = vec![file.len()];
+        let records = [b"first".as_slice(), b"", b"second", b"first"];
+        for bytes in records {
+            push(&mut file, bytes);
+            ends.push(file.len());
+        }
+        for end in 0..=file.len() {
+            let (stored, whole) = parse_shaders(&file[..end]).unwrap();
+            let complete = ends.partition_point(|&size| size <= end);
+            assert_eq!(whole, ends[..complete].last().copied().unwrap_or(0) as u64);
+            let bodies = &records[..complete.saturating_sub(1)];
+            assert_eq!(stored.len(), bodies.len().min(3));
+            for bytes in bodies {
+                container(&stored, bytes);
+            }
+        }
+        file[0] ^= 1;
+        let (stored, whole) = parse_shaders(file.as_slice()).unwrap();
+        assert!(stored.is_empty());
+        assert_eq!(whole, 0);
+    }
+
+    #[test]
+    fn empty_runs_count_every_length_and_keep_their_place_in_file_order() {
+        let mut file = SHADERS_TAG.to_vec();
+        file.resize(file.len() + 4 * 65536, 0);
+        push(&mut file, b"middle");
+        push(&mut file, b"");
+        push(&mut file, b"");
+        let end = file.len();
+        file.extend_from_slice(&[0; 3]);
+
+        let mut seen = Vec::new();
+        let whole = read_records(file.as_slice(), SHADERS_TAG, |body| {
+            seen.push(std::mem::take(body));
+            true
+        })
+        .unwrap();
+        assert_eq!(whole, end as u64);
+        assert_eq!(seen, [b"".as_slice(), b"middle", b""]);
+        let (stored, whole) = parse_shaders(file.as_slice()).unwrap();
+        assert_eq!(whole, end as u64);
+        assert_eq!(stored.len(), 2);
+        container(&stored, b"");
+        container(&stored, b"middle");
+
+        // An empty pipeline is invalid. Do not skip ahead to a later valid record.
+        let mut pipelines = TAG.to_vec();
+        push(&mut pipelines, b"");
+        push(&mut pipelines, &Record::new(false).body());
+        let (keys, saved) = index_records(pipelines.as_slice(), TAG, indexed_key).unwrap();
+        assert!(keys.is_empty());
+        assert_eq!(saved, TAG.len() as u64);
+    }
+
+    #[test]
+    fn large_records_cross_buffers_and_read_errors_discard_partial_results() {
+        struct Failed(io::ErrorKind);
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+
+        let mut file = SHADERS_TAG.to_vec();
+        for _ in 0..BATCH_RECORDS {
+            push(&mut file, b"previous");
+        }
+        let previous = file.len();
+        let bytes = vec![42; IO_BUFFER + 3];
+        push(&mut file, &bytes);
+        let (stored, whole) = parse_shaders(BufReader::with_capacity(31, file.as_slice())).unwrap();
+        assert_eq!(whole, file.len() as u64);
+        assert_eq!(stored.len(), 2);
+        container(&stored, b"previous");
+        container(&stored, &bytes);
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::UnexpectedEof] {
+            for end in [3, previous + 1, file.len() - 1, file.len()] {
+                let error = parse_shaders(file[..end].chain(Failed(kind))).err().unwrap();
+                assert_eq!(error.kind(), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_hashes_keep_the_last_buffer_for_each_key_across_batches() {
+        let mut stored = HashMap::new();
+        for _ in 0..2 {
+            let mut batch: Vec<_> = (0..257).map(|i| vec![(i % 128) as u8; 2048]).collect();
+            // Equal bytes have equal hashes. Track allocations to tell which copy won.
+            let last = batch.last().unwrap().as_ptr();
+            index_shader_batch(&mut stored, &mut batch, 257 * 2048, 4);
+            assert!(batch.is_empty());
+            assert_eq!(stored.len(), 128);
+            assert_eq!(container(&stored, &[0; 2048]).as_ptr(), last);
+            for i in 1..128 {
+                container(&stored, &[i; 2048]);
+            }
+        }
+    }
+
     #[test]
     fn replay_hands_off_the_container_once_and_shares_the_result() {
         let bytes = b"stored vertex shader for replay".to_vec();
         let ptr = bytes.as_ptr();
-        let stored = StoredShader::new(bytes);
-        assert!(stored.shader.get().is_none());
+        let mut stored = StoredShader::Bytes(blake3::hash(&bytes), bytes);
 
         let first = stored.resolve("vertex");
         assert_eq!(first.container.as_ptr(), ptr);
-        assert!(stored.bytes.take().is_empty());
-        assert!(Arc::ptr_eq(stored.shader.get().unwrap(), &first));
+        assert!(matches!(&stored, StoredShader::Shared(shader) if Arc::ptr_eq(shader, &first)));
         let again = stored.resolve("pixel");
         assert!(Arc::ptr_eq(&again, &first));
         assert_eq!(again.stage, "vertex");
 
-        let live = super::super::shader("vertex", Cow::Borrowed(b"stored vertex shader for replay"));
+        let live = super::super::shader("vertex", b"stored vertex shader for replay");
         assert!(Arc::ptr_eq(&live, &first));
     }
 
     #[test]
     fn replay_reuses_a_title_shader_and_discards_the_duplicate_bytes() {
         let mut bytes = b"shader already supplied by title".to_vec();
-        let live = super::super::shader("pixel", Cow::Borrowed(&bytes));
-        let stored = StoredShader::new(bytes.clone());
+        let live = super::super::shader("pixel", &bytes);
+        let mut stored = StoredShader::Bytes(blake3::hash(&bytes), bytes.clone());
         bytes.fill(0);
 
         let replayed = stored.resolve("compute");
         assert_eq!(replayed.stage, "pixel");
         assert!(Arc::ptr_eq(&live, &replayed));
         assert_eq!(replayed.container, b"shader already supplied by title");
-        assert!(stored.bytes.take().is_empty());
+        assert!(matches!(stored, StoredShader::Shared(_)));
     }
 }
 
@@ -555,10 +713,12 @@ pub(crate) fn drawn() -> HashSet<String> {
     read_keys(&dir.join(DRAWN_FILE))
 }
 
+type Shaders = Vec<(&'static str, String)>;
+
 /// One creation read back from the file.
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
-    pub(crate) shaders: Vec<(&'static str, String)>,
+    pub(crate) shaders: Shaders,
     /// Validated subobjects in file order. An empty stream is distinct from no stream.
     state: Option<Rc<Stream>>,
 }
@@ -576,8 +736,8 @@ impl Stream {
         Rc::new(Self { bytes: Box::from(bytes), decoded: Default::default() })
     }
 
-    fn decode(&self) -> Option<GraphicsState> {
-        let mut at = Reader(&self.bytes);
+    fn decode(bytes: &[u8]) -> Option<GraphicsState> {
+        let mut at = Reader(bytes);
         let mut graphics = GraphicsState::default();
         while !at.0.is_empty() {
             let (kind, data) = at.subobject()?;
@@ -617,7 +777,7 @@ impl Listed {
         if let Some(state) = stream.decoded.borrow().upgrade() {
             return Some(state);
         }
-        let state = Arc::new(stream.decode()?);
+        let state = Arc::new(Stream::decode(&stream.bytes)?);
         if Rc::strong_count(stream) > 1 {
             stream.decoded.replace(Arc::downgrade(&state));
         }
@@ -627,8 +787,8 @@ impl Listed {
     /// The key the title pipeline has across runs (`make::key_of`).
     pub(crate) fn key(&self) -> String {
         // Decode by value so key-only scans leave no Arc allocations behind.
-        let graphics = self.state.as_ref().and_then(|stream| stream.decode());
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics.as_ref())
+        let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
+        record_key(&self.shaders, graphics.as_ref())
     }
 }
 
@@ -687,8 +847,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One record's body.
-fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
+/// Both readers use the same header. The remaining bytes belong to the stream.
+fn header(body: &[u8]) -> Option<(Shaders, Option<&[u8]>)> {
     let mut at = Reader(body);
     let count = at.u8()?;
     let mut shaders = Vec::with_capacity(usize::from(count));
@@ -696,16 +856,34 @@ fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Op
         let stage = *STAGES.get(usize::from(at.u8()?))?;
         shaders.push((stage, format!("{:016x}", at.u64()?)));
     }
-    let state = match at.u8()? {
-        0 => None,
-        _ => {
-            let state = at.0;
-            // Check all lengths now so a partial tail is never counted by the next save.
-            while !at.0.is_empty() {
-                at.subobject()?;
-            }
-            Some(Rc::clone(streams.entry(state).or_insert_with(|| Stream::new(state))))
+    Some((shaders, (at.u8()? != 0).then_some(at.0)))
+}
+
+fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> String {
+    super::make::key_of(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
+}
+
+/// The save index reuses the record buffer. Decode directly from that borrow.
+fn indexed_key(body: &[u8]) -> Option<String> {
+    let (shaders, bytes) = header(body)?;
+    let graphics = match bytes {
+        Some(bytes) => Some(Stream::decode(bytes)?),
+        None => None,
+    };
+    Some(record_key(&shaders, graphics.as_ref()))
+}
+
+fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
+    let (shaders, bytes) = header(body)?;
+    let state = if let Some(bytes) = bytes {
+        // Validate before interning so replay stops at the same record as the save index.
+        let mut at = Reader(bytes);
+        while !at.0.is_empty() {
+            at.subobject()?;
         }
+        Some(Rc::clone(streams.entry(bytes).or_insert_with(|| Stream::new(bytes))))
+    } else {
+        None
     };
     Some(Listed { shaders, state })
 }
@@ -770,6 +948,9 @@ mod stream_tests {
 
         let (records, whole) = parse(&file);
         assert_eq!(whole, file.len() as u64);
+        let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        assert_eq!(saved, whole);
+        assert_eq!(keys, records.iter().map(Listed::key).collect());
         drop(file);
         let key = records[0].key();
         let stream = records[0].state.as_ref().unwrap();
@@ -796,6 +977,9 @@ mod stream_tests {
         assert!(records[0].graphics().is_none());
         assert_eq!(records[1].graphics().unwrap().describe(), GraphicsState::default().describe());
         assert_ne!(records[0].key(), records[1].key());
+        let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        assert_eq!(saved, file.len() as u64);
+        assert_eq!(keys, HashSet::from([records[0].key(), records[1].key()]));
     }
 
     #[test]
@@ -809,6 +993,9 @@ mod stream_tests {
             push(&mut file, 3, Some(&mask));
             let (records, whole) = parse(&file);
             assert_eq!((records.len(), whole), (1, valid as u64));
+            let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+            assert_eq!(saved, whole);
+            assert_eq!(keys, HashSet::from([records[0].key()]));
         }
     }
 }
@@ -837,14 +1024,18 @@ mod tests {
             let (keys, saved) = index_records(bytes.as_slice(), SHADERS_TAG, |body| {
                 Some(blake3::hash(body).to_hex()[..16].to_owned())
             }).unwrap();
-            let (replay, read) = parse_shaders(&bytes);
+            let (replay, read) = parse_shaders(bytes.as_slice()).unwrap();
             assert_eq!((saved, read), (whole, whole));
             assert_eq!((keys.len(), replay.len()), (count, count));
             for i in 0..count {
                 let body = vec![i as u8; len];
                 let hash = blake3::hash(&body).to_hex();
                 assert!(keys.contains(&hash[..16]));
-                assert_eq!(replay[&hash[..16]], body);
+                let StoredShader::Bytes(full, container) = &replay[&hash[..16]] else {
+                    panic!("parsing should leave the container unresolved");
+                };
+                assert_eq!(*full, blake3::hash(&body));
+                assert_eq!(container, &body);
             }
         }
     }
@@ -857,7 +1048,7 @@ mod tests {
             bytes.extend_from_slice(&body);
         }
         let (records, whole) = parse(&bytes);
-        let (keys, saved) = index_records(bytes.as_slice(), TAG, |body| Some(listed(body, &mut HashMap::new())?.key())).unwrap();
+        let (keys, saved) = index_records(bytes.as_slice(), TAG, indexed_key).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);

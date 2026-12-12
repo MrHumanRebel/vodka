@@ -46,8 +46,27 @@ pub(crate) fn counts() -> (u64, u64) {
 /// Probes the host D3D12 device so view-heap limits and host wave width
 /// match `larp run` before offline cache warming (`prepare-shaders`).
 pub fn prepare_host_for_cache() {
-    let _ = crate::host::host();
+    let _ = crate::host::offline_host();
     crate::descriptor::host::probe_view_limit();
+}
+
+/// Offline pipeline compilation must use the same adapter and translation
+/// settings as gameplay, including on hybrid laptops. WARP remains an
+/// explicit option for offline validation only.
+pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
+    if std::env::var_os("LARP_WARP").is_some_and(|v| v == "1") {
+        return larp_shader::emit::host::Host::new();
+    }
+    let host = crate::host::offline_host().ok_or("no compatible D3D12 hardware adapter")?;
+    crate::descriptor::host::probe_view_limit();
+    // SAFETY: the offline creator synchronously submits the supplied
+    // descriptor to its own device, just like the runtime creator.
+    Ok(unsafe {
+        larp_shader::emit::host::Host::with_creator(
+            host.device.clone(),
+            crate::pipeline::host::compiler_guard::offline,
+        )
+    })
 }
 
 /// Translates `container` through the disk shader cache using the exact same
@@ -160,6 +179,20 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     hash.update(&norm);
 }
 
+// Shared by the translation cache and the warm pipeline manifest.
+// Include the *effective* kill policy, which varies by Radeon generation
+// even when the environment is identical (vodka-rdna 48f5910).
+pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
+    if larp_shader::emit::host_is_amd() {
+        hash.update(b"amd");
+        if let Some(value) = larp_shader::emit::kills_go_on_key() {
+            hash.update(b"LARP_KILLS_GO_ON=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+    }
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -188,6 +221,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        hash_amd_settings(&mut hash);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);

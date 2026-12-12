@@ -381,8 +381,8 @@ pub(crate) fn init(device: &ID3D12Device) {
 }
 
 /// Loads the DLL requested by the user for the life of the process. Title
-/// startup calls this before creating the host device; `init` also calls it
-/// before `slInit` for callers that create the host directly.
+/// startup calls this before creating an NVIDIA device. `init` also calls
+/// it before `slInit`.
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {

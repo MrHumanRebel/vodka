@@ -15,16 +15,13 @@ use super::{
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
-use crate::queue::{Releaser, release_held};
+use crate::queue::{QUEUE_TEST, Releaser, release_held};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
 const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
-
-// Both tests share the host's line of deferred signals.
-static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct GuestObject(This);
 
@@ -260,7 +257,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
     );
 
     let deferred = fence();
-    assert!(crate::host::late_signal(deferred.0, 7));
+    assert!(crate::host::late_signal(deferred.0 as usize, 7));
     let refs = crate::object::add_ref(deferred.0);
     crate::object::release(deferred.0);
     assert_eq!(refs, 3, "the relay must hold its own fence reference");
@@ -270,11 +267,12 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 }
 
 #[test]
-#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
+#[ignore = "requires LARP_DEFER_LISTS=0 and D3D12 enhanced barriers with two host queues"]
 fn wait32_mask_on_guest_queues() {
     let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
+    assert!(!super::thin::on(), "set LARP_DEFER_LISTS=0 for direct host-list recording");
     assert!(late(), "test requires deferred submissions");
     assert_eq!(
         for_kind(COMPUTE_KIND),

@@ -202,6 +202,15 @@ fn pool_px(o: &Options) -> Option<u64> {
     (render > 3840 * 2160 || ui > 6450 * 2700).then_some(render.max(ui))
 }
 
+/// VODKA: whether its own capacities (`apps/larp` hooks: a 3840 MB write-combined heap committed on demand, a 2 GB
+/// page pool, the back-buffer block sized from the output) cover what this run would grow, so the Ultrawide toggle can
+/// run `hosted` like a 16:10 Resolution. The render-target heap grows with `pool_px` from the stock 2199 MB (fits
+/// 3840 MB up to ~14.4 M pixels); a native render (`disable_upscaling`) sizes the page pool past VODKA's, so it stays
+/// with these patches.
+pub fn host_covers(o: &Options) -> bool {
+    o.disable_upscaling == DisableUpscaling::Off && pool_px(o).is_none_or(|px| px <= 14_400_000)
+}
+
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
 fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, hosted: bool, read: Read) -> Option<Vec<Patch>> {
@@ -225,9 +234,6 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     if let Some(patch) = resolve_output(rx, ry, cur) {
         p.push(patch);
     }
-    // The back buffers' pool (+0x247ad45: 82 MB Series S, else 64 MB) fits two 4K buffers; bigger outputs got
-    // E_INVALIDARG and an int3 in its allocator (+0x56a2afd, seen at 7680x4320). Two buffers of 4 bytes a pixel + 2 MB.
-    let pool = ((rx as u64 * ry as u64 * 8 + 0x200000 + 0xffff) & !0xffff) as u32;
     // Render-target heap (index 2 of the per-console heap sizes at +0x6186250, Series X row +0x50: 2199 MB) is sized for
     // 4K output at 2/3; past that grow it with the pixel count (7680x4320: a 59 MB target failed in it, int3 at
     // +0x2219650; 3440x1440 rendered natively failed there too).
@@ -276,7 +282,19 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     // VODKA (`hosted`) sizes this block itself (apps/larp hooks' backbuffer_budget).
     if !hosted {
         let mut pool_s = (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff).max(0x5200000) as u32;
-        let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
+        // Stock Series X has 64 MiB for its output pair. Padding on both axes
+        // can exceed the old 2 MiB allowance (5440x1440 takes 64.5 MiB, #940).
+        // When growing the block, cover the UI pair too, using the same tile
+        // and block boundaries as the hosted backbuffer_budget_for.
+        let pair = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 2 * 0x10000;
+        let output = pair(rx, ry);
+        let old = (u64::from(rx) * u64::from(ry) * 8 + 0x200000).next_multiple_of(0x10000);
+        let mut pool_x = if old.max(output) > 0x4000000 {
+            let combined = (output + pair(uw, uh)).next_multiple_of(0x200000);
+            u32::try_from(combined.max(old).max(0x5200000)).ok()?
+        } else {
+            0x4000000
+        };
         // A fork may have sized these already (Dar***'s Series X 1440 output: 94 MB): take its `mov eax/ecx` as the
         // expected bytes and never shrink either pool. A grown Series X pool also holds the UI plane's two buffers, as
         // Series S's does (2560x1080 with its 5120x2160 UI: int3 at +0x56a2afd in 94 MB), so size it by the same rule.
@@ -499,7 +517,11 @@ fn hud_k(o: &Options) -> Option<f64> {
     // 4K proportions (ui_scale), then hud_scale on top: 0.8 = 20% smaller. The UI target
     // can't be wider or taller than 16384 (the largest 2D texture), so very wide screens get a slightly larger UI.
     let k = (ui_scale(rx, ry) / o.hud_scale.unwrap_or(1.0)).min(16384.0 / rx.max(ry) as f64);
-    ((k - 1.0).abs() > 1e-3).then_some(k)
+    if (k - 1.0).abs() > 1e-3 {
+        return Some(k);
+    }
+    // VI-Ultrawide b97f616: the scaled UI path also aligns the pause map ring off 16:9.
+    (rx * 9 != ry * 16).then_some(1.01)
 }
 
 /// Tiny assembler: bytes at RVA `at`, rel32 to RVAs or to labels resolved by `done`.
@@ -1207,7 +1229,39 @@ mod tests {
         assert!(super::pool_px(&o((7680, 4320), None, false)).is_some());
         assert_eq!(super::hud_k(&o((7680, 1080), Some(0.8), false)), Some(16384.0 / 7680.0), "UI target capped at 16384 wide");
         assert_eq!(super::hud_k(&o((3440, 1440), None, false)), Some(1.5));
+        assert_eq!(super::hud_k(&o((5120, 2160), None, false)), Some(1.01));
+        assert_eq!(super::hud_k(&o((5120, 2160), Some(0.8), false)), Some(1.25));
+        assert_eq!(super::hud_k(&o((3840, 2160), None, false)), None);
         assert_eq!(super::hud_k(&o((1440, 1080), None, false)), Some(3840.0 / 1440.0), "4:3: 3840 wide, not 2160 high");
+    }
+
+    #[test]
+    fn vodka_hosts_the_toggle_where_its_capacities_cover_it() {
+        use crate::options::{DisableUpscaling, Options};
+        let o = |res, disable| Options {
+            res: Some(res),
+            disable_upscaling: if disable { DisableUpscaling::Full } else { DisableUpscaling::Off },
+            ..Default::default()
+        };
+        assert!(super::host_covers(&o((3440, 1440), false)), "21:9 1440p: stock pools");
+        assert!(super::host_covers(&o((5120, 1440), false)), "32:9 1440p");
+        assert!(super::host_covers(&o((5120, 2160), false)), "21:9 2160p: render-target heap ~2.9 GB, under 3840 MB");
+        assert!(!super::host_covers(&o((7680, 2160), false)), "32:9 2160p: past VODKA's heap");
+        assert!(!super::host_covers(&o((3440, 1440), true)), "native render: the page pool stays with the mod");
+        assert!(!super::host_covers(&Options { disable_upscaling: DisableUpscaling::Game, ..o((3440, 1440), false) }));
+        assert!(super::host_covers(&Options::default()), "no resolution: nothing to grow");
+    }
+
+    #[test]
+    fn native_scale_outside_16_9_uses_the_pause_map_hooks() {
+        let mut o = crate::options::Options { res: Some((5120, 2160)), ..Default::default() };
+        let has_map = |o: &crate::options::Options| super::memory_only(o, Some(0xB100000), None)
+            .iter().any(|patch| patch.0 == super::MAP_CAM.0);
+        assert_eq!(super::ui_size(&o), Some((5171, 2182)));
+        assert!(has_map(&o));
+        o.res = Some((3840, 2160));
+        assert_eq!(super::ui_size(&o), Some((3840, 2160)));
+        assert!(!has_map(&o));
     }
 
     #[test]
@@ -1222,7 +1276,6 @@ mod tests {
     #[test]
     fn menu_cave_dump() {
         let c = super::menu_cave(3440, 1440, 1.5, 0x1122334455667788);
-        std::fs::write(std::env::temp_dir().join("menu_cave.bin"), &c).unwrap();
         assert_eq!(&c[c.len() - 11..c.len() - 5], &super::hex("56574883ec68")[..]);
     }
 
@@ -1244,7 +1297,6 @@ mod tests {
     #[test]
     fn fit_cave_hooks_the_design_getter() {
         let c = super::fit_cave();
-        std::fs::write(std::env::temp_dir().join("fit_cave.bin"), &c).unwrap();
         // ends in jmp to the getter the replaced call went to, and the replaced bytes are the game's
         let end = super::FIT_CAVE + c.len();
         assert_eq!(i32::from_le_bytes(c[c.len() - 4..].try_into().unwrap()) as i64, super::DESIGN_GETTER as i64 - end as i64);
@@ -1256,7 +1308,6 @@ mod tests {
     #[test]
     fn loading_art_is_fitted_unless_fill() {
         let (c, _) = super::showall_cave();
-        std::fs::write(std::env::temp_dir().join("showall_cave.bin"), &c).unwrap();
         assert!(super::SHOWALL_CAVE + c.len() <= super::MENU_CAVE);
         assert!(super::FIT_CAVE + super::fit_cave().len() <= super::SHOWALL_CAVE);
         let o = |fill| crate::options::Options { res: Some((3440, 1440)), loading_fill: fill, ..Default::default() };
@@ -1269,7 +1320,6 @@ mod tests {
     fn hud_stubs_dump() {
         let at = 0xB100000;
         let (c, p) = super::hud_stubs(3440, 1440, 1.5, at);
-        std::fs::write(std::env::temp_dir().join("hud_stubs.bin"), &c).unwrap();
         assert_eq!(p.len(), 78 + super::MAP_CAM_SIZE.len() + super::HUD_DEPTH.len());
         assert_eq!(&c[0x20..0x28], &[0x28, 0x14, 0, 0, 0x70, 0x08, 0, 0]); // 5160 x 2160
         let cam = |a: &usize| super::MAP_CAM_SIZE.iter().any(|m| m.0 == *a) || super::HUD_DEPTH.iter().any(|d| d.0 == *a); // in-place edits, not hooks
@@ -1334,7 +1384,8 @@ mod output_tests {
     fn output_dump() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        assert_eq!(&new[1..5], &7680u32.to_le_bytes());
+        assert_eq!(&new[12..16], &4320u32.to_le_bytes());
     }
 
     #[test]
@@ -1368,6 +1419,24 @@ mod pool_tests {
         assert!(s > 0x5e00000 && x == s, "{s:#x} {x:#x}");
         // Stock Series X (64 MB, UI plane elsewhere) stays as it was.
         assert_eq!(pool_after("b800002005b900000004").unwrap()[6..], 0x4000000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn series_x_pool_covers_padded_ultrawide_output_when_the_mod_owns_it() {
+        let o = super::Options { res: Some((5440, 1440)), ..Default::default() };
+        assert!(!super::host_covers(&o));
+        let ui = super::ui_size(&o).unwrap();
+        assert_eq!(ui, (8160, 2160));
+        let read = |at: usize, n: usize| {
+            Some(if at == 0x247ad45 { super::hex("b800002005b900000004") } else { vec![0; n] })
+        };
+        let patches = super::resolution(o.res.unwrap(), ui, super::pool_px(&o), false, &read).unwrap();
+        let pool = &patches.iter().find(|p| p.0 == 0x247ad45).unwrap().2;
+        let x = u32::from_le_bytes(pool[6..10].try_into().unwrap());
+        // Two 5440x1440 surfaces occupy 43 by 12 tiles apiece (#940).
+        // A grown block can also hold both 8160x2160 UI buffers (64 by 17).
+        assert_eq!(x, 202 * 1024 * 1024);
+        assert!(x >= 2 * (43 * 12 + 64 * 17) * 65536);
     }
 
     #[test]

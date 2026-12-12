@@ -41,6 +41,19 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+// Build once when compiling the clamp. The shader writes exactly the records
+// draw.rs executes, with the same group bases and scratch stride.
+fn clamp_source(parts: u32) -> String {
+    format!(
+        "static const uint SPLIT = {parts}u;\n\
+         static const uint BUDGET = {BUDGET}u;\n\
+         static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
+         static const uint PART = {PART}u;\n\
+         static const uint PART_WORDS = {}u;\n{SOURCE}",
+        PART_BYTES / 4
+    )
+}
+
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
 // methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
@@ -55,7 +68,7 @@ cbuffer Record : register(b0) {
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
-    // 16-byte DRAW expansion.
+    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -66,12 +79,10 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
-static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -97,7 +108,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint at = args_offset / 4u;
             uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
             uint was;
-            if (max(given.x, max(given.y, given.z)) > 65535u) {
+            if (max(given.x, max(given.y, given.z)) > PART) {
                 InterlockedAdd(budget[7], 1u, was);
                 InterlockedMax(budget[9], count_offset, was);
             }
@@ -177,10 +188,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
+        // Diagnostics only. Take the GPU writer's request before the clamp
+        // or budget can change it. Words 3 and 4 already travel with the list.
+        if ((has_count & FINAL_GATHER) != 0 && given.y == 1u && given.z == 1u) {
+            uint was;
+            InterlockedMax(budget[3], given.x, was);
+            if (given.x > SPLIT * PART) {
+                InterlockedAdd(budget[4], 1u, was);
+            }
+        }
+        uint3 g = min(given, uint3(PART, PART, PART));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * PART) {
             g.x = given.x;
         }
         // x * y fits 32 bits; the whole count may not.
@@ -197,7 +217,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // not filled (all ones): empty, and not counted as asked either.
         // As 65,535 groups, its meshlets would read through the garbage
         // beside it, past every buffer.
-        if (g.x > 65535u) {
+        if (g.x > PART) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
@@ -321,11 +341,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         if (split) {
             for (uint part = 0; part < SPLIT; part++) {
-                uint before = part * 65535u;
-                uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
-                dst_args[dst_at + part * 3u] = x;
-                dst_args[dst_at + part * 3u + 1u] = groups.y;
-                dst_args[dst_at + part * 3u + 2u] = groups.z;
+                uint before = part * PART;
+                uint x = groups.x > before ? min(groups.x - before, PART) : 0u;
+                uint at = dst_at + part * PART_WORDS;
+                dst_args[at] = x;
+                dst_args[at + 1u] = groups.y;
+                dst_args[at + 2u] = groups.z;
             }
             return;
         }
@@ -375,7 +396,7 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    make_from(device, &clamp_source(SPLIT))
 }
 
 /// The clamp compiled from `source`.
@@ -470,34 +491,51 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
-pub(crate) const PART: u32 = 65_535;
-pub(crate) const PART_BYTES: u64 = 12;
+/// Shared by the clamp and the host's spending diagnostics (rinsrevenge,
+/// #904). Keep the work limit independent of the number of split records.
+pub(crate) const BUDGET: u32 = 1 << 27;
+
+/// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
+/// mode). Four parts cover 32,767 full-rate tiles. Larger requests fall back
+/// to one part. The GPU can write the count after recording. Neither the
+/// output size nor a previous upscale dispatch establishes this grid.
+/// Each extra part costs an ExecuteIndirect and scratch even when empty.
+pub(crate) const SPLIT: u32 = 4;
+pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
+const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
-/// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
-/// console runs 115,200 groups in one dispatch (the title's final
-/// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
-/// to what the host runs, the tiles at the bottom of the screen kept what
-/// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
-    let spec = (2, 12, 1);
+/// device-local scratch buffer ([`record_clamp_at`]). Each of the [`SPLIT`]
+/// consecutive records covers up to [`PART`] groups in x, with unused
+/// records set to zero groups. Returns the buffer and its starting offset.
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    hash: &str,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, split_flags(hash)).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+/// Bit 6 in diagnostics builds. A zero mask compiles the probe out of HLSL.
+const FINAL_GATHER: u32 = if cfg!(feature = "diagnostics") { 64 } else { 0 };
+
+fn split_flags(hash: &str) -> u32 {
+    if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
+        IN_PARTS | FINAL_GATHER
+    } else {
+        IN_PARTS
+    }
+}
+
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -543,10 +581,9 @@ pub(crate) fn expand_rect_draw(
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
-/// the title made it, not in parts ([`bounded`]): what keeps its record at
-/// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
-/// says it can pass them.
+/// the title made it ([`bounded`]). Screen passes assume the tile grid fits
+/// in [`PART`] groups. Larger grids (e.g. native 7680x4320) can exceed that
+/// even with a wider FinalGather split.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
     /// The CPU writes the count and caps it: the batch cull's blocks
@@ -556,7 +593,9 @@ pub(crate) enum Bound {
     /// own (the classified gathers, at most 9,180 at 2160p; the
     /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
     Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    /// The writer adds once per 16x16 tile (32,640 at padded 3840x2176).
+    /// The separate packed lighting list also needs its X coordinate
+    /// widened past 4096 render pixels (larp-ultrawide's tiles module).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -669,6 +708,58 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
+
+/// RT lighting dispatches that normally bypass the clamp. Adapted from
+/// shadow9owo's iceboerg00/larp-amd#873 (82e580c). Keep sorted by hash.
+const GUARDED: &[&str] = &[
+    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
+    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
+    "117143a278e9a631", // ScreenSpaceBentConesCheckerboard
+    "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+    "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
+    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
+    "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    "3d121c93c7f9a057", // GatherAlphaVBuffer
+    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    "9ac4b1d124bf5473", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    "a74a0746279f960d", // IrradianceCache_GatherVBuffer
+    "aeb93e0888250bd3", // Primary_GatherVBuffer
+    "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
+    "ca91c1392fd098a4", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
+    "d5f6125b52723fc9", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
+];
+
+pub(crate) fn guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GUARD_RT_DISPATCH").is_ok_and(|s| s.trim() == "1"))
+}
+
+/// Only apply to known lighting programs, never to all compute dispatches.
+pub(crate) fn guarded(hash: &str) -> bool {
+    GUARDED.binary_search(&hash).is_ok()
+}
+
+/// Copy the active records into list-owned scratch space. Preserve the
+/// caller's count buffer and stride, and reuse the existing GPU budget.
+pub(crate) fn bound_guarded(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+    records: u32,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
@@ -854,8 +945,337 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 }
 
 #[cfg(test)]
+mod guarded_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_is_sorted_and_unique() {
+        assert!(GUARDED.windows(2).all(|w| w[0] < w[1]), "GUARDED must be sorted for its binary search");
+    }
+
+    #[test]
+    fn every_guarded_program_is_found() {
+        assert!(guarded("3592426e3e9142d8"));
+        assert!(guarded("b58eb3ca6ee46427"));
+        for h in GUARDED {
+            assert!(guarded(h), "{h}");
+        }
+        assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn guarded_dispatch_layout_preserves_padding_and_checks_offsets() {
+        assert_eq!(validate_layout((2, 12, 1), 0, None), Some(12));
+        assert_eq!(validate_layout((2, 16, 3), 4, Some(8)), Some(48));
+        assert_eq!(validate_layout((2, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((2, 12, 1), 0, Some(2)), None);
+        assert_eq!(validate_layout((2, 16, u32::MAX), 0, None), None);
+    }
+
+    #[test]
+    fn guarded_programs_otherwise_run_unclamped() {
+        // The guard matters only where `bounded` would run the record as made.
+        for h in GUARDED {
+            assert!(bounded(h).is_some(), "{h} is already executed in parts");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_final_gathers_split_through_native_4k() {
+        assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]));
+        for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
+            assert_eq!(bounded(hash), None, "{hash}");
+            assert_eq!(split_flags(hash), IN_PARTS | FINAL_GATHER);
+        }
+        for hash in OVER {
+            if !matches!(*hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
+                assert_eq!(split_flags(hash), IN_PARTS);
+            }
+        }
+        for (width, height, parts) in [
+            (2560u32, 1440u32, 2),
+            (2400, 1728, 2),
+            (2480, 1792, 3),
+            (2560, 1856, 3),
+            (2960, 1664, 3),
+            (3440, 1440, 3),
+            (2960, 2144, 4),
+            (5120, 1440, 4),
+            (3840, 2160, 4),
+            (3840, 2176, 4), // padded to 136 tile rows
+        ] {
+            let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
+            assert_eq!(groups.div_ceil(PART), parts, "{width}x{height}");
+            assert!(groups <= SPLIT * PART, "{width}x{height}");
+        }
+    }
+
+    // #904 (rinsrevenge): check the proposed eight parts against actual
+    // render grids. A display resolution alone does not give the group count.
+    #[test]
+    fn final_gather_capacity_depends_on_render_grid_and_checkerboarding() {
+        for (width, height, parts) in [
+            (5120u32, 1440u32, 4), // 7680x2160 at 2/3 scale (#508)
+            (3840, 2400, 5),
+            (5120, 2160, 6),
+            (7680, 2160, 8),
+            (7680, 2176, 8), // padded to 136 rows
+            (7680, 4320, 16),
+        ] {
+            let tiles = width.div_ceil(16) * height.div_ceil(16);
+            assert_eq!((tiles * 8).div_ceil(PART), parts, "{width}x{height}");
+            // At four groups per tile, even the padded 32:9 grid fits
+            // today's split wherever the unsplit one-group tile passes fit.
+            assert_eq!(tiles <= PART, parts <= 8);
+            assert_eq!(tiles * 4 <= SPLIT * PART, parts <= 8);
+        }
+    }
+
+    #[test]
+    fn split_records_fit_the_host_signature_and_scratch() {
+        assert_eq!(PART, 65_535);
+        assert_eq!(SPLIT_BYTES, 48);
+        assert_eq!(BUDGET, 1 << 27);
+        let source = clamp_source(SPLIT);
+        assert!(source.contains("static const uint GROUPS = 1u << 20;"));
+        assert!(source.contains(&format!("static const uint BUDGET = {BUDGET}u;")));
+        assert_eq!(SPLIT * PART / 8, 32_767);
+        assert_eq!(Some(PART_BYTES as u32), min_stride(2));
+        assert_eq!(validate_layout((2, PART_BYTES as u32, SPLIT), 0, None), Some(SPLIT_BYTES));
+        assert_eq!(SPLIT_BYTES, size_of::<[[u32; 3]; SPLIT as usize]>() as u64);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a physical AMD D3D12 adapter"]
+    fn amd_hardware_clamp_readback() -> windows::core::Result<()> {
+        let device = crate::host::amd_test_device()?;
+        let (records, words) = amd_readback::<4>(&device, 2 * PART + 7, 0)?;
+        assert_eq!(records, [[PART, 1, 1], [PART, 1, 1], [7, 1, 1], [0, 1, 1]]);
+        assert_eq!(words[0], (2 * PART + 7) * 64);
+
+        let (records, words) = amd_readback::<4>(&device, 230_400, 0)?;
+        assert_eq!(records, [PART, PART, PART, 33_795].map(|x| [x, 1, 1]));
+        assert_eq!(words[0], 230_400 * 64);
+        assert_eq!(words[5], 0);
+
+        // Compare the same 480 x 136 full-rate request with #904's eight
+        // parts, on isolated buffers only. Never execute the generated work.
+        let groups = 480 * 136 * 8;
+        let (records, words) = amd_readback::<4>(&device, groups, 0)?;
+        assert_eq!(records, [PART, 0, 0, 0].map(|x| [x, 1, 1]));
+        assert_eq!(words[0], PART * 64);
+        assert_eq!(words[5], 1);
+
+        let cost = groups * 64;
+        let (records, words) = amd_readback::<8>(&device, groups, BUDGET - cost)?;
+        assert_eq!(records, [PART, PART, PART, PART, PART, PART, PART, 63_495].map(|x| [x, 1, 1]));
+        assert_eq!(words[0], BUDGET);
+        assert_eq!(words[5], 0);
+
+        let (records, words) = amd_readback::<8>(&device, groups, BUDGET - cost + 1)?;
+        assert_eq!(records, [[0; 3]; 8]);
+        assert_eq!(words[0], BUDGET);
+        assert_eq!(words[5], 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn amd_readback<const N: usize>(
+        device: &ID3D12Device,
+        groups: u32,
+        spent: u32,
+    ) -> windows::core::Result<([[u32; 3]; N], [u32; 10])> {
+        use crate::host::transition;
+        use std::time::{Duration, Instant};
+        use windows::core::Interface;
+
+        let clamp = if N == SPLIT as usize {
+            make_for(device)?
+        } else {
+            make_from(device, &clamp_source(N as u32))?
+        };
+        let split_bytes = N as u64 * PART_BYTES;
+        // Only four tiny committed buffers. No global host, pools, or presentation.
+        let buffer = |kind, bytes, state| -> windows::core::Result<ID3D12Resource> {
+            let mut desc = crate::poolheap::buffer_desc(bytes);
+            if kind != D3D12_HEAP_TYPE_DEFAULT {
+                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            }
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: kind,
+                ..Default::default()
+            };
+            let mut resource = None;
+            // SAFETY: the heap, buffer description and out pointer live through creation.
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut resource,
+                )?
+            };
+            resource.ok_or_else(windows::core::Error::empty)
+        };
+        const BUDGET_BYTES: u64 = 10 * 4;
+        let upload = buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            PART_BYTES + BUDGET_BYTES,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        let budget = buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            BUDGET_BYTES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let dst = buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            split_bytes,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )?;
+        let back = buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            split_bytes + BUDGET_BYTES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        // SAFETY: the upload holds one argument and ten initialized budget words.
+        // All resources stay alive through submission and fence completion.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            upload.Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr))?;
+            ptr.cast::<[u32; 3]>().write_unaligned([groups, 1, 1]);
+            let mut initial = [0u32; 10];
+            initial[0] = spent;
+            ptr.cast::<u8>().add(PART_BYTES as usize).cast::<[u32; 10]>().write_unaligned(initial);
+            upload.Unmap(0, None);
+
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: direct,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, direct, &allocator, None)?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            list.CopyBufferRegion(&budget, 0, &upload, PART_BYTES, BUDGET_BYTES);
+            list.ResourceBarrier(&[transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, uav)]);
+            // One clamp group only. The generated indirect records are never executed.
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&dst, 0),
+                budget.GetGPUVirtualAddress(),
+                (&upload, 0),
+                None,
+                (2, PART_BYTES as u32, 1),
+                split_flags("2dc364df5d3278b8")
+            ));
+            list.ResourceBarrier(&[
+                transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&budget, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyBufferRegion(&back, 0, &dst, 0, split_bytes);
+            list.CopyBufferRegion(&back, split_bytes, &budget, 0, BUDGET_BYTES);
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(&fence, 1)?;
+            let start = Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "AMD clamp fence timed out"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason()?;
+
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped))?;
+            let records = mapped.cast::<[[u32; 3]; N]>().read_unaligned();
+            let words = mapped
+                .cast::<u8>()
+                .add(split_bytes as usize)
+                .cast::<[u32; 10]>()
+                .read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            eprintln!("AMD clamp readback parts={N} groups={groups} spent={spent}: {records:?}, budget {words:?}");
+            let probe = cfg!(feature = "diagnostics");
+            assert_eq!(words[3], if probe { groups } else { 0 });
+            assert_eq!(words[4], u32::from(probe && groups > N as u32 * PART));
+            assert_eq!(words[6], 1);
+            Ok((records, words))
+        }
+    }
+
+    // Adapted from larpcity/larp via KleynArt's #601. Read the real clamp
+    // output so a shader regression cannot pass by matching a CPU model.
+    fn split_on_card(given: [u32; 3]) -> [[u32; 3]; SPLIT as usize] {
+        use crate::hostmem::Pool;
+
+        let host = host().expect("D3D12 host");
+        let (src, data) = host.upload_buffer(Pool::Upload, PART_BYTES).unwrap();
+        // SAFETY: the mapped upload buffer holds one dispatch record.
+        unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
+        let clamp = host.new_list().unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), "2dc364df5d3278b8").unwrap();
+        clamp.close();
+        host.execute(&[&clamp]);
+
+        let back = host.read_back_buffer(Pool::ReadBack, SPLIT_BYTES).unwrap();
+        let copy = host.new_list().unwrap();
+        // SAFETY: the clamp has completed and both ranges cover SPLIT records.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, SPLIT_BYTES) };
+        copy.note_gpu_work();
+        copy.close();
+        host.execute(&[&copy]);
+        // SAFETY: execute waits for the copy. Read the mapped records before unmapping.
+        let records = unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let records = mapped.cast::<[[u32; 3]; SPLIT as usize]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            records
+        };
+        clamp.release();
+        copy.release();
+        records
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn the_card_writes_every_group_into_one_part() {
+        for (given, expected) in [
+            (0, [0, 0, 0, 0]),
+            (1, [1, 0, 0, 0]),
+            (PART, [PART, 0, 0, 0]),
+            (PART + 1, [PART, 1, 0, 0]),
+            (131_070, [PART, PART, 0, 0]),
+            (131_071, [PART, PART, 1, 0]),
+            (16_384 * 8, [PART, PART, 2, 0]),
+            (153_920, [PART, PART, 22_850, 0]),
+            (3 * PART, [PART, PART, PART, 0]),
+            (3 * PART + 1, [PART, PART, PART, 1]),
+            (259_200, [PART, PART, PART, 62_595]),
+            (262_140, [PART; 4]),
+            // Beyond capacity the original single-dispatch clamp still applies.
+            (262_141, [PART, 0, 0, 0]),
+            (u32::MAX, [PART, 0, 0, 0]),
+        ] {
+            assert_eq!(split_on_card([given, 1, 1]), expected.map(|x| [x, 1, 1]), "{given}");
+        }
+        // Multi-dimensional dispatches must never opt into the extended X range.
+        assert_eq!(split_on_card([PART + 1, 2, 1]), [[PART, 2, 1], [0, 2, 1], [0, 2, 1], [0, 2, 1]]);
+    }
 
     #[test]
     fn expand_rect_vertices_scales_three_to_six() {
@@ -881,13 +1301,14 @@ mod tests {
 
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
+        let source = clamp_source(SPLIT);
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static HLSL source and entry strings live through the call.
+        // SAFETY: the HLSL source and entry strings live through the call.
         let res = unsafe {
             D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 s!("clamp"),
                 None,
                 None,

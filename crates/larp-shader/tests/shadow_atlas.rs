@@ -95,6 +95,10 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
 #[test]
 fn replacements_keep_the_visibility_in_the_high_bits() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        // vodka-rdna keeps no replacement shader sources (they come from VODKA's release).
+        return;
+    }
     for hash in [
         "96ccb14ef981fd85",
         "0e64f14fae060d04",
@@ -121,4 +125,64 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
         let class_at_6 = code.iter().any(|l| l.contains(">> 6u) & 3u"));
         assert!(!class_at_6, "{hash} reads the class at bit 6");
     }
+}
+
+/// DXC can sink a second ballot into each arm of the allocating branch, losing
+/// the leader's bit from the other lanes' prefix counts (larpcity/larp #3958).
+#[test]
+fn local_shadow_allocations_reuse_the_ballot_that_reserved_the_slots() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return; // vodka-rdna uses the release pack.
+    }
+    // (predicate, ballot before the atomic, mask used for the prefix) for
+    // the atlas allocation and then for the 12-byte denoiser records.
+    for (hash, sites) in [
+        ("002e93a6cc2aa355", [(17684, 17685, 17706), (17749, 17750, 17769)]),
+        ("0e64f14fae060d04", [(19378, 19379, 19400), (19446, 19447, 19466)]),
+        ("96ccb14ef981fd85", [(22448, 22449, 22470), (22516, 22517, 22536)]),
+        ("dbdbf36298727135", [(33430, 33431, 33460), (33514, 33515, 33546)]),
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        for (predicate, mask, prefix) in sites {
+            let ballot = format!("WaveActiveBallot(_{predicate})");
+            assert_eq!(text.matches(&ballot).count(), 1, "{hash}: {ballot}");
+            let take = format!("uint4 _{mask} = {ballot};");
+            let reuse = format!("uint4 _{prefix} = _{mask};");
+            let branch = text
+                .split_once(&take)
+                .and_then(|(_, tail)| tail.split_once(&reuse))
+                .unwrap_or_else(|| panic!("{hash}: expected {take} before {reuse}"))
+                .0;
+            assert!(branch.contains(".InterlockedAdd("), "{hash}: {ballot}");
+        }
+    }
+}
+
+#[test]
+fn shadow_candidates_keep_shifted_vector_loads_and_validate_rays_before_tracing() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return;
+    }
+    let text = std::fs::read_to_string(dir.join("trace_shadow_rays.hlsli")).unwrap();
+    for (load, count) in [
+        ("records.Load2(shadow_rays_shift_off(records_shift,", 1),
+        ("records.Load4(shadow_rays_shift_off(records_shift,", 1),
+        ("palette.Load3(shadow_rays_shift_off(palette_shift,", 2),
+        ("buf_11832.Load2(shift_11832)", 1),
+        ("buf_11832.Load2(shadow_rays_shift_off(shift_11832,", 1),
+        ("buf_11938.Load2(shadow_rays_shift_off(shift_11938,", 6),
+    ] {
+        assert_eq!(text.matches(load).count(), count, "{load}");
+    }
+    for slot in ["_11832", "_11938"] {
+        assert!(text.contains(&format!("ResourceDescriptorHeap[NonUniformResourceIndex({slot})]")));
+    }
+    let (before, _) = text.split_once("q.TraceRayInline(").unwrap();
+    let (_, guard) = before.split_once("float t0 = max(tmin, 0.0f);").unwrap();
+    assert!(guard.contains("!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction))"));
+    assert!(guard.contains("return h;"));
+    assert!(guard.contains("RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES"));
+    assert!(guard.contains("RayDesc ray = { origin, t0, direction, tmax };"));
 }

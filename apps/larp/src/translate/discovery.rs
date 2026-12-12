@@ -15,6 +15,14 @@ use memchr::memmem;
 use super::{MAX_FILE, sources};
 
 const BLOCK: usize = 1 << 20;
+// Match larp-shader/src/dxbc.rs. Reject impossible tables before a large
+// body can coalesce every other valid candidate into a single read.
+const MAX_DXBC_PARTS: usize = 256;
+
+fn reserve(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    buf.try_reserve_exact(size)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+}
 
 // Cover a marker at the last byte of a block, including the preceding
 // kind and size in an SGD5 record or the rest of a raw DXBC header.
@@ -33,7 +41,8 @@ fn cover(spans: &mut Vec<Range<usize>>, bytes: Range<usize>) {
     }
 }
 
-pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>)) -> io::Result<()> {
+/// Stop reading candidates as soon as the downstream queue declines a record.
+pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_FILE {
@@ -41,11 +50,14 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>)) -> io::Res
     }
     let len = len as usize;
     if len <= BLOCK {
-        let mut data = Vec::with_capacity(len);
+        let mut data = Vec::new();
+        reserve(&mut data, len)?;
         file.take(len as u64).read_to_end(&mut data)?;
         for source in sources(&data) {
-            if let Some(bytes) = source.bytes() {
-                emit(bytes);
+            if let Some(bytes) = source.bytes()
+                && !emit(bytes)
+            {
+                return Ok(());
             }
         }
         return Ok(());
@@ -56,12 +68,13 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>)) -> io::Res
 fn scan(
     input: &mut (impl Read + Seek),
     mut len: usize,
-    mut emit: impl FnMut(Cow<'_, [u8]>),
+    mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
 ) -> io::Result<()> {
     let mut raw = Vec::new();
     let mut packed = Vec::new();
     let mut archive = false;
-    let mut buf = Vec::with_capacity(len.min(BLOCK + BEFORE + AFTER));
+    let mut buf = Vec::new();
+    reserve(&mut buf, len.min(BLOCK + BEFORE + AFTER))?;
     let mut previous = 0;
     let mut start = 0usize;
     while start < len {
@@ -87,8 +100,12 @@ fn scan(
             if len - at >= 32 {
                 let word = from + pos + 24;
                 let size = u32::from_le_bytes(data[word..word + 4].try_into().unwrap()) as usize;
-                let parts = u32::from_le_bytes(data[word + 4..word + 8].try_into().unwrap()) as usize;
-                if (32..=len - at).contains(&size) && parts <= (size - 32) / 4 {
+                let parts =
+                    u32::from_le_bytes(data[word + 4..word + 8].try_into().unwrap()) as usize;
+                if (32..=len - at).contains(&size)
+                    && parts <= MAX_DXBC_PARTS
+                    && parts <= (size - 32) / 4
+                {
                     cover(&mut raw, at..at + size);
                 }
             }
@@ -113,21 +130,25 @@ fn scan(
             input.seek(SeekFrom::Start(range.start as u64))?;
             let size = range.end.min(len) - range.start;
             buf.clear();
-            buf.try_reserve_exact(size).map_err(io::Error::other)?;
+            reserve(&mut buf, size)?;
             if input.by_ref().take(size as u64).read_to_end(&mut buf)? < size {
                 len = range.start + buf.len();
             }
             let data = &buf[..];
             if is_packed {
                 for record in sgd5::records(data) {
-                    if let Some(bytes) = record.unpack() {
-                        emit(Cow::Owned(bytes));
+                    if let Some(bytes) = record.unpack()
+                        && !emit(Cow::Owned(bytes))
+                    {
+                        return Ok(());
                     }
                 }
             } else {
                 for at in memmem::find_iter(data, b"DXBC") {
-                    if let Ok(shader) = Container::parse(&data[at..]) {
-                        emit(Cow::Borrowed(shader.raw));
+                    if let Ok(shader) = Container::parse(&data[at..])
+                        && !emit(Cow::Borrowed(shader.raw))
+                    {
+                        return Ok(());
                     }
                 }
             }
@@ -140,6 +161,17 @@ fn scan(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn scan(
+        input: &mut (impl Read + Seek),
+        len: usize,
+        mut emit: impl FnMut(Cow<'_, [u8]>),
+    ) -> io::Result<()> {
+        super::scan(input, len, |bytes| {
+            emit(bytes);
+            true
+        })
+    }
 
     // Raw deflate containing the same empty DXBC as the small-file scan fixture.
     const PACKED: &[u8] = b"\x00\x32\x17\0\0\0\xe7\xdc\x0d\0\x17\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\xc0\x02\x14\xa0\x34\x00";
@@ -158,14 +190,24 @@ mod tests {
             .filter_map(|source| source.bytes().map(Cow::into_owned))
             .collect();
         let mut got = Vec::new();
-        scan(&mut Cursor::new(data), data.len(), |s| got.push(s.into_owned())).unwrap();
+        scan(&mut Cursor::new(data), data.len(), |s| {
+            got.push(s.into_owned())
+        })
+        .unwrap();
         assert_eq!(got, expected);
         got
     }
 
     #[test]
     fn split_headers_and_late_archive_magic_keep_packed_then_raw_order() {
-        for offset in [BLOCK - 31, BLOCK - 3, BLOCK - 1, BLOCK, BLOCK + 1, BLOCK + 5] {
+        for offset in [
+            BLOCK - 31,
+            BLOCK - 3,
+            BLOCK - 1,
+            BLOCK,
+            BLOCK + 1,
+            BLOCK + 5,
+        ] {
             let mut data = vec![0; 3 * BLOCK + 2];
             data[..32].copy_from_slice(&raw(1, 32));
             data[offset..offset + 32].copy_from_slice(&raw(2, 32));
@@ -238,13 +280,24 @@ mod tests {
         let mut data = vec![0; 3 * BLOCK];
         data[..4].copy_from_slice(b"DXBC");
         data[24..28].copy_from_slice(&(3 * BLOCK as u32).to_le_bytes());
-        data[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
         data[BLOCK..BLOCK + 32].copy_from_slice(&raw(1, 32));
-        let mut input = Cursor::new(&data);
-        let mut count = 0;
-        scan(&mut input, data.len(), |_| count += 1).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(input.position(), (BLOCK + 32) as u64);
+        data[2 * BLOCK..2 * BLOCK + 32].copy_from_slice(&raw(2, 32));
+        // 257 offsets fit in the declared body but exceed the parser's limit.
+        for count in [257u32, u32::MAX] {
+            data[28..32].copy_from_slice(&count.to_le_bytes());
+            assert!(Container::parse(&data).is_err());
+            let mut input = Cursor::new(&data);
+            let mut ids = Vec::new();
+            scan(&mut input, data.len(), |bytes| ids.push(bytes[4])).unwrap();
+            assert_eq!(ids, [1, 2]);
+            assert_eq!(input.position(), (2 * BLOCK + 32) as u64);
+        }
+    }
+
+    #[test]
+    fn failed_buffer_growth_is_reported_as_out_of_memory() {
+        let err = reserve(&mut Vec::new(), usize::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
     }
 
     #[test]
@@ -271,7 +324,10 @@ mod tests {
         assert_eq!(first, [raw(1, 32)]);
         let len = data.len();
         let mut second = Vec::new();
-        scan(&mut Shrinking(Cursor::new(data)), len, |s| second.push(s.into_owned())).unwrap();
+        scan(&mut Shrinking(Cursor::new(data)), len, |s| {
+            second.push(s.into_owned())
+        })
+        .unwrap();
         assert_eq!(second, first);
     }
 }

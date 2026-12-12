@@ -12,7 +12,8 @@
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
-//! default, stated); validation on, which also writes the container's hash
+//! default, stated), plus a separate -Od tiled-shadow variant for affected
+//! Blackwell drivers. Validation is on and also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
 //!
@@ -26,8 +27,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+#[path = "build_support/shader_output.rs"]
+mod shader_output;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/shader_output.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -99,10 +104,10 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -114,10 +119,41 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// The loader checks beside the executable and two directories above it.
+/// Only the usual `target/<triple>/<profile>` layout reaches the packager's
+/// shader folder that way. Stage the same files beside other Cargo builds.
+fn stage_replacements(out: &Path, built: &[PathBuf]) {
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    // <profile>/build/larp-<hash>/out
+    let Some(bin) = cargo_out.ancestors().nth(2)
+        .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
+        println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
+        return;
+    };
+    if bin.ancestors().nth(2) == out.parent() {
+        return;
+    }
+    let dir = bin.join("shader-replace");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let stage = |dir: &Path, files: &[PathBuf]| {
+        if !shader_output::stage(dir, files).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            println!("cargo:warning=Leaving custom shader folder intact: {}", dir.display());
+            return false;
+        }
+        true
+    };
+    if stage(&dir, built) {
+        let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
+        if sidecar.is_file() {
+            stage(&dir.join("nvidia-od"), &[sidecar]);
+        }
+    }
+}
+
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -131,7 +167,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str)>, failed: &mut Vec<String>) 
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile)| compile(&compiler, from, &to, profile).err())
+            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -145,7 +181,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str)>, failed: &mut Vec<String>) 
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
@@ -169,6 +205,7 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let mut built = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -183,8 +220,10 @@ fn replacements() {
             continue;
         };
         let from = modified(path);
+        let extension = if kind == "hlsl" { "dxil" } else { kind };
+        let to = out.join(format!("{name}.{extension}"));
+        built.push(to.clone());
         if kind != "hlsl" {
-            let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -192,12 +231,21 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
+        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if !fresh(&to) {
+            jobs.push((path.as_path(), to, profile, "-O3"));
         }
-        jobs.push((path.as_path(), to, profile));
+        if name == "191ecaed66eea3b1.compute" {
+            let dir = out.join("nvidia-od");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let od = dir.join(format!("{name}.dxil"));
+            if !fresh(&od) {
+                jobs.push((path.as_path(), od, profile, "-Od"));
+            }
+        }
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    stage_replacements(&out, &built);
 }
