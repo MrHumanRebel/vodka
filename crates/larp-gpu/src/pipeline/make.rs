@@ -30,7 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -211,6 +211,142 @@ fn preload_allowed_for(tier: u8) -> bool {
     true
 }
 
+/// A host pipeline made, or the answer that none can be made: a `OnceLock`
+/// whose made world geometry pipeline may be let go again ([`evict_idle`]).
+/// A reference [`Made::get`] gave stays valid for [`GRACE`] frames after the
+/// pipeline is let go: the box waits in [`GRAVE`] that long.
+struct Made(AtomicPtr<Option<HostPipeline>>);
+
+impl Made {
+    const fn new() -> Made {
+        Made(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    fn get(&self) -> Option<&Option<HostPipeline>> {
+        let made = self.0.load(Ordering::Acquire);
+        // SAFETY: a pointer stored here is a box's, freed only when this
+        // cell is dropped or [`GRACE`] frames after [`Made::take`] took it.
+        unsafe { made.as_ref() }
+    }
+
+    fn set(&self, made: Option<HostPipeline>) -> Result<(), Option<HostPipeline>> {
+        let boxed = Box::into_raw(Box::new(made));
+        match self.0.compare_exchange(std::ptr::null_mut(), boxed, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            // SAFETY: the box made above, stored nowhere.
+            Err(_) => Err(*unsafe { Box::from_raw(boxed) }),
+        }
+    }
+
+    /// Takes the made pipeline out: not made again until it is.
+    fn take(&self) -> Option<Box<Option<HostPipeline>>> {
+        let made = self.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: a box stored by [`Made::set`], now taken from the cell.
+        (!made.is_null()).then(|| unsafe { Box::from_raw(made) })
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let made = *self.0.get_mut();
+        if !made.is_null() {
+            // SAFETY: a box stored by [`Made::set`]; nothing else holds the cell.
+            drop(unsafe { Box::from_raw(made) });
+        }
+    }
+}
+
+// The driver's shader code heap. A host pipeline takes no card memory when
+// made, but its first use loads its code into the driver's code heap in card
+// memory, and a pipeline let go leaves its code's room there to be taken
+// again only by pipelines used later; the heap never gives memory back. On
+// an RTX 3060 Laptop (driver 621.47) 2000 small distinct compute pipelines,
+// once used, took 45 MB of it (22 KB each), 2000 of one shader 1 MB;
+// letting them go gave nothing back, but 2000 others used next took no more.
+// In game the memory no pool names rose from 228 MB in the menus to ~1000 MB
+// at world entry and then by ~32 MB steps to 1362 MB in 40 minutes, while
+// the pipelines made stayed about the same: the code of every pipeline ever
+// used stays. World geometry pipelines no draw has used for a while are let
+// go ([`evict_idle`]); those used later take their room, and the heap stops
+// growing. A pipeline let go is made again at its next use, from its blob on
+// disk, as at its first (world geometry draws do not wait for it).
+
+/// Frames a let-go pipeline's box waits before it is freed: what a
+/// reference [`Made::get`] gave may still be in use (a list recorded and
+/// translated on our threads); the pipeline's last lists hold it
+/// themselves (`HostList::keep`).
+const GRACE: u64 = 120;
+
+/// Pipelines let go, with the frame of it ([`evict_idle`]).
+struct Grave(Vec<(u64, Box<Option<HostPipeline>>)>);
+// SAFETY: D3D12 objects are free-threaded; the graphics state is only read.
+unsafe impl Send for Grave {}
+static GRAVE: Mutex<Grave> = Mutex::new(Grave(Vec::new()));
+
+/// World geometry pipelines let go since the start ([`evict_idle`]).
+static EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// World geometry pipelines let go since the start.
+pub(crate) fn evicted() -> u64 {
+    EVICTED.load(Ordering::Relaxed)
+}
+
+/// Lets go of the made world geometry pipelines (depth-tested, not lasting:
+/// [`Pending::is_async_geometry`]) no draw has used for `idle` frames, and
+/// frees those let go [`GRACE`] frames ago; how many it let go. Under the
+/// queue's lock, as [`start`] queues: an ask after finds it not queued and
+/// queues it again.
+pub(crate) fn evict_idle(frame: u64, idle: u64) -> u64 {
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|&(at, _)| frame < at + GRACE);
+    if !workers() || frame < idle {
+        return 0;
+    }
+    let idle_since = |p: &Pending| {
+        matches!(p.made.get(), Some(Some(_)))
+            && p.asked.load(Ordering::Relaxed) != u64::MAX
+            && p.used.load(Ordering::Relaxed) + idle < frame
+            && p.is_async_geometry()
+    };
+    let candidates: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared.as_ref().map_or_else(Vec::new, |s| s.values().filter(|p| idle_since(p)).cloned().collect())
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut taken = Vec::new();
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for p in &candidates {
+            if p.queue_state.load(Ordering::Relaxed) == MAKING
+                && idle_since(p)
+                && let Some(made) = p.made.take()
+            {
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                taken.push((frame, made));
+            }
+        }
+    }
+    let count = taken.len() as u64;
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).0.extend(taken);
+    EVICTED.fetch_add(count, Ordering::Relaxed);
+    count
+}
+
+#[cfg(test)]
+#[test]
+fn a_made_cell_is_set_once_and_taken_back_to_unmade() {
+    let made = Made::new();
+    assert!(made.get().is_none());
+    assert!(made.set(None).is_ok());
+    assert!(matches!(made.get(), Some(None)));
+    assert!(made.set(None).is_err());
+    assert!(made.take().is_some());
+    assert!(made.get().is_none());
+    assert!(made.take().is_none());
+    assert!(made.set(None).is_ok());
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -218,7 +354,10 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
     preload_tier: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Made,
+    /// The last frame a draw or dispatch used it in ([`ready`]), for
+    /// [`evict_idle`].
+    used: AtomicU64,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -271,7 +410,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
-            made: OnceLock::new(),
+            made: Made::new(),
+            used: AtomicU64::new(0),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -290,7 +430,8 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
-            made: OnceLock::new(),
+            made: Made::new(),
+            used: AtomicU64::new(0),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -428,6 +569,7 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            self.used.store(crate::frame::current(), Ordering::Relaxed);
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
@@ -677,6 +819,10 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
+        let now = crate::frame::current();
+        if p.used.load(Ordering::Relaxed) != now {
+            p.used.store(now, Ordering::Relaxed);
+        }
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {

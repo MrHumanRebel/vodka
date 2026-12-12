@@ -391,6 +391,14 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
     crate::sparse::set_tight(card_over);
+    // World geometry pipelines no draw used for a while let go, so the
+    // driver's code heap takes the room of their code for the next ones
+    // (`crate::pipeline::make::evict_idle`): after 3 minutes unused, after 1
+    // near the card's target.
+    if frame.is_multiple_of(EVICT_EVERY) {
+        let near = figures().is_some_and(|f| f.used + EVICT_NEAR > f.target());
+        crate::pipeline::evict_idle(frame, if near { EVICT_IDLE_NEAR } else { EVICT_IDLE });
+    }
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
@@ -427,6 +435,14 @@ fn texture_heap_room() -> u64 {
 
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
+
+/// Frames between two looks for idle world geometry pipelines (10 s at 30).
+const EVICT_EVERY: u64 = 300;
+/// Frames unused before a world geometry pipeline is let go (3 min at 30).
+const EVICT_IDLE: u64 = 5400;
+/// As [`EVICT_IDLE`], with the card within [`EVICT_NEAR`] of its target.
+const EVICT_IDLE_NEAR: u64 = 1800;
+const EVICT_NEAR: u64 = 256 << 20;
 
 /// The card's memory in one line, in every build: the use against the
 /// budget and target, the streamed textures' heaps and what they hold, the
@@ -477,6 +493,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        pipelines_evicted = crate::pipeline::evicted(),
+        unnamed_mb = mb(f.used.saturating_sub(a.total(crate::hostmem::Place::Card))),
         "card memory summary"
     );
 }

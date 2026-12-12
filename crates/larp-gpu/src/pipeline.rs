@@ -836,6 +836,17 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Lets go of world geometry pipelines unused for `idle` frames
+/// (`make::evict_idle`).
+pub(crate) fn evict_idle(frame: u64, idle: u64) -> u64 {
+    make::evict_idle(frame, idle)
+}
+
+/// World geometry pipelines let go since the start (`make::evict_idle`).
+pub(crate) fn evicted() -> u64 {
+    make::evicted()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
