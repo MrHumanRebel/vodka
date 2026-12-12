@@ -285,7 +285,7 @@ fn index_records(
 }
 
 fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, |body| Some(listed(body)?.key()))?;
+    let (keys, whole) = index_file(&dir.join(FILE), TAG, |body| Some(listed(body, &mut HashMap::new())?.key()))?;
     let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
         Some(blake3::hash(body).to_hex()[..16].to_owned())
     })?;
@@ -857,7 +857,7 @@ mod tests {
             bytes.extend_from_slice(&body);
         }
         let (records, whole) = parse(&bytes);
-        let (keys, saved) = index_records(bytes.as_slice(), TAG, |body| Some(listed(body)?.key())).unwrap();
+        let (keys, saved) = index_records(bytes.as_slice(), TAG, |body| Some(listed(body, &mut HashMap::new())?.key())).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);
