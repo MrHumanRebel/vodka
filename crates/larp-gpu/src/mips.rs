@@ -2294,9 +2294,17 @@ fn check_compaction() {
     compact_look(&sparse);
 }
 
+/// Whether to look at compaction, and whether the card presses
+/// (`crate::texheap::compaction_wanted`'s `card_over`): within 256 MB of
+/// the card's target it does. Stranded free space in the textures' heaps
+/// waited for a quarter of the heaps free until the card passed its target:
+/// on a 6 GB laptop 158 MB of 1024 MB stayed free at 4958 MB of a 5062 MB
+/// target, memory the card was short of a moment later.
 fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
+        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => {
+            Some(used > target.saturating_sub(256 << 20))
+        }
         _ if always => Some(false),
         _ => None,
     }
@@ -3762,7 +3770,8 @@ mod kept_limit_tests {
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));
         assert_eq!(compaction_pressure(Some((target - (256 << 20), target)), false), None);
-        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(true));
+        assert_eq!(compaction_pressure(Some((target - (512 << 20), target)), true), Some(false));
         assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
         assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
     }
