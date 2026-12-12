@@ -847,6 +847,11 @@ pub(crate) fn evicted() -> u64 {
     make::evicted()
 }
 
+/// Host pipelines made again after being let go ([`evicted`]).
+pub(crate) fn remade() -> u64 {
+    make::remade()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

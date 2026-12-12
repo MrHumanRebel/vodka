@@ -30,7 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -291,6 +291,13 @@ pub(crate) fn evicted() -> u64 {
     EVICTED.load(Ordering::Relaxed)
 }
 
+/// Host pipelines made again after [`evict_idle`] let them go.
+static REMADE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn remade() -> u64 {
+    REMADE.load(Ordering::Relaxed)
+}
+
 /// Lets go of the made world geometry pipelines (depth-tested, not lasting:
 /// [`Pending::is_async_geometry`]) no draw has used for `idle` frames, and
 /// frees those let go [`GRACE`] frames ago; how many it let go. Under the
@@ -305,6 +312,7 @@ pub(crate) fn evict_idle(frame: u64, idle: u64) -> u64 {
         matches!(p.made.get(), Some(Some(_)))
             && p.asked.load(Ordering::Relaxed) != u64::MAX
             && p.used.load(Ordering::Relaxed) + idle < frame
+            && p.evictions.load(Ordering::Relaxed) == 0
             && p.is_async_geometry()
     };
     let candidates: Vec<Arc<Pending>> = {
@@ -323,6 +331,7 @@ pub(crate) fn evict_idle(frame: u64, idle: u64) -> u64 {
                 && let Some(made) = p.made.take()
             {
                 p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                p.evictions.fetch_add(1, Ordering::Relaxed);
                 taken.push((frame, made));
             }
         }
@@ -358,6 +367,9 @@ pub(crate) struct Pending {
     /// The last frame a draw or dispatch used it in ([`ready`]), for
     /// [`evict_idle`].
     used: AtomicU64,
+    /// How many times [`evict_idle`] let it go. One made again after that
+    /// came back to the frame: it is not let go again.
+    evictions: AtomicU32,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -412,6 +424,7 @@ impl Pending {
             preload_tier: AtomicU8::new(tier),
             made: Made::new(),
             used: AtomicU64::new(0),
+            evictions: AtomicU32::new(0),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -432,6 +445,7 @@ impl Pending {
             preload_tier: AtomicU8::new(TIER_NONE),
             made: Made::new(),
             used: AtomicU64::new(0),
+            evictions: AtomicU32::new(0),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -569,6 +583,9 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if made.is_some() && self.evictions.load(Ordering::Relaxed) > 0 {
+                REMADE.fetch_add(1, Ordering::Relaxed);
+            }
             self.used.store(crate::frame::current(), Ordering::Relaxed);
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
