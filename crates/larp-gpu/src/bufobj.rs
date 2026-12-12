@@ -65,16 +65,17 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
-/// `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707): an
+/// `LARP_OBJECT_DIRECT` (on by default, `=0` turns it off; LarpCity #5707): an
 /// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
 /// written in place at a write lock's close where safe
 /// (`crate::shadow::objdirect`). Read once.
 pub(crate) fn direct_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
+        // On by default; `LARP_OBJECT_DIRECT=0` (or off, false) turns it off.
+        !std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
             let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
         })
     })
 }

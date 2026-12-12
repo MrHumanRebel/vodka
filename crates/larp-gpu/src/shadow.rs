@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use crate::host::{HostList, host};
 
-/// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
+/// `LARP_OBJECT_DIRECT` (on by default, `=0` turns it off): buffer objects written in place.
 mod objdirect;
 
 /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
@@ -2488,7 +2488,7 @@ impl Shadow {
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
-        // `LARP_HEAP_DIRECT=1` (opt-in, default off): in card memory the CPU
+        // `LARP_HEAP_DIRECT` (on by default, `=0` turns it off): in card memory the CPU
         // maps, announcements written in place (`crate::heapfeed`); else, or
         // where that cannot be had, the card's own memory fed through the
         // copy queue.
@@ -2628,10 +2628,12 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
+        // `LARP_OBJECT_DIRECT` (on by default, `=0` turns it off): in card memory the CPU
         // maps, written in place at closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
+        // (A small one is placed tightly below instead: in card memory the
+        // CPU maps it would take 64 KiB.)
+        let direct = if crate::bufobj::direct_wanted() && len > crate::ownedslab::TIGHT_LARGEST {
             host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
         } else {
             None
