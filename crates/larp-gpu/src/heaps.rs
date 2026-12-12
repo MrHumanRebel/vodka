@@ -76,7 +76,7 @@ const SPARE_IDLE_MS: u64 = 5_000;
 /// of 16 MiB of their own a 6 GB card still kept 13 of them with 125-145 MB
 /// free after the world loaded. In 4 MiB heaps: 39 heaps holding 15-38 MB
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
-const FIXED_TILE_HEAP: u64 = 4 << 20;
+pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,7 +486,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
+        if kind.on_card() || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
@@ -522,13 +522,20 @@ pub(crate) fn trim_idle_card_spare() {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
+    let released: [(Kind, Option<Heap>); 2] = {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
+        [Kind::Card, Kind::CardTilesFixed].map(|kind| {
+            let heap = pools[kind as usize]
+                .heaps
+                .iter_mut()
+                .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+                .and_then(Option::take);
+            (kind, heap)
+        })
     };
-    release(Kind::Card, released);
+    for (kind, heap) in released {
+        release(kind, heap);
+    }
 }
 
 #[cfg(test)]
@@ -678,7 +685,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST || len > heap_size_of(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -847,7 +854,9 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// rest as asked.
 fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+        Kind::Card
+            if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP =>
+        {
             Kind::CardTilesFixed
         }
         Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len <= TILE_HEAP => Kind::CardTiles,
