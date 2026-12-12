@@ -494,6 +494,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         pipelines_evicted = crate::pipeline::evicted(),
+        fed_pages = ?crate::heapfeed::census::now(),
         unnamed_mb = mb(f.used.saturating_sub(a.total(crate::hostmem::Place::Card))),
         "card memory summary"
     );

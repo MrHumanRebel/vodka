@@ -1820,6 +1820,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  no copy queue, once the first fill has run"
             );
         }
+        census::filled(start, end);
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -1831,6 +1832,70 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
         );
         return true;
+    }
+}
+
+/// How much of the fed heap the title uses, for the card memory summary
+/// (`crate::cardmem`): its 64 KiB pages, those all zero in title memory at
+/// the first fill, and those an announcement has written since. A page
+/// zero at the fill and never announced is card memory a heap of tiles
+/// mapped only where written would not need.
+pub(crate) mod census {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const PAGE: usize = 1 << 16;
+    /// Pages followed: 256 MB of heap (the title's is 174 MB).
+    const WORDS: usize = 64;
+    static WRITTEN: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
+    /// Pages, those zero at the fill.
+    static PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// An announcement over heap bytes `[from, to)` (offsets in the heap).
+    pub(crate) fn announced(from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        for page in from / PAGE..=(to - 1) / PAGE {
+            let (word, bit) = (page / 64, 1u64 << (page % 64));
+            if let Some(w) = WRITTEN.get(word)
+                && w.load(Relaxed) & bit == 0
+            {
+                w.fetch_or(bit, Relaxed);
+            }
+        }
+    }
+
+    /// The first fill of title memory `[start, end)`: its zero pages counted.
+    pub(crate) fn filled(start: usize, end: usize) {
+        let mut page = vec![0u8; PAGE];
+        let (mut pages, mut zero) = (0u64, 0u64);
+        let mut at = start;
+        while at < end {
+            let n = PAGE.min(end - at);
+            let read = &mut page[..n];
+            if crate::safecopy::copy_known(at as *const u8, read.as_mut_ptr(), n) || crate::host::read_title(at as *const u8, read) {
+                zero += u64::from(read.iter().all(|&b| b == 0));
+            }
+            pages += 1;
+            at += n;
+        }
+        PAGES[0].store(pages, Relaxed);
+        PAGES[1].store(zero, Relaxed);
+    }
+
+    /// Pages, those zero at the fill, those announced since.
+    pub(crate) fn now() -> [u64; 3] {
+        let written = WRITTEN.iter().map(|w| u64::from(w.load(Relaxed).count_ones())).sum();
+        [PAGES[0].load(Relaxed), PAGES[1].load(Relaxed), written]
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn announcements_count_each_page_once() {
+        let before = now()[2];
+        announced(PAGE * 200, PAGE * 200 + 1);
+        announced(PAGE * 200 + 5, PAGE * 202);
+        assert_eq!(now()[2] - before, 2);
     }
 }
 
@@ -1998,6 +2063,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
         return;
+    }
+    if stop != 0 {
+        census::announced(address.max(start) - start, end.min(stop) - start);
     }
     // `LARP_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
     if !direct::in_use() && written_sharded(address, end, event) {
