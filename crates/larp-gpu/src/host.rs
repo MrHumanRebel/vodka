@@ -10585,6 +10585,7 @@ impl Host {
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
+            crate::submitzones::to(crate::submitzones::Place::Fold);
             let folded = list.fold_barriers(fold_barriers && !released, unique);
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
@@ -10596,6 +10597,7 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
+            crate::submitzones::to(crate::submitzones::Place::FlushPrelude);
             let standalone = if send_title_list || write_mark || separate {
                 let tail = title_tail.take();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
@@ -10606,6 +10608,7 @@ impl Host {
             } else {
                 false
             };
+            crate::submitzones::to(crate::submitzones::Place::ListTail);
             if i == 0 || standalone {
                 crate::cardzones::layers_before(i, queue);
             }
@@ -10648,6 +10651,7 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
+            crate::submitzones::to(crate::submitzones::Place::Copyback);
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -10690,6 +10694,7 @@ impl Host {
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        crate::submitzones::to(crate::submitzones::Place::OpenUses);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10738,6 +10743,7 @@ impl Host {
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut());
         }
+        crate::submitzones::to(crate::submitzones::Place::HeapSend);
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
