@@ -1927,7 +1927,7 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.tight_width.unwrap_or(self.len.next_multiple_of(1 << 16)), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -2636,13 +2636,31 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
+        // A small one not written in place: a buffer of its own of its
+        // bytes, placed tightly (`crate::ownedslab::place_tight`), not on
+        // 64 KiB: on a 6 GB laptop buffer objects' copies held 177 MB, most
+        // of them a few KiB each (LarpCity PR #5696, `29cfda2e`).
+        let mut tight_width = None;
+        let tight = if direct.is_none() {
+            crate::ownedslab::place_tight(len).and_then(|(heap, offset, placed, width)| {
+                let buffer = host()?
+                    .owned_title_buffer_tight(width, &heap, offset)
+                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                tight_width = Some(width);
+                Some((buffer, placed))
+            })
+        } else {
+            None
+        };
+        let (buffer, object_direct, slab) = match (direct, tight) {
+            (Some((buffer, map)), _) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+            (None, Some((buffer, placed))) => (buffer, None, Some(placed)),
+            (None, None) => match crate::ownedslab::shadow_buffer(size, false) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
         };
+        let size = tight_width.unwrap_or(size);
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2652,6 +2670,7 @@ impl Shadow {
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
         shadow.slab = slab;
+        shadow.tight_width = tight_width;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

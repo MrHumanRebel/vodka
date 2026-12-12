@@ -84,6 +84,7 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
+#[cfg(test)]
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
     fit_on(next, size, ALIGN)
 }
