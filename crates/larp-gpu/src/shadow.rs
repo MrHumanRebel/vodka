@@ -167,6 +167,13 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Of a small taken buffer's copy: its slot in a buffer shared with
+    /// other such copies (`crate::ownedslots`), at `base`.
+    slot: Option<crate::ownedslots::Slot>,
+    /// Where the copy's bytes begin in `buffer`: the slot's place, else 0.
+    /// `gpu` is the slot's already; [`Shadow::offset`] and
+    /// [`Shadow::offset_in`] count from the buffer's first byte.
+    base: u64,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1928,14 +1935,16 @@ impl Drop for Shadow {
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            // As counted at its making: a slot's width, else the buffer's.
+            let size = self.slot.as_ref().map_or(self.len.next_multiple_of(1 << 16), crate::ownedslots::Slot::width);
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(size, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(size, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2127,7 +2136,7 @@ impl Shadow {
 
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2140,7 +2149,11 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = match &self.slot {
+            Some(slot) => slot.width(),
+            None if self.owned => self.len.next_multiple_of(1 << 16),
+            None => self.len,
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2194,7 +2207,7 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        self.base + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2301,7 +2314,9 @@ impl Shadow {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
-            (d.Width, d.Flags)
+            // A slot's copy: the buffer up to the slot's end, so a view
+            // stays inside it.
+            (self.slot.as_ref().map_or(d.Width, |slot| self.base + slot.width()), d.Flags)
         })
     }
 
@@ -2345,6 +2360,8 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            slot: None,
+            base: 0,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2400,6 +2417,20 @@ impl Shadow {
             }
             buffer
         });
+        // A small taken buffer's with no readback object (whose bytes go up
+        // on the graphics queue at the start of the copy's own buffer): a
+        // slot of a buffer shared with others (`crate::ownedslots`).
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let mut slot = None;
+        let pooled = pooled.or_else(|| {
+            if !taken || readback.is_some() || len > crate::ownedslots::MOST {
+                return None;
+            }
+            let (s, buffer) = crate::ownedslots::take(len, |bytes| host()?.owned_title_buffer(bytes, None))?;
+            slot = Some(s);
+            Some(buffer)
+        });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2415,15 +2446,23 @@ impl Shadow {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        let base = slot.as_ref().map_or(0, crate::ownedslots::Slot::at);
+        // (A shared buffer keeps the name its first copy gave it.)
+        if slot.is_none() {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        }
+        // The bytes it holds in the card's memory.
+        let size = slot.as_ref().map_or(size, crate::ownedslots::Slot::width);
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.slot = slot;
+        shadow.base = base;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2432,7 +2471,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
