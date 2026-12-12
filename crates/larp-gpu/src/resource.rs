@@ -1625,13 +1625,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// `stated_late`): if slots wait for its copy, the copy is made now, and its
 /// making fills it from the statement. Whether it was. `resource` may be
 /// gone by now (whoever found it holds nothing of it): it is looked up
-/// under the table's lock, which a texture leaves before it is freed.
+/// under the table's lock, which a texture leaves before it is freed, and
+/// held by a reference while its copy is made: making it may place it in
+/// the alias pool, which lets go of textures of a superseded layout and
+/// takes the table's lock for that (`release_placed_in`).
 pub(crate) fn host_copy_stated(resource: This) -> bool {
-    let all = textures();
-    all.contains(&(resource as usize))
-        && crate::descriptor::waits(resource as usize)
-        && host_waits(resource)
-        && hosted(resource, true).is_some()
+    let Some(held) = held_texture(resource as usize) else { return false };
+    crate::descriptor::waits(resource as usize) && host_waits(held.get()) && hosted(held.get(), true).is_some()
 }
 
 /// The host copy of title texture `this` if it is made, without making it
