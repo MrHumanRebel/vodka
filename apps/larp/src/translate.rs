@@ -1,7 +1,8 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -166,6 +167,48 @@ impl Tally {
 struct Checks<'a> {
     validator: Option<Validator>,
     host: Option<&'a (Host, emit::HostShader)>,
+    stubs: VertexStubs,
+}
+
+#[derive(Default)]
+struct VertexStubs(VecDeque<(Box<[u8]>, emit::HostShader)>);
+
+impl VertexStubs {
+    const LIMIT: usize = 16;
+
+    // stub_vs reads only the pixel shader's ISG1. Keep the last few signatures
+    // on each worker, without retaining the pixel shaders themselves.
+    fn vertex(&mut self, ps: &emit::HostShader) -> Result<Cow<'_, emit::HostShader>, String> {
+        let container = Container::parse(&ps.dxil).map_err(|e| e.to_string())?;
+        let Some(input) = container.part(FourCC::ISG1) else {
+            return host::stub_vs(ps).map(Cow::Owned);
+        };
+        if let Some(i) = self.0.iter().position(|(key, _)| key.as_ref() == input.data) {
+            return Ok(Cow::Borrowed(&self.0[i].1));
+        }
+        let vs = host::stub_vs(ps)?;
+        if input.data.len() + vs.dxil.capacity() > 16 * 1024 {
+            return Ok(Cow::Owned(vs));
+        }
+        if self.0.len() == Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back((input.data.into(), vs));
+        Ok(Cow::Borrowed(&self.0.back().unwrap().1))
+    }
+}
+
+fn check_pipeline(
+    (h, stub_ps): &(Host, emit::HostShader),
+    shader: &emit::HostShader,
+    stubs: &mut VertexStubs,
+) -> Result<(), String> {
+    match shader.stage {
+        HwStage::Vs => h.pipeline(shader, stub_ps).map(drop),
+        HwStage::Cs => h.compute_pipeline(shader).map(drop),
+        HwStage::Ms => h.mesh_pipeline(shader, stub_ps).map(drop),
+        _ => h.pipeline(stubs.vertex(shader)?.as_ref(), shader).map(drop),
+    }
 }
 
 pub fn run(
@@ -230,6 +273,7 @@ pub fn run(
                         .then(|| Validator::load(dll.as_deref()).ok())
                         .flatten(),
                     host: device,
+                    stubs: VertexStubs::default(),
                 };
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -585,14 +629,8 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
-        match made {
+    if let Some(device) = checks.host {
+        match check_pipeline(device, &shader, &mut checks.stubs) {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {
@@ -898,7 +936,7 @@ fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
 
 /// Visit a file's readable containers, including duplicates that can still
 /// supply a shader if another file disappears before translation.
-fn visit_containers(path: &Path, mut visit: impl FnMut(std::borrow::Cow<'_, [u8]>)) -> bool {
+fn visit_containers(path: &Path, mut visit: impl FnMut(Cow<'_, [u8]>)) -> bool {
     let Ok(data) = std::fs::read(path) else { return false };
     let mut found = false;
     for src in sources(&data) {
@@ -1009,21 +1047,15 @@ pub fn prepare_shaders(
     let prepare = |batch: &[Vec<u8>]| {
         let next = AtomicUsize::new(0);
         pool(threads.min(batch.len()), device.as_ref(), |device| {
+            let mut stubs = VertexStubs::default();
             while let Some(bytes) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
                 match larp_hle::modules::d3d12x::warm_container(bytes) {
                     Ok(shader) => {
                         ok_count.fetch_add(1, Ordering::Relaxed);
-                        if let Some((h, stub_ps)) = device {
-                            let made = match shader.stage {
-                                HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-                                HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-                                HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-                                _ => host::stub_vs(&shader)
-                                    .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-                            };
-                            if made.is_ok() {
-                                pipe_count.fetch_add(1, Ordering::Relaxed);
-                            }
+                        if let Some(device) = device
+                            && check_pipeline(device, &shader, &mut stubs).is_ok()
+                        {
+                            pipe_count.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     Err(_) => {
@@ -1103,6 +1135,54 @@ mod tests {
         fn shared<T: Send + Sync>() {}
         shared::<Host>();
         shared::<emit::HostShader>();
+    }
+
+    #[test]
+    fn vertex_stubs_reuse_matching_inputs_and_evict_old_entries() {
+        let mut stubs = VertexStubs::default();
+        let mut ps = host::stub_ps();
+        let first = stubs.vertex(&ps).unwrap().dxil.as_ptr();
+        ps.dxil[4] ^= 1; // A different digest with the same input signature.
+        assert_eq!(first, stubs.vertex(&ps).unwrap().dxil.as_ptr());
+
+        // One ISG1 part with a float4 TEXCOORD. Vary only the semantic index.
+        ps.dxil = vec![0; 32];
+        ps.dxil[..4].copy_from_slice(b"DXBC");
+        ps.dxil[28] = 1;
+        ps.dxil.extend(36u32.to_le_bytes());
+        ps.dxil.extend(b"ISG1");
+        for word in [52u32, 1, 8, 0, 40, 0, 0, 3, 0, 15, 0] {
+            ps.dxil.extend(word.to_le_bytes());
+        }
+        ps.dxil.extend(b"TEXCOORD\0\0\0\0");
+        ps.dxil[24] = ps.dxil.len() as u8;
+        for index in 0..VertexStubs::LIMIT {
+            ps.dxil[60] = index as u8;
+            assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
+        }
+        assert_eq!(stubs.0.len(), VertexStubs::LIMIT);
+        assert!(stubs.0.iter().all(|(key, _)| key.len() == 52));
+    }
+
+    #[test]
+    fn invalid_absent_and_oversized_signatures_do_not_populate_the_stub_cache() {
+        let mut ps = host::stub_ps();
+        let input = Container::parse(&ps.dxil).unwrap().part(FourCC::ISG1).unwrap().offset;
+        let mut stubs = VertexStubs::default();
+        ps.dxil[input + 4..input + 8].fill(0);
+        assert_eq!(stubs.vertex(&ps).unwrap_err(), host::stub_vs(&ps).unwrap_err());
+
+        ps.dxil[input..input + 4].copy_from_slice(b"NONE");
+        assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
+
+        // The empty signature still decodes with trailing padding.
+        ps.dxil[input..input + 4].copy_from_slice(b"ISG1");
+        ps.dxil.resize(input + 8 + 16384, 0);
+        let len = ps.dxil.len() as u32;
+        ps.dxil[24..28].copy_from_slice(&len.to_le_bytes());
+        ps.dxil[input + 4..input + 8].copy_from_slice(&16384u32.to_le_bytes());
+        assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
+        assert!(stubs.0.is_empty());
     }
 
     #[test]
