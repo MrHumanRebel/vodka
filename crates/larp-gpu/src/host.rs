@@ -847,9 +847,12 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    crate::memory::trim_idle();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     let _ = crate::texheap::trim_empty_if_over_target();
+    trim_spare(now);
+    crate::allocators::trim_idle();
     let finished = finished();
     clear_finished_small_lists(finished);
     crate::shadow::trim_uploads(finished, now);
@@ -3105,6 +3108,19 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_TIGHT: u64 = 32 << 20;
+const SPARE_OVER_TARGET: u64 = 16 << 20;
+const SPARE_IDLE_MS: u64 = 5_000;
+
+fn spare_limit(tight_budget: bool, over_target: bool) -> u64 {
+    if over_target {
+        SPARE_OVER_TARGET
+    } else if tight_budget {
+        SPARE_TIGHT
+    } else {
+        SPARE_MOST
+    }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3150,8 +3166,9 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// The two sizes handed out by HostList::scratch_at share one byte limit.
 /// Keep the most recently returned chunk of each size at the end of its stack.
 struct Spare<T> {
-    first: Vec<T>,
-    full: Vec<T>,
+    /// Each chunk with the time it was given back, oldest first.
+    first: Vec<(T, u64)>,
+    full: Vec<(T, u64)>,
     bytes: u64,
 }
 
@@ -3167,14 +3184,20 @@ impl<T> Spare<T> {
             _ => return None,
         };
         self.bytes -= size;
-        Some(chunk)
+        Some(chunk.0)
     }
 
     /// Admit chunks in return order. Leave the rest in the caller's vector
     /// so their resources can be freed after unlocking the pool.
+    #[cfg(test)]
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+        self.give_at(chunks, 0, SPARE_MOST);
+    }
+
+    /// [`Spare::give`] at `now_ms`, keeping at most `most` bytes.
+    fn give_at(&mut self, chunks: &mut Vec<(T, u64)>, now_ms: u64, most: u64) {
         let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > most.saturating_sub(self.bytes) {
                 return false;
             }
             self.bytes += size;
@@ -3182,11 +3205,34 @@ impl<T> Spare<T> {
         });
         for (chunk, size) in kept {
             if size == SCRATCH_FIRST {
-                self.first.push(chunk);
+                self.first.push((chunk, now_ms));
             } else {
-                self.full.push(chunk);
+                self.full.push((chunk, now_ms));
             }
         }
+    }
+
+    /// Evicts chunks idle for at least `idle_ms`, then the oldest while the
+    /// pool holds more than `limit` bytes; returns them to drop unlocked.
+    fn trim(&mut self, now_ms: u64, idle_ms: u64, limit: u64) -> Vec<(T, u64)> {
+        let mut evicted = Vec::new();
+        loop {
+            let oldest = |v: &Vec<(T, u64)>| v.first().map(|c| c.1);
+            let (stack, size) = match (oldest(&self.first), oldest(&self.full)) {
+                (Some(a), Some(b)) if a <= b => (&mut self.first, SCRATCH_FIRST),
+                (Some(_), None) => (&mut self.first, SCRATCH_FIRST),
+                (_, Some(_)) => (&mut self.full, SCRATCH_CHUNK),
+                (None, None) => break,
+            };
+            let at = stack[0].1;
+            if now_ms.saturating_sub(at) < idle_ms && self.bytes <= limit {
+                break;
+            }
+            let (thing, _) = stack.remove(0);
+            self.bytes -= size;
+            evicted.push((thing, size));
+        }
+        evicted
     }
 }
 
@@ -3225,17 +3271,18 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
-    give_chunks_to(chunks, &SPARE, &ALIVE);
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    give_chunks_to(chunks, &SPARE, &ALIVE, spare_limit(crate::cardmem::tight_budget(), over_target));
 }
 
-fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
+fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], most: u64) {
     if chunks.is_empty() {
         return;
     }
     {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         let (count, bytes) = (chunks.len(), spare.bytes);
-        spare.give(chunks);
+        spare.give_at(chunks, now_ms(), most);
         if chunks.len() != count {
             alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
             alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
@@ -3308,16 +3355,16 @@ mod scratch_pool_tests {
         alive[1].store(full + 1, Ordering::Relaxed);
         alive[2].store(SPARE_MOST + SCRATCH_CHUNK, Ordering::Relaxed);
         let mut first = vec![chunks.pop().unwrap()];
-        give_chunks_to(&mut first, &pool, &alive);
+        give_chunks_to(&mut first, &pool, &alive, SPARE_MOST);
         assert!(first.is_empty());
         assert_eq!(alive[4].load(Ordering::Relaxed), SCRATCH_CHUNK);
-        give_chunks_to(&mut chunks, &pool, &alive);
+        give_chunks_to(&mut chunks, &pool, &alive, SPARE_MOST);
         assert_eq!(chunks.capacity(), 0);
         let mut small = Vec::with_capacity(4);
         small.push((Probe(Arc::downgrade(&pool)), SCRATCH_FIRST));
         alive[1].fetch_add(1, Ordering::Relaxed);
         alive[2].fetch_add(SCRATCH_FIRST, Ordering::Relaxed);
-        give_chunks_to(&mut small, &pool, &alive);
+        give_chunks_to(&mut small, &pool, &alive, SPARE_MOST);
         assert!(small.is_empty());
         assert_eq!(small.capacity(), 4);
         assert_eq!(Arc::weak_count(&pool), full as usize);
@@ -3325,6 +3372,25 @@ mod scratch_pool_tests {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
     }
+}
+
+/// Drops idle or over-limit scratch chunks from [`SPARE`] during `sweep()` so
+/// GPU_UPLOAD scratch VRAM shrinks back down after bursts.
+fn trim_spare(now: u64) {
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let limit = spare_limit(crate::cardmem::tight_budget(), over_target);
+    let idle_ms = if over_target { 2_000 } else { SPARE_IDLE_MS };
+    let evicted = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim(now, idle_ms, limit);
+    if evicted.is_empty() {
+        return;
+    }
+    for (_, size) in &evicted {
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(*size, Ordering::Relaxed);
+        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(*size, Ordering::Relaxed);
+    }
+    drop(evicted);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -3542,6 +3608,34 @@ mod scatter_range_tests {
         assert_eq!(checked_scatter_range(MAX_SCATTER_ENTRIES, MAX_SCATTER_ENTRIES + 1), None);
         // Inverted range -> rejected.
         assert_eq!(checked_scatter_range(5, 4), None);
+    }
+
+    #[test]
+    fn spare_trim_evicts_idle_and_over_limit_chunks() {
+        use super::{SCRATCH_CHUNK, SPARE_MOST, SPARE_OVER_TARGET, SPARE_TIGHT, Spare, spare_limit};
+        assert_eq!(spare_limit(false, false), SPARE_MOST);
+        assert_eq!(spare_limit(true, false), SPARE_TIGHT);
+        assert_eq!(spare_limit(false, true), SPARE_OVER_TARGET);
+        assert_eq!(spare_limit(true, true), SPARE_OVER_TARGET);
+
+        let mut spare: Spare<u32> = Spare::new();
+        spare.give_at(&mut vec![(1, SCRATCH_CHUNK)], 1_000, 32 << 20);
+        spare.give_at(&mut vec![(2, SCRATCH_CHUNK)], 4_000, 32 << 20);
+        spare.give_at(&mut vec![(3, SCRATCH_CHUNK)], 5_500, 32 << 20);
+        assert_eq!(spare.bytes, 12 << 20);
+
+        // At t=6_000 with idle=5_000 and limit=8 MiB: entry 1 is idle (6000-1000>=5000),
+        // leaving 8 MiB (entries 2 and 3) which fits within limit.
+        let evicted = spare.trim(6_000, 5_000, 8 << 20);
+        assert_eq!(evicted, vec![(1, 4 << 20)]);
+        assert_eq!(spare.bytes, 8 << 20);
+
+        // Tightening limit to 4 MiB evicts oldest remaining entry (2) even though not idle.
+        let evicted = spare.trim(6_000, 5_000, 4 << 20);
+        assert_eq!(evicted, vec![(2, 4 << 20)]);
+        assert_eq!(spare.bytes, 4 << 20);
+        assert_eq!(spare.take(4 << 20), Some(3));
+        assert_eq!(spare.bytes, 0);
     }
 }
 
@@ -15176,6 +15270,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Release any back-buffer references or scratch held by presenter tail lists.
+            p.copy.release();
+            for (list, _) in &mut p.ahead {
+                list.release();
+            }
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
