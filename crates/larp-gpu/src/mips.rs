@@ -2133,6 +2133,8 @@ pub(crate) fn kept_bytes() -> u64 {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    // Handles marked sent while the handles' lock was taken ([`sent`]).
+    sent(&[]);
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
@@ -3044,19 +3046,57 @@ thread_local! {
 /// is submitted. Apply the exchanges in order under one lock per batch
 /// (larpcity/larp#5698), without deferring a mark past a later upload.
 pub(crate) fn sent(handles: &[u64]) {
-    if handles.is_empty() {
+    let mut later = SENT_LATER.lock().unwrap_or_else(|e| e.into_inner());
+    later.extend_from_slice(handles);
+    if later.is_empty() {
         return;
     }
-    with_mips(|m| {
-        for &handle in handles {
-            if let Ok(r) = record(m, handle)
-                && let Some(l) = r.loaded.as_mut()
-            {
-                l.unsent = None;
-                l.sent = true;
-            }
+    // Where another thread holds the handles' lock (the title's threads and
+    // the storage workers take it), the handles wait for the next call that
+    // finds it free: the submission's thread stood 0.4-0.75 ms a frame here
+    // while the title streamed (LarpCity PR #5698, `6e9a03a8`). Until then
+    // [`level_image`] reads a handle's levels from its upload, which
+    // `Unsent` keeps mapped and which holds the bytes the queue copies.
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let m = g.get_or_insert_with(Mips::default);
+    for handle in later.drain(..) {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.unsent = None;
+            l.sent = true;
         }
-    });
+    }
+}
+
+/// Handles [`sent`] found the handles' lock taken for: marked by the next
+/// call that finds it free ([`submission`] calls once a submission).
+static SENT_LATER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+#[test]
+fn handles_sent_while_the_lock_is_taken_wait_for_a_call_that_finds_it_free() {
+    // No handle's: its record is not found, and it is let go once marked.
+    let handle = u64::MAX - 0x5e47;
+    let waits = || SENT_LATER.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle);
+    {
+        let _taken = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        sent(&[handle]);
+        assert!(waits());
+    }
+    // (Other tests may hold the lock a moment.)
+    for _ in 0..1000 {
+        sent(&[]);
+        if !waits() {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("a waiting handle was not marked once the lock was free");
 }
 
 /// A reader's plain image of title level `level` of loaded handle
