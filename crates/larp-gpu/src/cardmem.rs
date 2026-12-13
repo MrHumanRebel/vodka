@@ -130,10 +130,44 @@ impl Figures {
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    ///
+    /// On a small card ([`small_card`]) a thirty-second, from
+    /// [`RESERVE_LEAST_SMALL`]: there the sixteenth (326 MB of a 6 GB
+    /// laptop card's 5229 MB) stood free beside a stream pool that stood
+    /// full. (larpcity/larp#3630, measured on an RTX 3060 Laptop 6 GB,
+    /// driver 621.47: about 160 MB more left for the title's streaming.)
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for(self.budget, small_card())
     }
 }
+
+/// The free space the streamed textures' heaps are held at for a card's
+/// `budget` ([`Figures::reserve`]). The fraction goes by `small`, which
+/// does not move in a session, unlike the budget.
+fn reserve_for(budget: u64, small: bool) -> u64 {
+    if small {
+        (budget / 32).clamp(RESERVE_LEAST_SMALL, RESERVE_MOST)
+    } else {
+        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+}
+
+/// Whether the host's card has under [`SMALL_CARD_MEMORY`] of dedicated
+/// memory (6 GB cards and smaller; 0, unknown, is not small), asked once.
+fn small_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&small) = SMALL.get() {
+        return small;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let physical = host.adapter_memory();
+    *SMALL.get_or_init(|| physical != 0 && physical < SMALL_CARD_MEMORY)
+}
+
+/// The dedicated memory under which a card is a small one ([`small_card`]).
+const SMALL_CARD_MEMORY: u64 = 7 << 30;
+/// The least of [`Figures::reserve`] on a small card.
+const RESERVE_LEAST_SMALL: u64 = 128 << 20;
 
 /// The least margin between the budget and the target. (A sixteenth of the
 /// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
@@ -956,6 +990,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_card_holds_half_the_reserve() {
+        let budget = 5229 << 20;
+        assert_eq!(reserve_for(budget, false) >> 20, 326);
+        assert_eq!(reserve_for(budget, true) >> 20, 163);
+        assert_eq!(reserve_for(2 << 30, true), RESERVE_LEAST_SMALL);
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
