@@ -3944,7 +3944,7 @@ impl TextureSide {
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
+            View::Unordered(resource, ..) => match crate::resource::host_side_twin(*resource as crate::object::This) {
                 Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
                 None => TextureSide::default(),
             },

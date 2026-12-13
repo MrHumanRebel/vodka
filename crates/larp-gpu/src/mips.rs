@@ -873,7 +873,8 @@ fn census() {
     let named = account.total(crate::hostmem::Place::Card);
     let used = crate::cardmem::figures().map_or(0, |f| f.used);
     tracing::info!(
-        "texture objects on the card: {classes}; small ones in heaps of their own: {} (about {} MiB a shared heap would save); named by no pool: {} MiB",
+        "texture objects on the card: {classes}; colour twins of depth textures alive: {}; small ones in heaps of their own: {} (about {} MiB a shared heap would save); named by no pool: {} MiB",
+        crate::resource::TWINS[0].load(Relaxed),
         objects[4][0],
         objects[4][1] >> 20,
         used.saturating_sub(named) >> 20,
