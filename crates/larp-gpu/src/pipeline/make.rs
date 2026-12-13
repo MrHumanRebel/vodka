@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+use blake3::hazmat::{ChainingValue, HasherExt, Mode, left_subtree_len, merge_subtrees_non_root, merge_subtrees_root};
+
 mod prebind;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -460,7 +462,7 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let key = key_of_cached(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let tier = if is_compute {
             TIER_NONE
@@ -791,6 +793,96 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
     }
     key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
+}
+
+/// [`key_of`], hashed through the state's [`KeyTails`]: the same key, byte
+/// for byte, without rehashing the description's shared chunks.
+pub(crate) fn key_of_cached<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    graphics: Option<&GraphicsState>,
+) -> String {
+    match graphics {
+        Some(g) => g.key_tails().key(shaders, g.describe()),
+        None => key_of(shaders, None),
+    }
+}
+
+/// What of [`key_of`]'s hash a `GraphicsState::describe()` text alone
+/// decides, for the many pipelines that share one state.
+///
+/// The key hashes the shaders' names and then the text. BLAKE3 hashes its
+/// input as a tree of 1024-byte chunks, so every chunk but the first holds
+/// text only, and what it and the subtrees above it hash to depends on the
+/// text and on how many bytes of names precede it, not on the names. Those
+/// subtree values are kept per length of names; a key then hashes its first
+/// chunk and joins it with them. The keys are the ones `key_of` gives, byte
+/// for byte.
+#[derive(Default)]
+pub(crate) struct KeyTails(
+    /// By length of the names before the text: the chaining values of the
+    /// right subtrees on the way from the root to the first chunk, root first.
+    Mutex<Vec<(usize, Vec<ChainingValue>)>>,
+);
+
+impl KeyTails {
+    /// Forgets the kept values (the text changed).
+    pub(crate) fn clear(&mut self) {
+        self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    /// [`key_of`] of `shaders` and `text` (the text these values were kept for).
+    fn key<'a>(&self, shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone, text: &str) -> String {
+        let bytes = text.as_bytes();
+        let names: usize = shaders.clone().map(|(stage, hash)| stage.len() + hash.len()).sum();
+        let plain = |shaders: &mut dyn Iterator<Item = (&'a str, &'a str)>| {
+            let mut key = blake3::Hasher::new();
+            for (stage, hash) in shaders {
+                key.update(stage.as_bytes());
+                key.update(hash.as_bytes());
+            }
+            key.update(bytes);
+            key.finalize().to_hex()[..32].to_owned()
+        };
+        // One chunk in all, or names that fill the first: nothing to share.
+        if names >= blake3::CHUNK_LEN || names + bytes.len() <= blake3::CHUNK_LEN {
+            return plain(&mut shaders.clone());
+        }
+        let mut tails = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = tails.iter().position(|(n, _)| *n == names).unwrap_or_else(|| {
+            tails.push((names, right_subtrees(names, bytes)));
+            tails.len() - 1
+        });
+        let rights = &tails[at].1;
+        let mut first = blake3::Hasher::new();
+        for (stage, hash) in shaders {
+            first.update(stage.as_bytes());
+            first.update(hash.as_bytes());
+        }
+        first.update(&bytes[..blake3::CHUNK_LEN - names]);
+        let mut left = first.finalize_non_root();
+        let (root, below) = rights.split_first().expect("more than one chunk");
+        for right in below.iter().rev() {
+            left = merge_subtrees_non_root(&left, right, Mode::Hash);
+        }
+        merge_subtrees_root(&left, root, Mode::Hash).to_hex()[..32].to_owned()
+    }
+}
+
+/// For an input of `names` bytes and then `text`, longer than one chunk: the
+/// chaining value of each right subtree met going from the root down to the
+/// first chunk, root first. None of them holds a byte of the names.
+fn right_subtrees(names: usize, text: &[u8]) -> Vec<ChainingValue> {
+    let mut rights = Vec::new();
+    let mut len = names + text.len();
+    while len > blake3::CHUNK_LEN {
+        let left = left_subtree_len(len as u64) as usize;
+        let mut right = blake3::Hasher::new();
+        right.set_input_offset(left as u64);
+        right.update(&text[left - names..len - names]);
+        rights.push(right.finalize_non_root());
+        len = left;
+    }
+    rights
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`

@@ -924,6 +924,11 @@ impl Listed {
 
     /// The key the title pipeline has across runs (`make::key_of`).
     pub(crate) fn key(&self) -> String {
+        // A state a pending pipeline keeps decoded: its cached description
+        // and key tails, no decode.
+        if let Some(state) = self.state.as_ref().and_then(|stream| stream.decoded.borrow().upgrade()) {
+            return super::make::key_of_cached(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), Some(&state));
+        }
         // Decode by value so key-only scans leave no Arc allocations behind.
         let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
         record_key(&self.shaders, graphics.as_ref())
