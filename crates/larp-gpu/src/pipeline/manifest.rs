@@ -61,6 +61,8 @@ const RECORD: usize = 32;
 const RUNTIME_ONLY: &[&str] = &[
     // Reaper thread priority only.
     "LARP_REAPER_NORMAL_PRIORITY",
+    // Title wait polling only (WaitForSingleObject(Ex) spin window).
+    "LARP_WAIT_SPIN_US",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
