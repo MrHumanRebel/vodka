@@ -322,29 +322,98 @@ struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    /// Next bits left-aligned (MSB = next bit to read), valid for top `avail` bits.
+    buf: u64,
+    avail: u32,
 }
 
-impl Bits<'_> {
-    fn peek32(&self) -> u32 {
-        let mut v = 0u64;
-        let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
-        }
-        (v << (24 + self.pos % 8) >> 32) as u32
+impl<'a> Bits<'a> {
+    #[inline(always)]
+    fn new(data: &'a [u8], pos: usize, end: usize) -> Self {
+        Bits { data, pos, end, buf: 0, avail: 0 }
     }
 
+    /// Loads the 64 bits at `pos` (bytes past the data read as zeros).
+    #[inline(always)]
+    fn refill(&mut self) {
+        let byte = self.pos >> 3;
+        let shift = self.pos & 7;
+        if let Some(chunk) = self.data.get(byte..byte + 8) {
+            let raw = u64::from_be_bytes(chunk.try_into().unwrap());
+            self.buf = raw << shift;
+            self.avail = 64 - shift as u32;
+        } else {
+            self.refill_tail(byte, shift);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_tail(&mut self, byte: usize, shift: usize) {
+        let mut tmp = [0u8; 8];
+        if let Some(tail) = self.data.get(byte..) {
+            let n = tail.len().min(8);
+            tmp[..n].copy_from_slice(&tail[..n]);
+        }
+        let raw = u64::from_be_bytes(tmp);
+        self.buf = raw << shift;
+        self.avail = 64 - shift as u32;
+    }
+
+    #[inline(always)]
+    fn peek32(&mut self) -> u32 {
+        if self.avail < 32 {
+            self.refill();
+        }
+        (self.buf >> 32) as u32
+    }
+
+    /// Consumes `n` bits already in the buffer (after a [`Self::peek32`], `n <= 32`).
+    #[inline(always)]
+    fn consume_known(&mut self, n: u32) {
+        self.buf <<= n;
+        self.avail -= n;
+        self.pos += n as usize;
+    }
+
+    #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
-        let v = self.peek32() >> (32 - n);
+        if self.avail < n {
+            self.refill();
+        }
+        let v = (self.buf >> (64 - n)) as u32;
+        self.buf <<= n;
+        self.avail -= n;
         self.pos += n as usize;
         v
     }
 
+    #[inline(always)]
     fn bit(&mut self) -> bool {
-        self.read(1) != 0
+        if self.avail == 0 {
+            self.refill();
+        }
+        let b = (self.buf as i64) < 0;
+        self.buf <<= 1;
+        self.avail -= 1;
+        self.pos += 1;
+        b
+    }
+
+    /// Skips `n` bits, keeping what is left of the buffer.
+    #[inline(always)]
+    fn skip(&mut self, n: usize) {
+        self.pos += n;
+        if n < self.avail as usize {
+            self.buf <<= n as u32;
+            self.avail -= n as u32;
+        } else {
+            self.buf = 0;
+            self.avail = 0;
+        }
     }
 
     fn signed(&mut self, n: u32) -> i32 {
@@ -450,7 +519,7 @@ impl Vlc {
             let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
             e = self.sub[base + idx];
         }
-        bits.pos += (e >> 24) as usize;
+        bits.consume_known(e >> 24);
         (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
@@ -924,11 +993,7 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
-        let mut b = Bits {
-            data,
-            pos: 0,
-            end: bits,
-        };
+        let mut b = Bits::new(data, 0, bits);
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
@@ -1281,7 +1346,7 @@ impl Decoder {
                 let len = b.read(4);
                 fill = b.read(len) as usize + 1;
             }
-            b.pos += fill;
+            b.skip(fill);
         }
         if b.bit() {
             return Err(Error("reserved bit"));
@@ -1882,11 +1947,7 @@ mod tests {
     #[test]
     fn frame_bit_reader_reads_msb_first_and_zeros_past_the_end() {
         let data = [0b1010_0101, 0xc3, 0xff];
-        let mut b = Bits {
-            data: &data,
-            pos: 0,
-            end: 24,
-        };
+        let mut b = Bits::new(&data, 0, 24);
         assert_eq!(b.read(0), 0);
         assert!(b.bit());
         assert_eq!(b.read(3), 0b010);
@@ -1905,11 +1966,7 @@ mod tests {
             ([0xd5, 0x79, 0xbd, 0xe0, 0], 0xabcdef, 27),
             ([0xff, 0xff, 0xff, 0xff, 0xc0], 0x7fff_ffff, 34),
         ] {
-            let mut b = Bits {
-                data: &bytes,
-                pos: 0,
-                end: 40,
-            };
+            let mut b = Bits::new(&bytes, 0, 40);
             assert_eq!(large_value(&mut b), value);
             assert_eq!(b.consumed(), used);
         }
@@ -1927,11 +1984,7 @@ mod tests {
                 // The code, then ones: a longer code must not be taken for it.
                 let word = code as u32 | (u32::MAX >> 1 >> (len - 1));
                 let bytes = word.to_be_bytes();
-                let mut b = Bits {
-                    data: &bytes,
-                    pos: 0,
-                    end: 32,
-                };
+                let mut b = Bits::new(&bytes, 0, 32);
                 assert_eq!(vlc.read(&mut b), symbol, "{name}: code {code:#x}/{len}");
                 assert_eq!(
                     b.consumed(),

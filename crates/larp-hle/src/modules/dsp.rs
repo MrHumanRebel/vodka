@@ -323,6 +323,7 @@ pub mod conv {
     /// In-place radix-2 DIT 1024-point FFT over split real/imaginary arrays
     /// already in bit-reversed order (unnormalized both ways) so butterfly
     /// stages auto-vectorize cleanly.
+    #[inline(always)]
     fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(re: &mut [f32; CFFT], im: &mut [f32; CFFT], plan: &FftPlan) {
         // Stage 0 (half = 1): twiddle is (1.0, 0.0).
         if !SKIP_STAGE0 {
@@ -367,6 +368,34 @@ pub mod conv {
                 fft_butterfly_block(are, aim, bre, bim, wr, wi);
             }
         }
+    }
+
+    /// [`fft1024`] compiled for AVX2+FMA: the same operations (no FMA
+    /// contraction, so bit-exact with the scalar build), the butterfly
+    /// stages auto-vectorized 8 floats wide.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn fft1024_avx2<const INVERSE: bool, const SKIP_STAGE0: bool>(
+        re: &mut [f32; CFFT],
+        im: &mut [f32; CFFT],
+        plan: &FftPlan,
+    ) {
+        fft1024::<INVERSE, SKIP_STAGE0>(re, im, plan);
+    }
+
+    /// [`fft1024`], through [`fft1024_avx2`] where AVX2+FMA are present.
+    fn fft1024_dispatch<const INVERSE: bool, const SKIP_STAGE0: bool>(
+        re: &mut [f32; CFFT],
+        im: &mut [f32; CFFT],
+        plan: &FftPlan,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            // SAFETY: AVX2 and FMA were detected at runtime.
+            unsafe { fft1024_avx2::<INVERSE, SKIP_STAGE0>(re, im, plan) };
+            return;
+        }
+        fft1024::<INVERSE, SKIP_STAGE0>(re, im, plan);
     }
 
     /// The packed transform to the real input's bins 0..1024 (`dst`, one
@@ -530,7 +559,7 @@ pub mod conv {
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
             let plan = fft_plan();
             pack_zero_padded_input(input, &mut self.fft_re, &mut self.fft_im, plan);
-            fft1024::<false, true>(&mut self.fft_re, &mut self.fft_im, plan);
+            fft1024_dispatch::<false, true>(&mut self.fft_re, &mut self.fft_im, plan);
 
             let head = self.ring_head;
             let head_offset = head * BLOCK;
@@ -583,7 +612,7 @@ pub mod conv {
 
             c2r_pack(&mut self.fft_re, &mut self.fft_im, plan);
             bit_reverse_swap(&mut self.fft_re, &mut self.fft_im, plan);
-            fft1024::<true, false>(&mut self.fft_re, &mut self.fft_im, plan);
+            fft1024_dispatch::<true, false>(&mut self.fft_re, &mut self.fft_im, plan);
 
             // The second half of the 2048 samples (overlap-save), packed
             // even/odd in the upper half of the complex result.
