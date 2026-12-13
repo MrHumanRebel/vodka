@@ -6990,21 +6990,57 @@ fn late_helper() {
     }
 }
 
+/// Returns `true` unless `LARP_THREAD_PRIORITY` is explicitly set to `"0"`.
+fn thread_priority_enabled(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Sets the current thread's Windows scheduling priority relative to normal,
+/// unless `LARP_THREAD_PRIORITY=0`.
+///
+/// Priority tiers by thread group:
+/// - `+2` (`THREAD_PRIORITY_HIGHEST`): `larp-relay`, `larp-land`, `larp-late-wait`,
+///   `larp-value-wait`, `larp-frame-pacer` (submission, fence landing, frame pacing)
+/// - `+1` (`THREAD_PRIORITY_ABOVE_NORMAL`): `larp-textures`, `larp-wide-*`
+///   (texture staging and parallel recording workers)
+/// - ` 0` (`THREAD_PRIORITY_NORMAL`): title threads (unchanged)
+/// - `-1` (`THREAD_PRIORITY_BELOW_NORMAL`): `dstorage *` (background I/O decompression)
+pub(crate) fn set_thread_priority(delta: i32) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| thread_priority_enabled(std::env::var_os("LARP_THREAD_PRIORITY").as_deref())) {
+        return;
+    }
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+    // SAFETY: plain current-thread scheduling hint.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(delta));
+    }
+}
+
 /// Starts the threads of [`late`], once: the one that looks at what
 /// queues hold, the lander, and the one that lands flights.
 fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("larp-late-wait".into()).spawn(late_helper) {
+        if let Err(e) = std::thread::Builder::new().name("larp-late-wait".into()).spawn(|| {
+            set_thread_priority(2);
+            late_helper();
+        }) {
             tracing::warn!(error = %e, "submissions: no thread to look at what queues hold once flights land");
         }
         // Without it landed lists would never come back for reuse.
-        if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(lander) {
+        if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(|| {
+            set_thread_priority(2);
+            lander();
+        }) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
         }
         tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
-        if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(relay_worker) {
+        if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(|| {
+            set_thread_priority(2);
+            relay_worker();
+        }) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });
@@ -18779,5 +18815,14 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+
+    #[test]
+    fn thread_priority_disable_switch_respects_zero_only() {
+        use std::ffi::OsStr;
+        assert!(thread_priority_enabled(None));
+        assert!(thread_priority_enabled(Some(OsStr::new("1"))));
+        assert!(thread_priority_enabled(Some(OsStr::new(""))));
+        assert!(!thread_priority_enabled(Some(OsStr::new("0"))));
     }
 }

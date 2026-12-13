@@ -43,8 +43,22 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let original_hash = blake3::hash(original);
+    prepare_parsed(original.to_vec(), info, original_hash)
+}
 
+/// Prepares an owned image in place, avoiding a second full-size allocation.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    prepare_parsed(original, info, original_hash)
+}
+
+fn prepare_parsed(
+    mut bytes: Vec<u8>,
+    info: ImageInfo,
+    original_hash: blake3::Hash,
+) -> Result<PreparedImage, PrepareError> {
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
         layout::optional_header_offset(&bytes).ok_or(PrepareError::Patch("no optional header"))?;
@@ -111,7 +125,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 

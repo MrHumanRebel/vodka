@@ -1339,7 +1339,10 @@ fn switch(
             *presenting = Some(made);
             static PACER: Once = Once::new();
             PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
+                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(|| {
+                    crate::host::set_thread_priority(2);
+                    pacer();
+                });
             });
         }
     }

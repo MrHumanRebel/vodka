@@ -192,7 +192,10 @@ fn stands_at_value(stands: bool) {
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("larp-value-wait".into()).spawn(watch_values) {
+            if let Err(e) = std::thread::Builder::new().name("larp-value-wait".into()).spawn(|| {
+                crate::host::set_thread_priority(2);
+                watch_values();
+            }) {
                 tracing::warn!(error = %e, "queues: no thread to watch the memory values they wait for");
             }
         });

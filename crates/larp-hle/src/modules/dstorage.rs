@@ -558,7 +558,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        if std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0") {
+                            // SAFETY: plain current-thread scheduling hint.
+                            unsafe {
+                                windows_sys::Win32::System::Threading::SetThreadPriority(
+                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                );
+                            }
+                        }
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();

@@ -1239,6 +1239,7 @@ fn send_late(late: &Arc<Late>) {
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
         let work = move || {
+            crate::host::set_thread_priority(1);
             crate::host::frame_thread();
             for late in receive {
                 read_late(&late, false);
