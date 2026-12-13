@@ -223,3 +223,5 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+#[cfg(test)]
+mod burst_bench;

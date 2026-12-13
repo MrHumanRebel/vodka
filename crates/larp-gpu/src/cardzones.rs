@@ -217,15 +217,19 @@ impl OnList {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn clear_marks(&self) {
+        self.key.store(0, Ordering::Relaxed);
+        let mut m = self.marks();
+        m.marks.clear();
+        (m.on, m.closed, m.probed) = (false, 0, false);
+    }
+
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
         if !on() {
             return;
         }
-        self.key.store(0, Ordering::Relaxed);
-        let mut m = self.marks();
-        m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        self.clear_marks();
     }
 }
 
@@ -397,7 +401,78 @@ thread_local! {
 
 /// Layers whose runs were read, or will not be: their timestamps are
 /// used again by the next [`layer`].
-static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
+static SPARE: Mutex<SpareLayers> = Mutex::new(SpareLayers::new());
+/// Maximum number of spare [`Layer`] objects retained for reuse.
+const MAX_SPARE_LAYERS: usize = 32;
+/// Maximum retained byte footprint across spare [`Layer`] entries in [`SPARE`].
+const MAX_SPARE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct SpareLayers {
+    layers: Vec<Layer>,
+    bytes: usize,
+}
+
+fn layer_retained_bytes(layer: &Layer) -> usize {
+    let m = layer.zones.marks();
+    let marks_bytes = m.marks.capacity() * std::mem::size_of::<Mark>()
+        + m.marks
+            .iter()
+            .map(|mark| match &mark.name {
+                Cow::Owned(name) => name.capacity(),
+                Cow::Borrowed(_) => 0,
+            })
+            .sum::<usize>();
+    let stamps_bytes = m.stamps.as_ref().map_or(0, |s| {
+        (usize::try_from(s.count).unwrap_or(0) * std::mem::size_of::<u64>() * 2)
+            .next_multiple_of(64 << 10)
+    });
+    std::mem::size_of::<Layer>() + marks_bytes + stamps_bytes
+}
+
+impl SpareLayers {
+    const fn new() -> Self {
+        Self { layers: Vec::new(), bytes: 0 }
+    }
+
+    fn pop(&mut self) -> Option<Layer> {
+        let layer = self.layers.pop()?;
+        self.bytes = self.bytes.saturating_sub(layer_retained_bytes(&layer));
+        Some(layer)
+    }
+
+    fn extend(&mut self, incoming: Vec<Layer>) -> Vec<Layer> {
+        let mut excess = Vec::new();
+        for layer in incoming {
+            if self.layers.len() >= MAX_SPARE_LAYERS {
+                excess.push(layer);
+                continue;
+            }
+            let bytes = layer_retained_bytes(&layer);
+            if self.bytes.saturating_add(bytes) <= MAX_SPARE_BYTES {
+                self.bytes += bytes;
+                self.layers.push(layer);
+            } else {
+                excess.push(layer);
+            }
+        }
+        excess
+    }
+}
+
+fn return_spare(layers: Vec<Layer>) {
+    if layers.is_empty() {
+        return;
+    }
+    for layer in &layers {
+        layer.zones.clear_marks();
+    }
+    let excess = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.extend(layers)
+    };
+    drop(excess);
+}
 
 /// At the start of `list`, a list of the layer's own, open and recorded
 /// while a submission is prepared on this thread (or, the present's copy,
@@ -599,7 +674,7 @@ pub(crate) fn layers_unread() {
     }
     SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
+    return_spare(layers);
 }
 
 /// As a flight lands, before its title list of place `run` in the order
@@ -615,7 +690,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     for layer in &done {
         landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
     }
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+    return_spare(done);
 }
 
 /// A host queue's row in the profiler, and when the profiler was last told
@@ -1017,5 +1092,135 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_layer_with_marks_capacity(cap: usize) -> Layer {
+        let zones = OnList::default();
+        zones.marks().marks.reserve_exact(cap);
+        Layer { list: 0, zones, queue: 0, ahead: false, prepended: false, at: None, sent: Sending::default() }
+    }
+
+    #[test]
+    fn return_spare_caps_retained_layers_at_max() {
+        let mut spare = SpareLayers::new();
+        let incoming = (0..MAX_SPARE_LAYERS + 12).map(|_| test_layer_with_marks_capacity(0)).collect();
+        let excess = spare.extend(incoming);
+        assert_eq!(spare.layers.len(), MAX_SPARE_LAYERS);
+        assert_eq!(excess.len(), 12);
+        let more_excess = spare.extend(vec![
+            test_layer_with_marks_capacity(0),
+            test_layer_with_marks_capacity(0),
+        ]);
+        assert_eq!(spare.layers.len(), MAX_SPARE_LAYERS);
+        assert_eq!(more_excess.len(), 2);
+        while spare.pop().is_some() {}
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn return_spare_bounds_retained_bytes_under_high_water_frame() {
+        let mut spare = SpareLayers::new();
+        let mark_size = std::mem::size_of::<Mark>();
+        let marks_per_layer = (1024 * 1024) / mark_size;
+        let high_water: Vec<Layer> =
+            (0..24).map(|_| test_layer_with_marks_capacity(marks_per_layer)).collect();
+
+        let excess = spare.extend(high_water);
+        assert!(!excess.is_empty());
+        assert!(spare.layers.len() < MAX_SPARE_LAYERS);
+        assert!(spare.bytes <= MAX_SPARE_BYTES);
+
+        let actual_marks_bytes: usize =
+            spare.layers.iter().map(|l| l.zones.marks().marks.capacity() * mark_size).sum();
+        assert!(actual_marks_bytes <= MAX_SPARE_BYTES);
+        assert_eq!(spare.bytes, spare.layers.iter().map(layer_retained_bytes).sum::<usize>());
+
+        let oversized = test_layer_with_marks_capacity((MAX_SPARE_BYTES / mark_size) + 1024);
+        let small = test_layer_with_marks_capacity(4);
+        let mixed_excess = spare.extend(vec![oversized, small]);
+        assert_eq!(mixed_excess.len(), 1);
+        assert!(spare.bytes <= MAX_SPARE_BYTES);
+
+        while spare.pop().is_some() {}
+        assert!(spare.layers.is_empty());
+        assert_eq!(spare.bytes, 0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod bench_support {
+    use super::*;
+
+    pub(crate) struct BenchLayer(Layer);
+
+    pub(crate) fn make_bench_layer(mark_bytes: usize) -> BenchLayer {
+        let zones = OnList::default();
+        let count = mark_bytes / std::mem::size_of::<Mark>();
+        {
+            let mut m = zones.marks();
+            m.marks.reserve_exact(count);
+            m.marks.resize_with(count, || Mark {
+                scope: None,
+                name: Cow::Borrowed("bench"),
+            });
+        }
+        BenchLayer(Layer {
+            list: 0,
+            zones,
+            queue: 0,
+            ahead: false,
+            prepended: false,
+            at: None,
+            sent: Sending::default(),
+        })
+    }
+
+    pub(crate) struct BenchSpareBounded(SpareLayers);
+
+    impl BenchSpareBounded {
+        pub(crate) const fn new() -> Self {
+            Self(SpareLayers::new())
+        }
+
+        pub(crate) fn return_layers(&mut self, layers: Vec<BenchLayer>) {
+            let raw: Vec<Layer> = layers.into_iter().map(|l| l.0).collect();
+            for layer in &raw {
+                layer.zones.clear_marks();
+            }
+            let excess = self.0.extend(raw);
+            drop(excess);
+        }
+
+        pub(crate) fn stats(&self) -> (usize, usize) {
+            (self.0.layers.len(), self.0.bytes)
+        }
+    }
+
+    pub(crate) struct BenchSpareUnbounded(Vec<Layer>);
+
+    impl BenchSpareUnbounded {
+        pub(crate) const fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        pub(crate) fn return_layers(&mut self, layers: Vec<BenchLayer>) {
+            let raw: Vec<Layer> = layers.into_iter().map(|l| l.0).collect();
+            for layer in &raw {
+                layer.zones.clear_marks();
+            }
+            self.0.extend(raw);
+        }
+
+        pub(crate) fn stats(&self) -> (usize, usize) {
+            (
+                self.0.len(),
+                self.0.iter().map(layer_retained_bytes).sum(),
+            )
+        }
     }
 }

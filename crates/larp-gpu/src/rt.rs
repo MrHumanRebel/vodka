@@ -2999,12 +2999,35 @@ struct Header {
     descs: u64,
 }
 
+// Plain integer fields only. The size checks below rule out padding, so
+// each record can be copied with one guarded read, even at an unaligned source.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BuildInput {
+    kind: u32,
+    flags: u32,
+    count: u32,
+    layout: u32,
+    descs: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TriangleInput {
+    transform: u64,
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride_word: u64,
+}
+
+const _: () = assert!(size_of::<BuildInput>() == 24 && size_of::<TriangleInput>() == 48);
+
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
+    let BuildInput { kind, flags, count, layout, descs } = read(at).ok_or(Refusal::Unreadable)?;
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
@@ -3040,17 +3063,13 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    // Reject procedural entries before touching the triangle-specific fields.
+    if read::<u32>(g).ok_or(Refusal::Unreadable)? != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = read::<u32>(g + 4).ok_or(Refusal::Unreadable)?;
+    let TriangleInput { transform, index_format, vertex_format, indices, vertices, ib, vb, stride_word } =
+        read(g + 8).ok_or(Refusal::Unreadable)?;
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -3088,6 +3107,42 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         },
     };
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+}
+
+#[cfg(test)]
+mod input_record_tests {
+    use super::*;
+
+    #[test]
+    fn unaligned_build_header_keeps_full_addresses_and_layout_rules() {
+        let mut data = [0u8; 25];
+        data[5..9].copy_from_slice(&0xffu32.to_le_bytes());
+        data[13..17].copy_from_slice(&1u32.to_le_bytes());
+        let address = 0x1234_5678_90ab_cdefu64;
+        data[17..].copy_from_slice(&address.to_le_bytes());
+        let h = header(data[1..].as_ptr() as u64).unwrap();
+        assert!(h.top);
+        assert_eq!((h.flags, h.count, h.descs), (0x3f, 0, address));
+        data[9] = 1;
+        assert_eq!(header(data[1..].as_ptr() as u64).err(), Some(Refusal::Layout));
+        assert_eq!(header(0).err(), Some(Refusal::Unreadable));
+    }
+
+    #[test]
+    fn triangle_fields_keep_console_offsets_and_format_conversion() {
+        let words = [0u32, 7, 1, 2, 53, 16, 11, 19, 3, 4, 5, 6, 0x8008, 0];
+        let d = describe(words.as_ptr() as u64, 512).unwrap();
+        assert_eq!((d.transform, d.ib, d.vb), (0x2_00000001, 0x4_00000003, 0x6_00000005));
+        assert_eq!((d.index_format, d.vertex_format, d.indices, d.vertices), (53, 16, 11, 19));
+        assert_eq!((d.stride, d.swap, d.desc.Flags.0), (8, true, 3));
+        // SAFETY: describe produced a triangle descriptor.
+        let tri = unsafe { d.desc.Anonymous.Triangles };
+        assert_eq!((tri.IndexCount, tri.VertexCount, tri.VertexBuffer.StrideInBytes), (9, 19, 12));
+        assert_eq!((tri.Transform3x4, tri.IndexBuffer, tri.VertexBuffer.StartAddress), (512, 512, 512));
+        let procedural = 1u32;
+        assert_eq!(describe(&raw const procedural as u64, 0).err(), Some(Refusal::Procedural));
+        assert_eq!(describe(0, 0).err(), Some(Refusal::Unreadable));
+    }
 }
 
 /// Keep the traversal preference consistent between sizing, builds and updates.
@@ -4156,14 +4211,57 @@ impl InstanceBatch {
     }
 }
 
+/// A barrier clears both range sets. Keep short runs inline so a series of
+/// conflicting builds doesn't allocate two tree roots after every split.
+#[derive(Default)]
+struct BuildRanges {
+    inline: [(u64, u64); 8],
+    len: usize,
+    tree: BTreeMap<u64, u64>,
+    max_end: u64,
+}
+
+impl BuildRanges {
+    fn overlaps(&self, at: u64, end: u64) -> bool {
+        // Consecutive scratch allocations normally arrive in address order.
+        if at >= self.max_end {
+            return false;
+        }
+        if self.tree.is_empty() {
+            return self.inline[..self.len].iter().any(|&(start, stop)| start < end && at < stop);
+        }
+        // Existing ranges are disjoint, so only the last start before end matters.
+        self.tree.range(..end).next_back().is_some_and(|(_, &stop)| at < stop)
+    }
+
+    fn insert(&mut self, at: u64, end: u64) {
+        self.max_end = self.max_end.max(end);
+        if self.tree.is_empty() {
+            if self.len < self.inline.len() {
+                self.inline[self.len] = (at, end);
+                self.len += 1;
+                return;
+            }
+            self.tree.extend(self.inline);
+        }
+        self.tree.insert(at, end);
+    }
+
+    fn clear(&mut self) {
+        self.max_end = 0;
+        self.len = 0;
+        self.tree.clear();
+    }
+}
+
 /// Builds at one level can overlap while both results and scratch are
 /// disjoint. Updates in this path read their own destination. A TLAS can
 /// read any mapped BLAS, so changing levels ends the batch.
 #[derive(Default)]
 struct BuildBatch {
     top: Option<bool>,
-    results: BTreeMap<u64, u64>,
-    scratch: BTreeMap<u64, u64>,
+    results: BuildRanges,
+    scratch: BuildRanges,
 }
 
 impl BuildBatch {
@@ -4171,12 +4269,9 @@ impl BuildBatch {
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
         let scratch_end = scratch.saturating_add(scratch_size.max(1));
-        let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
-            ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
-        };
         let barrier = self.top.is_some_and(|old| old != top)
-            || overlaps(&self.results, dest, dest_end)
-            || overlaps(&self.scratch, scratch, scratch_end);
+            || self.results.overlaps(dest, dest_end)
+            || self.scratch.overlaps(scratch, scratch_end);
         if barrier {
             self.results.clear();
             self.scratch.clear();
@@ -4288,6 +4383,49 @@ mod build_batch_tests {
         assert_eq!(instance_table(&mut cached, &second, |_| None), None);
         assert_eq!(instance_table(&mut cached, &first, |_| panic!("failed upload did not replace it")), Some([16, 32]));
         assert_eq!(instance_table(&mut cached, &second, |_| Some([48, 64])), Some([48, 64]));
+    }
+
+    #[test]
+    fn build_ranges_match_tree_decisions_across_spills_and_resets() {
+        use std::collections::BTreeMap;
+        let mut batch = BuildBatch::default();
+        let mut results = BTreeMap::new();
+        let mut scratch = BTreeMap::new();
+        let mut level = None;
+        let mut check = |top, d: u64, size: u64, s: u64, len: u64| {
+            let de = d.saturating_add(size.max(1));
+            let se = s.saturating_add(len.max(1));
+            let expected = level.is_some_and(|old| old != top)
+                || results.range(..de).next_back().is_some_and(|(_, &end)| d < end)
+                || scratch.range(..se).next_back().is_some_and(|(_, &end)| s < end);
+            if expected {
+                results.clear();
+                scratch.clear();
+            }
+            results.insert(d, de);
+            scratch.insert(s, se);
+            level = Some(top);
+            assert_eq!(batch.push(top, d, size, s, len), expected);
+        };
+        for count in [1, 7, 8, 9, 16, 128] {
+            for i in 0..count {
+                check(false, (count - i) * 16, 16, i * 8, 8);
+            }
+            // Hit the first range after promotion, then split on scratch alone.
+            check(false, count * 16 + 1, 0, 8192, 8);
+            check(false, 0, 1, 8199, 0);
+            check(true, u64::MAX - 1, 8, 0, 0);
+            check(true, u64::MAX - 1, 1, 8, 0);
+        }
+        // Mix gaps, both kinds of overlap, and independent address orders.
+        let mut seed = 42u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for _ in 0..4096 {
+            check(false, next() % 4096, next() % 32, next() % 4096, next() % 32);
+        }
     }
 
     #[test]
