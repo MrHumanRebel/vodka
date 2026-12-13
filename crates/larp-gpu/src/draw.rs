@@ -6937,8 +6937,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
-            for i in 0..built.entries.len() {
-                let e = built.entries[i];
+            built.rebuild_entries(|built, i, e| {
                 let k = e & tablefill::INDEX;
                 let title = title(k);
                 let record = bind_record(captured, table, in_heap, i, k);
@@ -6962,7 +6961,7 @@ impl State {
                             let handle = table + u64::from(k) * 32;
                             self.carry_checked(list, title, host, heap_key, staged_here, handle, old, built.words[k as usize], was_bytes);
                         }
-                        built.entries[i] = match Lasts::of(old) {
+                        let carried_entry = match Lasts::of(old) {
                             Lasts::Buffers if buf_emptied => old | OWED,
                             Lasts::Textures if tex_emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
@@ -6972,7 +6971,7 @@ impl State {
                             built.bytes.push(k as TableSlot);
                         }
                         carried += 1;
-                        continue;
+                        return Some(carried_entry);
                     }
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
@@ -6996,8 +6995,8 @@ impl State {
                     None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
                 };
                 changed |= built.write_entry(i, layout, record, &entry);
-            }
-            built.owe();
+                Some(built.entries[i])
+            })?;
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -8704,6 +8703,63 @@ impl Built {
         }
         self.entries[i] = walked(e, entry);
         changed
+    }
+
+    /// Resolves each entry once. A failed build stays invalid and a retry
+    /// starts its pending-work accounting again from zero.
+    #[inline]
+    fn rebuild_entries(&mut self, mut resolve: impl FnMut(&mut Self, usize, u32) -> Option<u32>) -> Option<()> {
+        let word_count = self.words.len();
+        self.reset_owing();
+        for i in 0..self.entries.len() {
+            let entry = self.entries[i];
+            let entry = resolve(self, i, entry)?;
+            debug_assert_eq!(self.words.len(), word_count);
+            self.set_entry(i, entry);
+        }
+        #[cfg(debug_assertions)]
+        self.assert_owing_matches_rescan();
+        Some(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_owing_matches_rescan(&self) {
+        let mut owing = vec![0; self.words.len().div_ceil(64)];
+        let mut owed = 0;
+        let mut mask = 0u8;
+        for &entry in &self.entries {
+            mask |= 1u8 << (Lasts::of(entry) as u8);
+            if entry & OWED != 0 {
+                let slot = (entry & crate::tablefill::INDEX) as usize;
+                owing[slot / 64] |= 1 << (slot % 64);
+                owed += 1;
+            }
+        }
+        debug_assert_eq!(self.owed, owed);
+        debug_assert_eq!(self.lasts_mask, mask);
+        debug_assert_eq!(self.owing, owing);
+    }
+
+    fn reset_owing(&mut self) {
+        self.owing.clear();
+        self.owing.resize(self.words.len().div_ceil(64), 0);
+        self.owed = 0;
+        self.lasts_mask = 0;
+    }
+
+    fn note_owed(&mut self, e: u32) {
+        self.lasts_mask |= 1u8 << (Lasts::of(e) as u8);
+        if e & OWED != 0 {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
+        }
+    }
+
+    /// Record a rebuilt entry and its pending work in the same pass.
+    fn set_entry(&mut self, i: usize, e: u32) {
+        self.entries[i] = e;
+        self.note_owed(e);
     }
 
     /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].

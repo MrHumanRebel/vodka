@@ -106,6 +106,18 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
     crate::descriptor::structure_address(view).filter(|&at| at != 0)
 }
 
+/// Writes the 24-byte prebuild answer to the title's `info` out-parameter
+/// when it gave one; a null `info` writes nothing. Used for both the host
+/// answer and the zero sizes answered on the unbound path, so a caller
+/// reading `info` always gets a definite answer instead of whatever bytes
+/// were already in its output.
+fn write_info(info: *mut u8, sizes: [u64; 3]) {
+    if !info.is_null() {
+        // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
+        unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
+    }
+}
+
 /// In place of `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo(inputs,
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`). With `LARP_RT=off` the inputs
@@ -113,16 +125,26 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
-        Some(sizes) if !info.is_null() => {
-            // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
-            unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
-        }
-        Some(_) => {}
+        Some(sizes) => write_info(info, sizes),
         None => {
-            // SAFETY: the DLL's function as the title's import was bound (set before any call
-            // reaches this hook), called as the title calls it.
+            // The DLL's function as the title's import was bound (recorded by
+            // `now_hooked` when the hooks went in, after the imports were
+            // written), called as the title calls it. A call that reaches
+            // this hook with nothing bound — only possible in the window
+            // between detour placement and `now_hooked`, or after a partial
+            // install — must not transmute a null address into a function
+            // pointer: there is no console answer to fall back to, so the
+            // hook just returns (with zero sizes written below).
+            let addr = CONSOLE_PREBUILD.load(Ordering::Acquire);
+            if addr == 0 {
+                // The ABI returns no status: answer zero sizes (see
+                // write_info) instead of leaving the caller's bytes.
+                write_info(info, [0; 3]);
+                return;
+            }
+            // SAFETY: `addr` is the bound import address `now_hooked` stored.
             let console: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
-                unsafe { std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire)) };
+                unsafe { std::mem::transmute(addr) };
             console(this, inputs, stream, info);
         }
     }
