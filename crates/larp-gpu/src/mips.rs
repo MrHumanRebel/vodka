@@ -2065,6 +2065,45 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 // ---------------------------------------------------------------------------
 // Kept textures (module comment).
 
+struct DropBatch {
+    started: u64,
+    frame: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct PendingDrops {
+    batches: VecDeque<DropBatch>,
+    bytes: u64,
+}
+
+impl PendingDrops {
+    fn record(&mut self, started: u64, frame: u64, bytes: u64) {
+        self.bytes += bytes;
+        if let Some(last) = self.batches.back_mut()
+            && last.started == started
+            && last.frame == frame
+        {
+            last.bytes += bytes;
+        } else {
+            self.batches.push_back(DropBatch { started, frame, bytes });
+        }
+    }
+
+    /// Forget the batches whose retirement submission has finished and whose
+    /// frame is past.
+    fn expire(&mut self, finished: u64, frame: u64) {
+        // The MIPS lock orders the drops. Both counters advance monotonically.
+        while let Some(batch) = self.batches.front() {
+            if finished < batch.started || frame == batch.frame {
+                break;
+            }
+            self.bytes -= batch.bytes;
+            self.batches.pop_front();
+        }
+    }
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -2090,7 +2129,7 @@ struct Store {
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
-    going: VecDeque<(u64, u64, u64)>,
+    going: PendingDrops,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2189,7 +2228,7 @@ impl Store {
         // Retain only entries whose retirement submission has not finished yet
         // (or whose frame just happened) so already-reclaimed bytes are not
         // double-counted alongside `texheap::bytes()`.
-        self.going.retain(|&(started, at, _)| finished < started || frame == at);
+        self.going.expire(finished, frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2200,13 +2239,12 @@ impl Store {
         // releases later in this same frame are dropped immediately as well.
         self.limit = if f.used > f.target() { 0 } else { kept_limit(f.target(), kept_cap()) };
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken) + self.going.bytes;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -2254,7 +2292,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.record(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
