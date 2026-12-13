@@ -5012,51 +5012,6 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    /// Reference implementation mirroring the original O(Q*W + K*W*C) fixed-point
-    /// `partition_overlapping_small_writes`, used for randomized equivalence testing
-    /// and benchmarking.
-    fn ref_partition_overlapping(
-        q_spans: &[(u64, u64, u64)],
-        writes: &mut Vec<ShardedSmallWrite>,
-        overlap_out: &mut Vec<ShardedSmallWrite>,
-        conflict_seqs: &mut Vec<u64>,
-    ) {
-        overlap_out.clear();
-        conflict_seqs.clear();
-        if q_spans.is_empty() || writes.is_empty() {
-            return;
-        }
-        let mut conflict_spans: Vec<(u64, u64)> = Vec::new();
-        for &(lo, hi, seq) in q_spans {
-            if writes.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo) {
-                conflict_seqs.push(seq);
-                conflict_spans.push((lo, hi));
-            }
-        }
-        if conflict_seqs.is_empty() {
-            return;
-        }
-        conflict_seqs.sort_unstable();
-        conflict_seqs.dedup();
-        loop {
-            let before = overlap_out.len();
-            writes.retain(|w| {
-                let w_end = w.at + u64::from(w.len);
-                if conflict_spans.iter().any(|&(lo, hi)| w.at < hi && w_end > lo) {
-                    overlap_out.push(*w);
-                    conflict_spans.push((w.at, w_end));
-                    false
-                } else {
-                    true
-                }
-            });
-            if overlap_out.len() == before {
-                break;
-            }
-        }
-    }
-
-
     #[test]
     fn outside_pieces_single_and_split_match_iter() {
         let s = OutsidePieces::single(0x1000, 0x2000);

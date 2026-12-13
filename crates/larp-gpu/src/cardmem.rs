@@ -226,6 +226,186 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
+/// The texture detail's size cap (`larp_game` `settings.rs`
+/// `Target::TextureDetail`, its "max N px" choices): the largest width or
+/// height, in texels, of a streamed texture's finest level held on the card;
+/// 0 for none. Where [`ask_texture_drop`] takes levels off every streamed
+/// texture, the cap takes them only off those larger than it, so a texture
+/// at or under it keeps every level the title streams (`crate::mips`
+/// `open_change`).
+static TEXTURE_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// The player's texture size cap: `texels` (0: none). Takes effect at each
+/// streamed texture's next change of its levels.
+pub fn ask_texture_max(texels: u32) {
+    let texels = if texels == 0 { 0 } else { texels.clamp(256, 16384).next_power_of_two() };
+    if TEXTURE_MAX.swap(u64::from(texels), Relaxed) != u64::from(texels) {
+        if texels == 0 {
+            tracing::info!("card memory: streamed textures keep every level the title streams");
+        } else {
+            tracing::info!("card memory: streamed textures held on the card at most {texels} texels wide and high");
+        }
+    }
+}
+
+/// The texture size cap, in texels; 0: none. With the automatic choice,
+/// the cap [`AutoCap`] keeps.
+pub(crate) fn texture_max() -> u32 {
+    if TEXTURE_AUTO.load(Relaxed) {
+        AUTO_CAP.load(Relaxed) as u32
+    } else {
+        TEXTURE_MAX.load(Relaxed) as u32
+    }
+}
+
+/// The texture detail's automatic choice (the default): the size cap
+/// follows the card's memory ([`AutoCap`]) and no level is taken off every
+/// texture.
+static TEXTURE_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The automatic cap now, in texels (0: none); stepped by [`pressure_tick`].
+static AUTO_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// The player's automatic texture detail: on or off.
+pub fn ask_texture_auto(on: bool) {
+    if TEXTURE_AUTO.swap(on, Relaxed) != on && on {
+        tracing::info!("card memory: streamed textures capped by the card's memory (texture detail auto)");
+    }
+}
+
+/// The texture streaming pool's size cap, kept the way an engine keeps its
+/// streaming pool inside a budget: what is dropped first is the finest
+/// levels of the largest textures, every texture at or under the cap keeps
+/// all its levels, and the cap moves with the card.
+///
+/// It starts by the card's budget ([`AutoCap::start_for`]: 2048 texels on a
+/// card of under 7 GiB, 4096 under 11, none above). Over the card's target
+/// for [`AUTO_HOT_FRAMES`] frames in a row it halves, down to
+/// [`AUTO_FLOOR`]; it doubles again, up to where it started, after a calm of
+/// [`AUTO_CALM_FRAMES`] frames with [`AUTO_ROOM`] under the target. A
+/// raise undone within [`AUTO_BOUNCE_FRAMES`] frames doubles the calm asked
+/// for next, up to [`AUTO_MOST_BOUNCES`] times, so a card at its edge
+/// settles on the cap it holds instead of swinging. A cap applies to each
+/// texture at its next change of levels (`crate::mips` `open_change`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoCap {
+    /// The cap now and where it started (0: none).
+    pub(crate) cap: u32,
+    start: u32,
+    hot: u32,
+    calm: u32,
+    bounces: u32,
+    /// Frames since the last raise; `u32::MAX` long ago.
+    since_raise: u32,
+}
+
+/// The coarsest the automatic cap goes, in texels.
+const AUTO_FLOOR: u32 = 1024;
+/// Frames over the target in a row before the cap halves (about 1 s at 30).
+const AUTO_HOT_FRAMES: u32 = 30;
+/// Frames of calm before it doubles again (about 30 s at 30).
+const AUTO_CALM_FRAMES: u32 = 900;
+/// Free room under the target that counts as calm.
+const AUTO_ROOM: u64 = 768 << 20;
+/// A lowering this soon after a raise is a bounce.
+const AUTO_BOUNCE_FRAMES: u32 = 600;
+const AUTO_MOST_BOUNCES: u32 = 3;
+
+impl AutoCap {
+    /// The cap a card of `budget` bytes starts at.
+    pub(crate) fn start_for(budget: u64) -> u32 {
+        const GIB: u64 = 1 << 30;
+        match budget {
+            b if b < 7 * GIB => 2048,
+            b if b < 11 * GIB => 4096,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn new(budget: u64) -> Self {
+        let start = Self::start_for(budget);
+        AutoCap { cap: start, start, hot: 0, calm: 0, bounces: 0, since_raise: u32::MAX }
+    }
+
+    /// One frame: `over` the card's target, or with `room` under it. The new
+    /// cap where it moved.
+    pub(crate) fn step(&mut self, over: bool, room: bool) -> Option<u32> {
+        self.since_raise = self.since_raise.saturating_add(1);
+        if over {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot < AUTO_HOT_FRAMES {
+                return None;
+            }
+            self.hot = 0;
+            let lower = match self.cap {
+                0 => 4096,
+                c => (c / 2).max(AUTO_FLOOR),
+            };
+            if lower == self.cap {
+                return None;
+            }
+            if self.since_raise <= AUTO_BOUNCE_FRAMES {
+                self.bounces = (self.bounces + 1).min(AUTO_MOST_BOUNCES);
+            }
+            self.cap = lower;
+            return Some(lower);
+        }
+        self.hot = 0;
+        if !room || self.cap == self.start {
+            self.calm = 0;
+            return None;
+        }
+        self.calm += 1;
+        if self.calm < AUTO_CALM_FRAMES << self.bounces {
+            return None;
+        }
+        self.calm = 0;
+        self.since_raise = 0;
+        let higher = if self.start != 0 && self.cap * 2 >= self.start { self.start } else { self.cap * 2 };
+        self.cap = if self.start == 0 && higher > 4096 { 0 } else { higher };
+        Some(self.cap)
+    }
+}
+
+/// The automatic cap's state, made at the first frame with the card's
+/// figures.
+static AUTO: Mutex<Option<AutoCap>> = Mutex::new(None);
+
+/// Steps the automatic cap for one frame ([`pressure_tick`]).
+fn auto_cap_tick(f: Option<Figures>) {
+    let Some(f) = f else { return };
+    let Ok(mut g) = AUTO.try_lock() else { return };
+    let auto = g.get_or_insert_with(|| {
+        let a = AutoCap::new(f.budget);
+        AUTO_CAP.store(u64::from(a.cap), Relaxed);
+        tracing::info!(
+            budget_mb = f.budget >> 20,
+            "texture detail auto: streamed textures start capped at {}",
+            match a.cap {
+                0 => "no size".to_owned(),
+                c => format!("{c} texels"),
+            }
+        );
+        a
+    });
+    let over = f.used > f.target();
+    let room = f.used + AUTO_ROOM <= f.target();
+    if let Some(cap) = auto.step(over, room) {
+        AUTO_CAP.store(u64::from(cap), Relaxed);
+        if TEXTURE_AUTO.load(Relaxed) {
+            tracing::info!(
+                used_mb = f.used >> 20,
+                target_mb = f.target() >> 20,
+                "texture detail auto: streamed textures now capped at {}",
+                match cap {
+                    0 => "no size".to_owned(),
+                    c => format!("{c} texels"),
+                }
+            );
+        }
+    }
+}
+
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
@@ -401,6 +581,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen = refused_total;
     let (card_over, card_over_budget) = figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
     crate::sparse::set_tight(card_over);
+    auto_cap_tick(figures());
     // World geometry pipelines no draw used for a while let go, so the
     // driver's code heap takes the room of their code for the next ones
     // (`crate::pipeline::make::evict_idle`): after 3 minutes unused, after 1
@@ -899,5 +1080,65 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+}
+
+#[cfg(test)]
+mod auto_cap_tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_starts_by_the_cards_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(AutoCap::start_for(5 * GIB), 2048);
+        assert_eq!(AutoCap::start_for(7 * GIB - 1), 2048);
+        assert_eq!(AutoCap::start_for(7 * GIB), 4096);
+        assert_eq!(AutoCap::start_for(11 * GIB), 0);
+    }
+
+    #[test]
+    fn the_cap_halves_over_the_target_and_comes_back_after_a_calm() {
+        let mut a = AutoCap::new(5 << 30);
+        assert_eq!(a.cap, 2048);
+        for _ in 0..AUTO_HOT_FRAMES - 1 {
+            assert_eq!(a.step(true, false), None);
+        }
+        assert_eq!(a.step(true, false), Some(1024));
+        // The floor holds.
+        for _ in 0..AUTO_HOT_FRAMES * 3 {
+            assert_eq!(a.step(true, false), None);
+        }
+        // Calm without room does not raise it.
+        for _ in 0..AUTO_CALM_FRAMES * 2 {
+            assert_eq!(a.step(false, false), None);
+        }
+        for _ in 0..AUTO_CALM_FRAMES - 1 {
+            assert_eq!(a.step(false, true), None);
+        }
+        assert_eq!(a.step(false, true), Some(2048));
+        // Never above where it started.
+        for _ in 0..AUTO_CALM_FRAMES * 16 {
+            assert_eq!(a.step(false, true), None);
+        }
+    }
+
+    #[test]
+    fn a_bounce_lengthens_the_calm_asked_for() {
+        let mut a = AutoCap::new(5 << 30);
+        let lower = |a: &mut AutoCap| (0..AUTO_HOT_FRAMES).filter_map(|_| a.step(true, false)).last();
+        assert_eq!(lower(&mut a), Some(1024));
+        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(2048));
+        // Lowered again right after the raise: a bounce.
+        assert_eq!(lower(&mut a), Some(1024));
+        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), None);
+        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(2048));
+    }
+
+    #[test]
+    fn a_roomy_card_caps_only_under_pressure() {
+        let mut a = AutoCap::new(16 << 30);
+        assert_eq!(a.cap, 0);
+        assert_eq!((0..AUTO_HOT_FRAMES).filter_map(|_| a.step(true, false)).last(), Some(4096));
+        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(0));
     }
 }

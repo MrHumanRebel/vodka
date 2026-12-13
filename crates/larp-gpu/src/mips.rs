@@ -698,6 +698,12 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+    // The title's first level is the handle's target; the texture holds the
+    // levels from the size cap's on where that is later (`capped_first`):
+    // the finer levels' bytes are still read, and left out of the texture.
+    r.target = first;
+    let first = capped_first(r, first);
+    let new = (new.0.max(first), new.1.max(first));
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -728,7 +734,6 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     }
     let id = r.next_change;
     r.next_change += 1;
-    r.target = first;
     r.changes.push_back(Change {
         id,
         first,
@@ -744,6 +749,120 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hashes: Hashes::new(),
     });
 }
+
+/// The first title level a change of `r` to the levels from `first` holds
+/// under the texture size cap (`crate::cardmem::texture_max`): the first
+/// level from `first` on no wider and no higher than the cap, the coarsest
+/// at most. With no cap, and for a texture the title's CPU reads, a shifted
+/// (cube) range, a volume or an array, `first`.
+///
+/// Views of the texture then start at that level: a view the title makes
+/// of a finer level is clamped to the levels the texture holds
+/// (`crate::texevents` `from_level`), as for a texture whose finer levels
+/// have not landed yet. The levels are halved by the title's own chain, so
+/// what is left out is what the title would show of the texture farther
+/// off; the texture's memory on the card is about a quarter for each level.
+fn capped_first(r: &Record, first: u32) -> u32 {
+    let cap = crate::cardmem::texture_max();
+    if cap == 0 || r.range.cpu_read || r.range.shifted {
+        return first;
+    }
+    let Some(shape) = crate::texevents::handle_shape(&r.key, 0) else { return first };
+    let desc = &shape.layout().desc;
+    if desc.dimension != larp_formats::texture::Dimension::Tex2d || desc.depth > 1 || desc.mips == 0 {
+        return first;
+    }
+    let mut level = first;
+    while level + 1 < desc.mips && (desc.width >> level).max(desc.height >> level) > cap {
+        level += 1;
+    }
+    if level > first {
+        CAPPED[0].fetch_add(1, Relaxed);
+        CAPPED[1].fetch_add(u64::from(level - first), Relaxed);
+    }
+    level
+}
+
+/// Since the start: changes the size cap moved to a coarser first level,
+/// and the levels it moved them by ([`capped_first`]).
+static CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The streamed textures on the card by size, every [`CENSUS_SECS`]
+/// seconds at the submission ([`submission`]): how many there are and their
+/// bytes on the card by the width or height of the title's full texture,
+/// the same by the finest level held, and what the size cap left off the
+/// card (from the console layout's sizes: about).
+fn census() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t).as_secs() < CENSUS_SECS) {
+            return;
+        }
+        *last = Some(now);
+    }
+    // Buckets by the larger side: 8192 and more, 4096, 2048, 1024, 512 and less.
+    fn bucket(side: u32) -> usize {
+        match side {
+            8192.. => 0,
+            4096.. => 1,
+            2048.. => 2,
+            1024.. => 3,
+            _ => 4,
+        }
+    }
+    let mut full = [(0u64, 0u64); 5];
+    let mut held = [(0u64, 0u64); 5];
+    let (mut capped, mut kept_off) = (0u64, 0u64);
+    with_mips(|m| {
+        for r in m.slots.iter().filter_map(|s| s.record.as_ref()) {
+            let Some((first, shape, hosted)) = &r.shown else { continue };
+            if r.loaded.is_some() {
+                continue;
+            }
+            let layout = shape.layout();
+            let desc = &layout.desc;
+            let bytes = hosted.bytes().unwrap_or(0);
+            let side = desc.width.max(desc.height);
+            let f = &mut full[bucket(side)];
+            f.0 += 1;
+            f.1 += bytes;
+            let h = &mut held[bucket((desc.width >> first).max(desc.height >> first).max(1))];
+            h.0 += 1;
+            h.1 += bytes;
+            if r.target < *first {
+                capped += 1;
+                kept_off += layout.bytes_from(r.target).saturating_sub(layout.bytes_from(*first));
+            }
+        }
+    });
+    let line = |b: &[(u64, u64); 5]| {
+        ["8192+", "4096", "2048", "1024", "512-"]
+            .iter()
+            .zip(b)
+            .map(|(name, (n, bytes))| format!("{name} {n} ({} MiB)", bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let total: u64 = full.iter().map(|b| b.1).sum();
+    tracing::info!(
+        "streamed textures on the card: {} MiB; by the title's full size: {}; by the finest level held: {}; size cap {}:          {capped} textures capped now, about {} MiB left off the card ({} changes capped since the start, by {} levels)",
+        total >> 20,
+        line(&full),
+        line(&held),
+        match crate::cardmem::texture_max() {
+            0 => "off".to_owned(),
+            n => format!("{n} px"),
+        },
+        kept_off >> 20,
+        CAPPED[0].load(Relaxed),
+        CAPPED[1].load(Relaxed),
+    );
+}
+
+/// Seconds between [`census`] lines.
+const CENSUS_SECS: u64 = 30;
 
 /// The levels of `r`'s description.
 fn levels_of(r: &Record) -> u32 {
@@ -2143,6 +2262,7 @@ pub(crate) fn submission() {
     }
     *COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner()) = true;
     compact_soon();
+    census();
 }
 
 /// A look of the store and the compaction is due ([`submission`]).

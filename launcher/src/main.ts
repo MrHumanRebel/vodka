@@ -530,7 +530,7 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
     // All PC Setup fixes are already applied — only suggest settings not yet lowered.
     const tips: string[] = []
     const tex = String(settingValue('texture_detail') ?? 'default').toLowerCase()
-    if (tex === 'default' || tex === 'full' || tex === '0') tips.push(t('lower Texture Detail (-1 or -2)'))
+    if (tex === 'full' || tex === '0') tips.push(t('lower Texture Detail (-1 or -2)'))
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push(t('try Frame Generation Off'))
     const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
