@@ -2637,6 +2637,8 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // Keyboard bitset for `keys()` polling; sees every message, before any early return.
+    super::keyboard_state::handle_window_message(message, wparam, lparam);
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
     } else if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
