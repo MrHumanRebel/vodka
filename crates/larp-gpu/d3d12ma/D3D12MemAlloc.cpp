@@ -4883,8 +4883,12 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // larp: m_ListsCount, not 0 as released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for
+    // the same function. FindFreeBlock leaves the index alone when no list of a larger size class holds
+    // a block, and from 0 the full search at the end then walked every free block of the heap, each of
+    // them too small for the request. Results are the same; a heap with no room says so at once.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 

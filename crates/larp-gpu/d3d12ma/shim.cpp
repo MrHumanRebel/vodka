@@ -1,5 +1,6 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
+// released but for one change, marked `larp:`, in `BlockMetadata_TLSF::CreateAllocationRequest`;
+// LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap in one of the allocator's pools. Render and depth
 // targets have a separate pool for the lowest resource heap tier. The non-target pools are
