@@ -497,6 +497,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list deduplication of `Constants::At` raw SRVs keyed by
+    /// `(heap_key, buffer_raw, offset, aligned_size) -> slot`.
+    const_at_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
     /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
@@ -1136,6 +1139,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
         self.list_views.clear();
+        self.const_at_cache.clear();
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
@@ -3077,6 +3081,7 @@ impl State {
             lent,
             singles,
             list_views,
+            const_at_cache,
             byte_views,
             own_cache_list,
             own_table_cache,
@@ -3162,6 +3167,7 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        const_at_cache.reuse();
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
@@ -7501,12 +7507,11 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let (index, made) = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
+                    if made {
+                        count(constant_made_kind);
+                    }
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 None => {
@@ -7647,6 +7652,29 @@ impl State {
     /// A single dynamic slot of the view heap `heap_key`
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
+    /// Returns a dynamic raw SRV slot in `heap_key` for `buffer[offset..+256B-aligned(size)]`,
+    /// deduplicating identical bindings across tables within the open command list.
+    fn const_at_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<(u32, bool)> {
+        // (With the room a constant buffer view of them had:
+        // each source holds them on 256 bytes.)
+        let aligned_size = u64::from(size).next_multiple_of(256);
+        let key = (heap_key, buffer.as_raw() as usize, offset, aligned_size);
+        if let Some(&cached) = self.const_at_cache.get(&key) {
+            return Some((cached, false));
+        }
+        let index = self.single(heap_key, host)?;
+        host.raw_at(index, buffer, offset, aligned_size);
+        self.const_at_cache.insert(key, index);
+        Some((index, true))
+    }
+
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if let Some(index) = self.singles.take(heap_key) {
             return Some(index);
