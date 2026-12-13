@@ -380,6 +380,7 @@ pub(crate) fn evict_idle(frame: u64, idle: u64) -> u64 {
             && p.asked.load(Ordering::Relaxed) != u64::MAX
             && p.used.load(Ordering::Relaxed) + idle < frame
             && p.evictions.load(Ordering::Relaxed) == 0
+            && !p.world.load(Ordering::Relaxed)
             && p.is_async_geometry()
     };
     let candidates: Vec<Arc<Pending>> = {
@@ -445,6 +446,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// The title created it during its world's load (`LARP_KEEP_WORLD_LOAD`,
+    /// [`world_load_admits`]): made and kept as if a draw had asked for it.
+    world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -495,6 +499,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -516,6 +521,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -584,7 +590,11 @@ impl Pending {
         // mid-gameplay draw-thread stalls.
         let keep_preload = self.should_preload_keep();
         let is_compute = self.computes();
-        let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
+        // is made and kept too, as if a draw had asked for it, unless Windows
+        // commit headroom is low ([`WORLD_COMMIT_LOW`]).
+        let world = !is_compute && self.world.load(Ordering::Relaxed) && !WORLD_COMMIT_LOW.load(Ordering::Relaxed);
+        let warming = !is_compute && !keep_preload && !world && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
@@ -636,7 +646,7 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && is_compute;
-        let keep = made.is_none() || compute || keep_preload || {
+        let keep = made.is_none() || compute || keep_preload || world || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -659,6 +669,9 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if world && made.is_some() {
+                WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
             if made.is_some() && self.evictions.load(Ordering::Relaxed) > 0 {
                 REMADE.fetch_add(1, Ordering::Relaxed);
             }
@@ -1599,13 +1612,21 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
-    // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
+    // One made and released already has its blob: its first draw makes it,
+    // unless the title created it during its world's load: a blob on disk
+    // is not a live pipeline, so that one is made and kept now.
+    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
+}
+
+/// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
+/// its blob and released, unless it is kept for the world's load.
+fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
+    warmed && !world
 }
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
@@ -1652,7 +1673,25 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     }
-    if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+    // The world's load (after the menu's hold, before the render phases):
+    // kept once made (`LARP_KEEP_WORLD_LOAD`, on unless `0`). Otherwise these
+    // are made and let go with nothing asking, and the world's first frames
+    // make them again at their draws (139 in the first second of one run, a
+    // 1.6 s frame).
+    let world = keep_world_load()
+        && !p.computes()
+        && in_world_load(
+            super::PHASE_WAIT_INSTALLED.load(Ordering::Acquire),
+            HOLD.load(Ordering::Relaxed),
+            PHASES_DONE.load(Ordering::Relaxed),
+            HOLD_ENDED_MS.load(Ordering::Relaxed),
+            crate::host::now_ms(),
+        )
+        && world_load_admits(&p);
+    if world {
+        p.world.store(true, Ordering::Relaxed);
+    }
+    if world || preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
     }
     if lazy && !p.computes() {
@@ -1664,6 +1703,136 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     }
     p
+}
+
+// Adapted from larpcity/larp#967 and larpcity/larp#6458: keep the
+// pipelines the title creates during its world's load.
+
+/// Pipelines made and kept because the title created them during its
+/// world's load ([`Pending::world`]).
+static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The fewest creations the world's load marks to keep, and the most when
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unknown: the world's first second made 139 at their draws in one run, so
+/// this covers the entry burst while bounding what an 8-12 GB card or a
+/// 16-32 GB PC holds extra.
+const WORLD_LOAD_FLOOR: usize = 256;
+
+/// The larger caps, the highest first: from this much Windows commit
+/// headroom (bytes), at most this many creations.
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
+/// The most creations the world's load marks to keep, for the Windows commit
+/// headroom when the menu's hold ended: the cap of the first of
+/// [`WORLD_LOAD_TIERS`] it reaches, else (or unread) [`WORLD_LOAD_FLOOR`].
+fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
+/// floor until then, so a creation that sees the window open before it sees
+/// this store is bounded by the floor.
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
+
+/// Creations the world's load has marked ([`world_load_admits`]).
+static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Windows commit headroom (`ullAvailPageFile`) under which the world's
+/// load marks and keeps no more pipelines.
+const WORLD_COMMIT_FLOOR: u64 = 4 << 30;
+
+/// How many marks between samples of the commit headroom.
+const WORLD_COMMIT_CHECK_STRIDE: u64 = 32;
+
+/// The last sample of the commit headroom was under [`WORLD_COMMIT_FLOOR`].
+static WORLD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+
+fn refresh_world_commit_guard() {
+    let low = memory_status().is_some_and(|m| m.ull_avail_page_file < WORLD_COMMIT_FLOOR);
+    WORLD_COMMIT_LOW.store(low, Ordering::Relaxed);
+}
+
+/// Whether one more creation in the world's load may be marked to keep: not
+/// past [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low
+/// ([`WORLD_COMMIT_FLOOR`]).
+fn world_load_admits(p: &Pending) -> bool {
+    if p.world.load(Ordering::Relaxed) {
+        return true;
+    }
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
+    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+    if marked.is_multiple_of(WORLD_COMMIT_CHECK_STRIDE) {
+        refresh_world_commit_guard();
+    }
+    if !world_load_may_mark(marked, cap, WORLD_COMMIT_LOW.load(Ordering::Relaxed)) {
+        return false;
+    }
+    take_world_load_place(&WORLD_LOAD_MARKED, cap)
+}
+
+/// Counts one more creation in `marked` if that leaves it within `cap`,
+/// and says whether it did. Threads that ask at once for the last place
+/// get it once: the count never passes the cap, so the end-of-load line's
+/// `world_load_marked` is the number marked.
+fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
+    marked
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| under_world_load_cap(n, cap).then_some(n + 1))
+        .is_ok()
+}
+
+/// [`world_load_admits`] for `marked` creations so far, the cap and the
+/// commit guard.
+fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
+    under_world_load_cap(marked, cap) && !commit_low
+}
+
+/// Whether `marked` creations so far leave room for one more under `cap`.
+fn under_world_load_cap(marked: u64, cap: usize) -> bool {
+    usize::try_from(marked).is_ok_and(|marked| marked < cap)
+}
+
+/// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
+/// load: on unless an off word (`0`, `off`, `false`, `no`).
+fn parse_keep_world_load(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn keep_world_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_keep_world_load(std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
+}
+
+/// The render phases are built ([`wait_until_all_made`] returned): closes
+/// the world-load window.
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// When (host ms) the menu's hold ended; 0 while it has not.
+static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The longest the world-load window stays open after the hold, in case the
+/// render phases are never built (a title left at its menu).
+const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
+
+/// The menu's hold ended: sets the world load's cap for the commit headroom
+/// now ([`world_load_cap`]) and opens the world-load window
+/// ([`in_world_load`]). Neither unless `LARP_KEEP_WORLD_LOAD` is on.
+fn note_hold_ended() {
+    if keep_world_load() {
+        let cap = world_load_cap(memory_status().map(|m| m.ull_avail_page_file));
+        WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
+        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Whether a creation now falls in the world's load: the render-phase
+/// detour is placed, the hold is over, the phases are not built yet, and
+/// the hold ended less than [`WORLD_LOAD_WINDOW_MS`] ago. Without the
+/// detour nothing would close the window, so it never opens.
+fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
+    hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1763,6 +1932,7 @@ pub(super) fn startup_active() -> bool {
 }
 
 fn end_startup() {
+    note_hold_ended();
     set_worker_phase(&HOLD, false);
     prebind::finish();
 }
@@ -1795,6 +1965,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     set_worker_phase(&AT_PHASES, false);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
     tracing::info!(
@@ -1802,6 +1973,14 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+    if keep_world_load() {
+        tracing::info!(
+            world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
+            world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
+            world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
+            "pipelines: the world's load is over, no more of its pipelines are marked to keep (LARP_KEEP_WORLD_LOAD=0 to disable)"
+        );
+    }
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
