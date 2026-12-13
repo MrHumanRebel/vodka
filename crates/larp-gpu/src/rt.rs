@@ -1000,8 +1000,8 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     true
 }
 
-fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {
-    MAP.write().unwrap_or_else(|e| e.into_inner())
+fn map() -> Bumps<std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>>> {
+    Bumps(MAP.write().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[inline]
@@ -1342,7 +1342,7 @@ fn ended(at: u64, gone: Option<Structure>) {
     // in-flight submissions complete, even if the title never overwrites that
     // descriptor slot. Keep the `(at, None)` handle mapping so a later rebuild
     // at `at` still finds and remakes live structure views.
-    let retired = heap_slots()
+    let retired = heap_slots_mut()
         .as_mut()
         .map(|s| s.retire_title(at))
         .unwrap_or_default();
@@ -2045,6 +2045,40 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots<Shown>>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// [`heap_slots`] for a change: bumps [`HEAP_STRUCTURES_GEN`] when let go of.
+fn heap_slots_mut() -> Bumps<std::sync::MutexGuard<'static, Option<Slots<Shown>>>> {
+    Bumps(heap_slots())
+}
+
+/// Bumped whenever `HEAP_SLOTS` or `MAP` changes, so
+/// [`heap_structures_cached`] skips the walks of [`heap_structures`] on
+/// repeat dispatches within one list while nothing changed.
+static HEAP_STRUCTURES_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// A write guard that bumps [`HEAP_STRUCTURES_GEN`] after the change, before
+/// the lock is let go of: a reader that sampled the old generation misses at
+/// its next dispatch.
+struct Bumps<G>(G);
+
+impl<G: std::ops::Deref> std::ops::Deref for Bumps<G> {
+    type Target = G::Target;
+    fn deref(&self) -> &G::Target {
+        &self.0
+    }
+}
+
+impl<G: std::ops::DerefMut> std::ops::DerefMut for Bumps<G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        &mut self.0
+    }
+}
+
+impl<G> Drop for Bumps<G> {
+    fn drop(&mut self) {
+        HEAP_STRUCTURES_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
 /// while the host side was not ready, dispatches of programs that read heap structures, those
 /// dispatched while no slot showed a structure.
@@ -2060,7 +2094,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    let mut s = heap_slots();
+    let mut s = heap_slots_mut();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
@@ -2099,7 +2133,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
 /// overwritten by a non-structure view or nulled): drop its `Shown` snapshot so
 /// old BLAS `Arc<Holds>` are released once in-flight submissions finish.
 pub(crate) fn unshow(handle: u64) {
-    let old = heap_slots().as_mut().and_then(|s| s.unshow(handle));
+    let old = heap_slots_mut().as_mut().and_then(|s| s.unshow(handle));
     if let Some(old) = old {
         crate::host::retire(old);
     }
@@ -2111,7 +2145,7 @@ pub(crate) fn unshow_range(start: u64, end: u64) {
     if start >= end {
         return;
     }
-    let retired = heap_slots()
+    let retired = heap_slots_mut()
         .as_mut()
         .map(|s| s.unshow_range(start, end))
         .unwrap_or_default();
@@ -2133,7 +2167,7 @@ fn shown_built(
     holds: &Option<Arc<Holds>>,
 ) {
     {
-        let mut s = heap_slots();
+        let mut s = heap_slots_mut();
         if let Some(s) = s.as_mut()
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
@@ -2172,7 +2206,7 @@ impl Drop for Remake {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
-            let mut s = heap_slots();
+            let mut s = heap_slots_mut();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
             if let Some(old) = s.built.insert(self.dest, shown) {
@@ -2189,7 +2223,7 @@ impl Drop for Remake {
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
+            let mut s = heap_slots_mut();
             if let Some(s) = s.as_mut() {
                 for h in &stale {
                     if let Some((_, Some(old))) = s.by_handle.remove(h) {
@@ -2201,6 +2235,28 @@ impl Drop for Remake {
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
         }
+    }
+}
+
+/// [`heap_structures`] cached in `cached` (the list's id, the
+/// [`HEAP_STRUCTURES_GEN`] it ran at): a repeat dispatch on the same list
+/// while no slot and no top level changed skips its walks and allocations.
+/// The generation is sampled before the walk, so a change during it makes
+/// the next dispatch walk again.
+pub(crate) fn heap_structures_cached(list: &HostList, hash: &str, cached: &mut (u64, u64)) -> bool {
+    let id = list.id();
+    let epoch = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
+    if epoch != 0 && *cached == (id, epoch) && made().is_some() {
+        list.note_rt_read();
+        H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if heap_structures(list, hash) {
+        *cached = (id, epoch);
+        true
+    } else {
+        *cached = (0, 0);
+        false
     }
 }
 
