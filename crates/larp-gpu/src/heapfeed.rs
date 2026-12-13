@@ -423,14 +423,8 @@ struct CoalescedBlock {
     has_overlap: bool,
 }
 
-/// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
-fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
-    let idx = skip.partition_point(|&(_, end)| end <= from);
-    idx < skip.len() && skip[idx].0 < to
-}
-
 /// Groups `writes` in-place into strictly disjoint coalesced `[start, end)`
-/// blocks appended to `out`.
+/// blocks appended to `out`. The ranges in `cards_own` must be sorted and disjoint.
 ///
 /// Strictly overlapping writes (`w.at < last.end`) always merge into the active
 /// block so adjacent emitted blocks never overlap (preserving chronological
@@ -479,6 +473,7 @@ fn coalesce_spans_into_with<W: SmallEntry>(
     if !writes.is_sorted_by_key(|w| (w.at(), w.order_key())) {
         writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
     }
+    let mut barriers = cards_own;
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -510,7 +505,18 @@ fn coalesce_spans_into_with<W: SmallEntry>(
                 {
                     let gap_from = heap_start.saturating_add(last.end as usize);
                     let gap_to = heap_start.saturating_add(w_at as usize);
-                    if !intersects_sorted(gap_from, gap_to, cards_own) && !gap_blocked(last.end, w_at) {
+                    // Gaps advance in address order. Skip one expired range cheaply,
+                    // but jump over long runs when the next gap lies far ahead.
+                    if barriers.first().is_some_and(|&(_, end)| end <= gap_from) {
+                        barriers = &barriers[1..];
+                        if barriers.first().is_some_and(|&(_, end)| end <= gap_from) {
+                            let passed = barriers.partition_point(|&(_, end)| end <= gap_from);
+                            barriers = &barriers[passed..];
+                        }
+                    }
+                    if barriers.first().is_none_or(|&(start, _)| start >= gap_to)
+                        && !gap_blocked(last.end, w_at)
+                    {
                         bridged_gap_total += gap;
                         last.end = w_end;
                         last.count += 1;
@@ -3747,6 +3753,22 @@ mod staged_tests {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn gap_checks_advance_past_skipped_ranges_without_crossing_the_next_barrier() {
+        let heap = 0x1000;
+        let barriers =
+            [(0, 4), (12, 16), (40, 48), (64, 72), (112, 120)].map(|(a, b)| (heap + a, heap + b));
+        let mut writes = [120, 104, 96, 72, 56, 24, 16].map(|at| SmallWrite {
+            at,
+            scratch_off: 0,
+            len: 4,
+        });
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, heap, &barriers, 16, 256, 256, &mut blocks);
+        let spans: Vec<_> = blocks.iter().map(|b| (b.start, b.end)).collect();
+        assert_eq!(spans, [(16, 28), (56, 60), (72, 76), (96, 108), (120, 124)]);
+    }
 
     #[test]
     fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {
