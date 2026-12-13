@@ -688,7 +688,8 @@ mod copy_span_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let skips = take_early_skips();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -698,7 +699,7 @@ pub(crate) fn copy_line(frames: f64) {
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: busy {:.2}, live {:.2}",
         h.0,
         h.1,
         o.0,
@@ -711,6 +712,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(skips[0]),
+        n(skips[1]),
     );
 }
 
@@ -2060,6 +2063,64 @@ pub(crate) fn offline_host() -> Option<&'static Host> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay)
+}
+
+// Dedicated uploads are normally retired against a started submission. Early
+// copies have none yet, so hold them through the copy fence instead.
+type EarlyBuffers = (u64, Vec<ID3D12Resource>);
+static EARLY_BUFFERS: Mutex<Vec<EarlyBuffers>> = Mutex::new(Vec::new());
+
+fn release_early(host: &Host) {
+    // SAFETY: query only, with the host fence alive. A later append can
+    // safely wait for the next sweep if this snapshot misses it.
+    let completed = unsafe { host.copy_fence.GetCompletedValue() };
+    let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let ready = held.partition_point(|(at, _)| *at <= completed);
+    let expired: Vec<_> = held.drain(..ready).collect();
+    drop(held);
+    drop(expired);
+}
+
+/// Early feeds skipped: the submission lock busy, an older submission live.
+static EARLY_SKIPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn take_early_skips() -> [u64; 2] {
+    EARLY_SKIPS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// The fed heap's queued copies to the copy queue now, ahead of the next
+/// submission ([`crate::heapfeed::EARLY_BYTES`]), when that can be done
+/// without waiting.
+pub(crate) fn heap_early() {
+    if let Some(host) = HOST.get().and_then(Option::as_ref) {
+        host.try_feed_early();
+    }
+}
+
+impl Host {
+    fn try_feed_early(&self) {
+        let Ok(lock) = self.submitted.try_lock() else {
+            EARLY_SKIPS[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        // The copy queue waiting for graphics here can form a cycle. Leave
+        // writes staged until normal submission if any older reader is live.
+        let prior = started();
+        if prior > finished() {
+            EARLY_SKIPS[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let number = prior + 1;
+        let mut held = Vec::new();
+        crate::heapfeed::send_keeping(number, |copies| self.copy_send(number, copies), |b| held.push(b));
+        self.signal_copies();
+        if !held.is_empty() {
+            let value = self.copy_sent.load(Ordering::Acquire);
+            EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
+        }
+        drop(lock);
+        release_early(self);
+    }
 }
 
 fn host_for(usage: HostUse) -> Option<&'static Host> {
