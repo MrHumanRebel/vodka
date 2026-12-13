@@ -805,13 +805,16 @@ mod sampler {
                     rows.push(line("busiest thread", "-", Tone::Dim));
                 }
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
+            // Memory: the process's committed private memory, labelled
+            // Commit, not RAM: it counts pages committed whether in the PC's
+            // physical memory or not, so it reads above the resident figure
+            // (`crate::host::private_bytes`: one counter, no walk of the
+            // working set on the present thread); the card's own memory in
             // use, the target the layer aims to stay under
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
