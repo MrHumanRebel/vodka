@@ -11847,8 +11847,9 @@ impl Host {
         // Flush alias-pool tile mappings first in case any texture target is
         // a newly created tiled alias-pool member.
         crate::poolheap::send(self);
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, prelude_sends.as_mut());
+        // The copy-queue sends (open uses, owned bytes, the fed heap) and
+        // their fence signal go ahead of the texture work, so the copy queue
+        // starts while the textures record (larpcity/larp#2253).
         crate::submitzones::to(crate::submitzones::Place::OpenUses);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
@@ -11914,6 +11915,8 @@ impl Host {
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.texture_send(this_submission, prelude_sends.as_mut());
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
