@@ -944,6 +944,7 @@ fn sweep() {
     crate::memory::trim_idle();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::resource::demote_idle_twins();
     let _ = crate::texheap::trim_empty_if_over_target();
     trim_spare(now);
     crate::allocators::trim_idle();

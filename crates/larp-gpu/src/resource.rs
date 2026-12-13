@@ -387,6 +387,10 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
     /// The census period it was last given a copy in ([`Twin::note_used`]).
     used: std::sync::atomic::AtomicU64,
+    /// When it was last used ([`crate::host::now_ms`]), and whether it is
+    /// at the lowest residency priority ([`demote_idle_twins`]).
+    last_ms: std::sync::atomic::AtomicU64,
+    low: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Twin {
@@ -575,14 +579,75 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
         used: std::sync::atomic::AtomicU64::new(u64::MAX),
-    }))
+        last_ms: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+        low: std::sync::atomic::AtomicBool::new(false),
+    });
+    LIVE_TWINS.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&twin));
+    Some(twin)
+}
+
+/// Every twin made, for [`demote_idle_twins`] (the dead ones dropped there).
+static LIVE_TWINS: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
+/// A twin no copy or shader write used for this long goes to the lowest
+/// residency priority.
+const TWIN_IDLE_MS: u64 = 10_000;
+/// Twins demoted and their bytes, and promotions back, since the start.
+pub(crate) static TWINS_DEMOTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Sets the residency priority of a twin's textures (its colour texture and
+/// a depth plane's twin; the copy buffer of a stencil plane may lie in a
+/// shared heap and is left).
+fn twin_priority(twin: &Twin, priority: windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY) {
+    use windows::core::Interface;
+    let Some(host) = crate::host::host() else { return };
+    let Ok(device) = host.device.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device1>() else { return };
+    let objects: Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>> = std::iter::once(&twin.colour)
+        .chain(twin.plane.as_ref())
+        .filter_map(|t| t.texture.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>().ok())
+        .map(Some)
+        .collect();
+    let priorities = vec![priority; objects.len()];
+    // SAFETY: live pageables of the device and as many priorities.
+    let _ = unsafe { device.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), priorities.as_ptr()) };
+}
+
+/// Once a second (`crate::host` sweep), with the card near its target:
+/// the twins no copy or shader write used for [`TWIN_IDLE_MS`] go to the
+/// lowest residency priority, so the system moves them to PC memory before
+/// anything a frame uses when the card needs room. Measured on a 6 GB card
+/// (Series S): of 314 twins (329 MiB), 2 to 19 were used in a 30 s period
+/// after the start. A demoted twin stays a live texture its views name:
+/// the system brings it back when a list uses it, and its first use sets
+/// its priority back ([`Twin::note_used`]).
+pub(crate) fn demote_idle_twins() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let near = crate::cardmem::figures().is_some_and(|f| f.used + (256 << 20) >= f.target());
+    if !near {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let idle: Vec<std::sync::Arc<Twin>> = {
+        let mut live = LIVE_TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|w| w.strong_count() > 0);
+        live.iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|t| !t.low.load(Relaxed) && now.saturating_sub(t.last_ms.load(Relaxed)) >= TWIN_IDLE_MS)
+            .collect()
+    };
+    for t in idle {
+        if !t.low.swap(true, Relaxed) {
+            twin_priority(&t, windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_MINIMUM);
+            TWINS_DEMOTED[0].fetch_add(1, Relaxed);
+            TWINS_DEMOTED[1].fetch_add(t.colour.bytes, Relaxed);
+        }
+    }
 }
 
 /// The census period [`Twin::used`] counts in (`crate::mips` `census`).
@@ -594,6 +659,13 @@ impl Twin {
     /// A copy into or out of this twin was recorded: counted once a period.
     pub(crate) fn note_used(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        self.last_ms.store(crate::host::now_ms(), Relaxed);
+        if self.low.swap(false, Relaxed) {
+            twin_priority(self, windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_NORMAL);
+            TWINS_DEMOTED[0].fetch_sub(1, Relaxed);
+            TWINS_DEMOTED[1].fetch_sub(self.colour.bytes, Relaxed);
+            TWINS_DEMOTED[2].fetch_add(1, Relaxed);
+        }
         let period = TWIN_PERIOD.load(Relaxed);
         if self.used.swap(period, Relaxed) != period {
             TWINS_USED[0].fetch_add(1, Relaxed);
