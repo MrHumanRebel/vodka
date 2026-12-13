@@ -671,7 +671,7 @@ pub(crate) fn before(
         }
         if waited {
             // The copies' reads done before the execution may write the bytes.
-            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+            crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
         }
         if textures {
             let mut inputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)> = Vec::new();

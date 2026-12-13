@@ -241,6 +241,30 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether a buffer copy can feed a host build: the device's ray-tracing
+/// tier, asked once (not the lazy set-up's answer, so a buffer copy
+/// recorded before the first build already keeps the build scope a later
+/// build needs). Below tier 1.1 no host structure is ever made, so the
+/// narrow scope is safe there. No host, or a failed query, is unknown
+/// (`None`): the caller keeps the full wait.
+pub(crate) fn copy_scope() -> Option<bool> {
+    static TIER_ASKED: OnceLock<Option<i32>> = OnceLock::new();
+    let host = host()?;
+    let tier = *TIER_ASKED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        asked.is_ok().then_some(options.RaytracingTier.0)
+    });
+    tier.map(|t| t >= D3D12_RAYTRACING_TIER_1_1.0)
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)

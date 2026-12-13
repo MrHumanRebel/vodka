@@ -91,6 +91,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RR_FRESH_FRAMES",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
+    // Barrier scoping changes command recording, not a pipeline description.
+    "LARP_SCOPED_COPY_BARRIER",
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     "LARP_KEEP_DRAWN_PIPELINES",
