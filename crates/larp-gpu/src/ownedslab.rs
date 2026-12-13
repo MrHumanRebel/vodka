@@ -25,6 +25,16 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//!
+//! **Concurrent misses** (adapted from larpcity/larp#6433). A miss reserves
+//! the candidate heap's bytes (`Counts::reserved`) under the mutex, counted
+//! with `kept`, before releasing it to call `make` (`CreateHeap`, 1-3 ms). A
+//! burst of misses therefore cannot all pass [`may_grow`] with nothing counted
+//! as in flight and commit 16 MiB heaps at once past the budget. The heap
+//! placed in now stays in place across `make` while copies still hold it, so
+//! its tail can serve smaller concurrent copies. A drained heap that cannot
+//! fit this request is retired before the budget check. Retired and replaced
+//! heaps are dropped after the mutex is let go.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -49,11 +59,23 @@ const SLACK: u64 = 64 << 20;
 struct Counts {
     live: AtomicU64,
     kept: AtomicU64,
+    /// The bytes of heaps being made now, outside the slab mutex.
+    reserved: AtomicU64,
+}
+
+/// Accounts for a heap being made outside the slab mutex, including unwinding.
+struct Reservation(&'static Counts);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.reserved.fetch_sub(HEAP, Relaxed);
+    }
 }
 
 static COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
 };
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
@@ -180,52 +202,99 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_on(size, ALIGN, make)
-    }
-
-    /// [`Slabs::place`] on `align` bytes ([`fit_on`]).
-    fn place_on(&mut self, size: u64, align: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(align);
+    /// Tries to place `bytes` (already aligned to `align`) in the heap placed
+    /// in now, without making a new one.
+    fn try_fit(&mut self, bytes: u64, align: u64) -> Option<(H, u64, Placed)> {
         let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit_on(n.next, bytes, align)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                kind: PlacedKind::Bump { book: n.book.clone() },
-                bytes,
-            };
-            return Some((n.heap.clone(), at, placed));
-        }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
-        }
-        let heap = make()?;
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        let (at, end) = fit_on(0, bytes, align)?;
+        let n = self.now.as_mut()?;
+        let (at, end) = fit_on(n.next, bytes, align)?;
+        n.next = end;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
-            kind: PlacedKind::Bump { book: book.clone() },
+            kind: PlacedKind::Bump { book: n.book.clone() },
             bytes,
         };
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
-        Some((heap, at, placed))
+        Some((n.heap.clone(), at, placed))
     }
+
+    /// Retires the heap placed in now into `retired` if its copies are all
+    /// gone: its book goes now (so `kept` drops at once), the heap itself is
+    /// dropped by the caller after the mutex is let go.
+    fn retire_drained(&mut self, retired: &mut Vec<H>) {
+        if self.now.as_ref().is_some_and(|n| Arc::strong_count(&n.book) == 1)
+            && let Some(Now { heap, book, .. }) = self.now.take()
+        {
+            drop(book);
+            retired.push(heap);
+        }
+    }
+}
+
+/// A heap and an offset in it, never placed before, for a buffer of `size`
+/// bytes on `align` bytes ([`fit_on`]), made by `make` if the heap placed in
+/// now does not hold it; `None` for a copy to commit on its own. The mutex
+/// is let go across `make` (`CreateHeap`) and across any retired or unused
+/// heap's drop, so recording threads never stall behind a heap creation.
+fn place_in<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    align: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(align);
+    // Retired heaps are dropped after the slab mutex is let go; both
+    // retirement sites below can fire in one call, so they accumulate.
+    let mut retired: Vec<H> = Vec::new();
+    let (counts, reservation) = {
+        let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = s.try_fit(bytes, align) {
+            return Some(hit);
+        }
+        // A drained heap placed in now cannot serve this copy: stop it
+        // pinning the budget before the check.
+        s.retire_drained(&mut retired);
+        let counts = s.counts;
+        // Reserve the candidate under the mutex so concurrent misses cannot
+        // all pass the budget check with nothing counted as in flight.
+        let pressure = counts.kept.load(Relaxed).saturating_add(counts.reserved.load(Relaxed));
+        if !may_grow(counts.live.load(Relaxed), pressure, bytes) {
+            drop(s);
+            drop(retired);
+            return None;
+        }
+        counts.reserved.fetch_add(HEAP, Relaxed);
+        (counts, Reservation(counts))
+    };
+    // `make` runs unlocked; the reservation is released even if it panics.
+    let heap = make();
+    let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+    drop(reservation);
+    if let Some(hit) = s.try_fit(bytes, align) {
+        drop(s);
+        drop((heap, retired));
+        return Some(hit);
+    }
+    s.retire_drained(&mut retired);
+    let Some(heap) = heap.filter(|_| may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes)) else {
+        drop(s);
+        drop(retired);
+        return None;
+    };
+    counts.kept.fetch_add(HEAP, Relaxed);
+    // The last heap is let go here: the copies in it hold it. It is dropped
+    // after the lock is let go, never under it.
+    let replaced = s.now.replace(Now {
+        heap,
+        next: 0,
+        book: Arc::new(Book { counts }),
+    });
+    let result = s.try_fit(bytes, align);
+    drop(s);
+    drop((replaced, retired));
+    result
 }
 
 /// A heap in [`ReusableSlabs`] whose freed 64 KiB ranges are coalesced and
@@ -479,6 +548,7 @@ impl<H: Clone + Send + 'static> FreeSink for Mutex<ReusableSlabs<H>> {
 static UPLOADED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
 };
 static UPLOADED_PINNED: AtomicU64 = AtomicU64::new(0);
 static UPLOADED_SLABS: std::sync::LazyLock<Arc<Mutex<ReusableSlabs<ID3D12Heap>>>> =
@@ -517,13 +587,14 @@ pub(crate) fn uploaded_buffer(
 static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
 };
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
+    place_in(&SLABS, size, ALIGN, || make(false))
 }
 
 // Tightly aligned copies. A buffer takes 64 KiB of a heap at least however
@@ -597,7 +668,7 @@ pub(crate) fn place_tight(len: u64) -> Option<(ID3D12Heap, u64, Placed, u64)> {
     }
     let align = tight_align()?;
     let width = len.next_multiple_of(256);
-    let (heap, at, placed) = TIGHT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_on(width, align, || make(false))?;
+    let (heap, at, placed) = place_in(&TIGHT_SLABS, width, align, || make(false))?;
     Some((heap, at, placed, width))
 }
 
@@ -610,7 +681,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(true))?
+        place_in(&SHARED, size, ALIGN, || make(true))?
     } else {
         place(size)?
     };
@@ -720,23 +791,23 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        });
+        let a = place_in(&slabs, 1, ALIGN, || Some(1)).unwrap();
+        let b = place_in(&slabs, ALIGN + 1, ALIGN, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(place_in(&slabs, LARGEST + 1, ALIGN, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        slabs.lock().unwrap().now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 
@@ -747,16 +818,16 @@ mod tests {
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
+        });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match place_in(&slabs, ALIGN, ALIGN, || Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
