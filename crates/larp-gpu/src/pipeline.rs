@@ -65,7 +65,9 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
-    container: Vec<u8>,
+    /// The container's bytes: the title's copy, or a mapped stretch of the
+    /// shader catalog (file-backed, not private memory: larpcity/larp#1945).
+    container: Cow<'static, [u8]>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     /// First use by the pipeline workers, one bit each for the regular
@@ -168,6 +170,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// Replay has already hashed the full container when indexing the file.
 fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
+    shared_shader_static(stage, full, Cow::Owned(bytes.into_owned()))
+}
+
+/// [`shared_shader`] with bytes that may stay borrowed for the run.
+fn shared_shader_static(stage: &'static str, full: blake3::Hash, bytes: Cow<'static, [u8]>) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
         // On a hit the guard drops before the unused replay bytes are freed.
@@ -179,7 +186,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
-                container: bytes.into_owned(),
+                container: bytes,
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 compile_started: Default::default(),
@@ -619,7 +626,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
-        container: Vec::new(),
+        container: Cow::Borrowed(&[]),
         builder_spilled: OnceLock::new(),
         translated,
         compile_started: Default::default(),
@@ -1427,7 +1434,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: Cow::Owned(container.to_vec()), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

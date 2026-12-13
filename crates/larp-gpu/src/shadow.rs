@@ -2109,18 +2109,61 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
-    }
+    LET_GO[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    LET_GO[1].fetch_add(gone.iter().map(|s| s.len).sum::<u64>(), Ordering::Relaxed);
+    // Nothing runs now and nothing names them: freed at once unless a
+    // submission is running after all. Retired in batches of up to
+    // `IDLE_SHADOW_BATCH_BYTES`, one retirement each rather than one per
+    // window (larpcity/larp#6291: 19.2 -> 10.7 us a sweep of 128).
+    batch_shadow_chunks(gone, |s| s.len, |_, batch| crate::host::retire(batch));
     // Periodically reap dropped Weak<Shadow> entries from CARDED even when
     // card_dirty takes its lock-free O(1) fast path (LarpCity #5646).
     if let Ok(mut carded) = CARDED.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
     }
+}
+
+/// The most bytes of windows [`let_go_idle`] retires together; a larger
+/// window goes alone.
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Splits `items` into batches of at most [`IDLE_SHADOW_BATCH_BYTES`] by
+/// `len_of` (a larger item alone), in order, each given to `emit` with its
+/// bytes.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(bytes, batch);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_windows_batch_by_bytes_with_large_ones_alone() {
+    const MIB: u64 = 1 << 20;
+    let mut got = Vec::new();
+    batch_shadow_chunks(vec![4 * MIB, 4 * MIB, 4 * MIB, 4 * MIB, 1, 40 * MIB, 2 * MIB], |&l| l, |bytes, b| {
+        got.push((bytes, b))
+    });
+    assert_eq!(
+        got,
+        [
+            ((16 * MIB) as usize, vec![4 * MIB; 4]),
+            (1, vec![1]),
+            ((40 * MIB) as usize, vec![40 * MIB]),
+            ((2 * MIB) as usize, vec![2 * MIB]),
+        ]
+    );
 }
 
 /// The streaming pager freed `[start, start + len)`: drop any unreferenced

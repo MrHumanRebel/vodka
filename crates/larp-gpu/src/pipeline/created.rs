@@ -334,7 +334,11 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
+    // A mapped catalog cannot shrink; it is only mapped whole, so its
+    // length is left as it is.
+    if file.metadata()?.len() != whole {
+        file.set_len(whole)?;
+    }
     file.seek(SeekFrom::End(0))?;
     let mut out = BufWriter::with_capacity(IO_BUFFER, file);
     if whole == 0 {
@@ -409,7 +413,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     };
     if !new_shaders.is_empty() {
-        let bodies = new_shaders.iter().map(|s| s.container.as_slice());
+        let bodies = new_shaders.iter().map(|s| &*s.container);
         match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, bodies) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
@@ -487,7 +491,7 @@ fn index_shader_batch(
     max_threads: usize,
 ) {
     let mut insert = |hash: blake3::Hash, container| {
-        stored.insert(hash.to_hex()[..16].to_owned(), StoredShader::Bytes(hash, container));
+        stored.insert(hash.to_hex()[..16].to_owned(), StoredShader::Bytes(hash, Cow::Owned(container)));
     };
     let threads = max_threads.min(batch.len() / 64);
     if threads <= 1 || bytes < 256 * 1024 {
@@ -520,7 +524,7 @@ fn index_shader_batch(
 /// The short key identifies a record in this file. The shared table still
 /// compares full content hashes with shaders supplied by the title.
 pub(crate) enum StoredShader {
-    Bytes(blake3::Hash, Vec<u8>),
+    Bytes(blake3::Hash, Cow<'static, [u8]>),
     Shared(Arc<Shader>),
 }
 
@@ -529,7 +533,7 @@ impl StoredShader {
         match self {
             Self::Shared(shader) => Arc::clone(shader),
             Self::Bytes(hash, bytes) => {
-                let shader = super::shared_shader(stage, *hash, Cow::Owned(std::mem::take(bytes)));
+                let shader = super::shared_shader_static(stage, *hash, std::mem::take(bytes));
                 *self = Self::Shared(Arc::clone(&shader));
                 shader
             }
@@ -541,8 +545,109 @@ impl StoredShader {
 /// logged; empty with no cache folder or no file.
 pub(crate) fn containers() -> HashMap<String, StoredShader> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
+    let path = dir.join(SHADERS_FILE);
+    if let Some(mapped) = map_catalog(&path) {
+        return mapped_shaders(mapped);
+    }
+    let Ok(file) = std::fs::File::open(&path) else { return HashMap::new() };
     parse_shaders(BufReader::with_capacity(IO_BUFFER, file)).unwrap_or_default().0
+}
+
+/// The shader catalog mapped read-only for the run, if it is whole: every
+/// byte belongs to a complete record, so the writer never has to shrink it
+/// (a mapped file cannot be cut). Its containers are then borrowed from
+/// the mapping, file-backed pages the system can drop and read again,
+/// instead of a private copy of every container (larpcity/larp#1945:
+/// 222-332 MiB less peak private memory). `None`: read as before.
+fn map_catalog(path: &Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len <= SHADERS_TAG.len() {
+        return None;
+    }
+    // SAFETY: the file is open through the calls; the view holds the
+    // mapping after its handle is closed, and is never unmapped: the bytes
+    // stay for the run. The writer only appends past them.
+    let bytes: &'static [u8] = unsafe {
+        let handle = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if handle.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, len);
+        CloseHandle(handle);
+        if view.Value.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(view.Value.cast::<u8>(), len)
+    };
+    if records_whole(bytes, SHADERS_TAG) as usize == len {
+        return Some(bytes);
+    }
+    // A torn tail: the writer cuts it, which a mapping forbids.
+    // SAFETY: nothing borrowed the view yet.
+    unsafe {
+        windows_sys::Win32::System::Memory::UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: bytes.as_ptr().cast_mut().cast(),
+        });
+    }
+    None
+}
+
+/// The length of the complete records of `bytes` as [`read_records`]
+/// counts it: 0 without the tag.
+fn records_whole(bytes: &[u8], tag: &[u8; 8]) -> u64 {
+    let mut whole = 0;
+    let _ = for_each_record(bytes, tag, |_| {}, &mut whole);
+    whole
+}
+
+/// Each complete record body of `bytes`, in file order, consecutive empty
+/// records once (as [`read_records`]); `whole` gets their length.
+fn for_each_record<'a>(bytes: &'a [u8], tag: &[u8; 8], mut each: impl FnMut(&'a [u8]), whole: &mut u64) {
+    *whole = 0;
+    let Some(mut rest) = bytes.strip_prefix(tag.as_slice()) else { return };
+    *whole = tag.len() as u64;
+    let mut previous_empty = false;
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize;
+        let Some(body) = after.get(..len) else { return };
+        rest = &after[len..];
+        *whole += 4 + len as u64;
+        if len == 0 && previous_empty {
+            continue;
+        }
+        previous_empty = len == 0;
+        each(body);
+    }
+}
+
+/// [`parse_shaders`] over a mapped whole catalog: the containers borrowed.
+fn mapped_shaders(bytes: &'static [u8]) -> HashMap<String, StoredShader> {
+    let mut bodies: Vec<&'static [u8]> = Vec::new();
+    let mut whole = 0;
+    for_each_record(bytes, SHADERS_TAG, |body| bodies.push(body), &mut whole);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let mut hashes = vec![blake3::Hash::from_bytes([0; 32]); bodies.len()];
+    let chunk = bodies.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (part, out) in bodies.chunks(chunk).zip(hashes.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for (body, hash) in part.iter().zip(out) {
+                    *hash = blake3::hash(body);
+                }
+            });
+        }
+    });
+    let mut stored = HashMap::with_capacity(bodies.len());
+    // In file order: a repeated short key selects the last record.
+    for (body, hash) in bodies.into_iter().zip(hashes) {
+        stored.insert(hash.to_hex()[..16].to_owned(), StoredShader::Bytes(hash, Cow::Borrowed(body)));
+    }
+    stored
 }
 
 #[cfg(test)]
@@ -560,8 +665,41 @@ mod replay_tests {
             panic!("replay should resolve shaders lazily");
         };
         assert_eq!(*full, hash);
-        assert_eq!(body, bytes);
+        assert_eq!(&**body, bytes);
         body
+    }
+
+    #[test]
+    fn mapped_catalog_matches_the_read_one_refuses_a_torn_tail_and_takes_appends() {
+        let mut file = SHADERS_TAG.to_vec();
+        for bytes in [b"first".as_slice(), b"", b"", b"second", b"first"] {
+            push(&mut file, bytes);
+        }
+        let dir = std::env::temp_dir().join(format!("larp-mapped-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SHADERS_FILE);
+        std::fs::write(&path, &file).unwrap();
+        let mapped = map_catalog(&path).expect("a whole catalog maps");
+        assert_eq!(records_whole(mapped, SHADERS_TAG), file.len() as u64);
+        let from_map = mapped_shaders(mapped);
+        let (read, whole) = parse_shaders(file.as_slice()).unwrap();
+        assert_eq!(whole, file.len() as u64);
+        assert_eq!(from_map.len(), read.len());
+        for bytes in [b"first".as_slice(), b"second"] {
+            let StoredShader::Bytes(_, body) = &from_map[&blake3::hash(bytes).to_hex()[..16]] else { panic!() };
+            assert!(matches!(body, Cow::Borrowed(_)));
+            assert_eq!(&**body, bytes);
+            container(&read, bytes);
+        }
+        // The writer appends past the mapped bytes without cutting them.
+        let end = append(&path, whole, SHADERS_TAG, [b"third".as_slice()].into_iter()).unwrap();
+        assert_eq!(end, whole + 4 + 5);
+        assert_eq!(&mapped[..], &file[..]);
+
+        let torn = dir.join("torn.bin");
+        std::fs::write(&torn, &file[..file.len() - 2]).unwrap();
+        assert!(map_catalog(&torn).is_none());
+        let _ = std::fs::remove_file(&torn);
     }
 
     #[test]
@@ -672,7 +810,7 @@ mod replay_tests {
     fn replay_hands_off_the_container_once_and_shares_the_result() {
         let bytes = b"stored vertex shader for replay".to_vec();
         let ptr = bytes.as_ptr();
-        let mut stored = StoredShader::Bytes(blake3::hash(&bytes), bytes);
+        let mut stored = StoredShader::Bytes(blake3::hash(&bytes), Cow::Owned(bytes));
 
         let first = stored.resolve("vertex");
         assert_eq!(first.container.as_ptr(), ptr);
@@ -689,13 +827,13 @@ mod replay_tests {
     fn replay_reuses_a_title_shader_and_discards_the_duplicate_bytes() {
         let mut bytes = b"shader already supplied by title".to_vec();
         let live = super::super::shader("pixel", &bytes);
-        let mut stored = StoredShader::Bytes(blake3::hash(&bytes), bytes.clone());
+        let mut stored = StoredShader::Bytes(blake3::hash(&bytes), Cow::Owned(bytes.clone()));
         bytes.fill(0);
 
         let replayed = stored.resolve("compute");
         assert_eq!(replayed.stage, "pixel");
         assert!(Arc::ptr_eq(&live, &replayed));
-        assert_eq!(replayed.container, b"shader already supplied by title");
+        assert_eq!(&*replayed.container, b"shader already supplied by title");
         assert!(matches!(stored, StoredShader::Shared(_)));
     }
 }

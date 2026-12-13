@@ -142,6 +142,79 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_in_place_small",
+    ".def larp_read_in_place_small; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_small",
+    "larp_read_in_place_small:",
+    ".seh_endprologue",
+    ".globl larp_read_in_place_small_start",
+    "larp_read_in_place_small_start:",
+    "cmp r8, 64",
+    "jb 2f",
+    "1:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 1b",
+    "2:",
+    "cmp r8, 16",
+    "jb 4f",
+    "3:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "cmp r8, 16",
+    "jae 3b",
+    "4:",
+    "test r8, r8",
+    "jz 8f",
+    "test r8, 8",
+    "jz 5f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "5:",
+    "test r8, 4",
+    "jz 6f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "6:",
+    "test r8, 2",
+    "jz 7f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "7:",
+    "test r8, 1",
+    "jz 8f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "8:",
+    ".globl larp_read_in_place_small_end",
+    "larp_read_in_place_small_end:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_small_fault",
+    "larp_read_in_place_small_fault:",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -150,6 +223,9 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Leaf SSE2 forward copy for small ranges, no `rep` start-up cost
+    /// (larpcity/larp#4774); 0 if done, 1 if a page faulted.
+    fn larp_read_in_place_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
@@ -157,7 +233,16 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_at: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    static larp_read_in_place_small_start: u8;
+    static larp_read_in_place_small_end: u8;
+    static larp_read_in_place_small_fault: u8;
 }
+
+/// Without AVX2, copies up to this many bytes take the SSE2 routine rather
+/// than `rep movs` (larpcity/larp#4774: an AVX2 tier past 1 KiB regressed
+/// unaligned copies against ERMS, so the cut stays here).
+#[cfg(target_arch = "x86_64")]
+const SMALL_COPY_MAX: usize = 1024;
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -175,6 +260,8 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
     if avx2 && len >= 64 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
+    } else if len < 64 || (!avx2 && len <= SMALL_COPY_MAX) {
+        unsafe { larp_read_in_place_small(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
     }
@@ -207,6 +294,12 @@ fn install() {
             }
             if rip >= avx2_at && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let small_at = std::ptr::addr_of!(larp_read_in_place_small_start) as usize;
+            let small_end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
+            if rip >= small_at && rip < small_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_small_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -481,5 +574,37 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod small_copy_tests {
+    use super::{SMALL_COPY_MAX, install, larp_read_in_place_small, read_in_place};
+
+    #[test]
+    fn small_and_dispatched_copies_match_across_lengths_and_alignments() {
+        install();
+        let src: Vec<u8> = (0..SMALL_COPY_MAX + 512).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let lengths = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 1023, 1024, 1025, 1300];
+        for &len in &lengths {
+            for so in 0..4 {
+                for d_off in [0usize, 1, 7] {
+                    let mut dst = vec![0xA5u8; len + 16];
+                    // SAFETY: both ranges lie in their vectors and do not overlap.
+                    let small = len <= SMALL_COPY_MAX
+                        && unsafe { larp_read_in_place_small(dst.as_mut_ptr().add(d_off), src.as_ptr().add(so), len) } == 0;
+                    if len <= SMALL_COPY_MAX {
+                        assert!(small);
+                        assert_eq!(&dst[d_off..d_off + len], &src[so..so + len], "small len={len}");
+                        assert!(dst[..d_off].iter().chain(&dst[d_off + len..]).all(|&b| b == 0xA5));
+                    }
+                    let mut dst = vec![0xA5u8; len + 16];
+                    // SAFETY: as above.
+                    assert_eq!(unsafe { read_in_place(dst.as_mut_ptr().add(d_off), src.as_ptr().add(so), len) }, 0);
+                    assert_eq!(&dst[d_off..d_off + len], &src[so..so + len], "dispatch len={len}");
+                    assert!(dst[d_off + len..].iter().all(|&b| b == 0xA5));
+                }
+            }
+        }
     }
 }
