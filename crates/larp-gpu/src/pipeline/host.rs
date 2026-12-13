@@ -41,6 +41,8 @@ pub(crate) struct GraphicsState {
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
     described: OnceLock<Box<str>>,
+    /// What of the pipeline key `described` alone decides (`make::KeyTails`).
+    key_tails: super::make::KeyTails,
 }
 
 impl Default for GraphicsState {
@@ -96,6 +98,7 @@ impl Default for GraphicsState {
                 Quality: 0,
             },
             described: OnceLock::new(),
+            key_tails: Default::default(),
         }
     }
 }
@@ -203,6 +206,7 @@ impl GraphicsState {
         // Invalidate before reading or returning early so a caller's failed
         // or partial update can never leave a stale cached description.
         self.described.take();
+        self.key_tails.clear();
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -283,6 +287,10 @@ impl GraphicsState {
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     /// Cached across calls for the current state.
+    pub(crate) fn key_tails(&self) -> &super::make::KeyTails {
+        &self.key_tails
+    }
+
     pub(crate) fn describe(&self) -> &str {
         self.described.get_or_init(|| self.format_description().into_boxed_str())
     }
