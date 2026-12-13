@@ -62,6 +62,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Task-graph join wake (title CPU hook only, no shader or pipeline effect).
     "LARP_JOIN_WAKE",
     "LARP_JOIN_WAKE_MS",
+    // The recording threads' priority (`larp-gpu` `list`): raising them
+    // changes when lists are recorded, never what a pipeline's description
+    // is, so an `=ab` A/B run keeps the manifest.
+    "LARP_OPT_RECORD_PRIORITY",
     // Reaper thread priority only.
     "LARP_REAPER_NORMAL_PRIORITY",
     // Title wait polling only (WaitForSingleObject(Ex) spin window).

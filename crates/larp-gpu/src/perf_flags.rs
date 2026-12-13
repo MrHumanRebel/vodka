@@ -85,6 +85,68 @@ pub(crate) fn heap_coalesce_wide() -> bool {
     })
 }
 
+/// `LARP_OPT_RECORD_PRIORITY` (on by default in this fork, unlike upstream's
+/// opt-in): 1 (unset, `1` or `on`) raises the title's recording threads to
+/// `THREAD_PRIORITY_HIGHEST` (`crate::list`'s `recording_priority`); 2
+/// (`ab`) switches that at every frame-rate line, for a measurement in one
+/// run; 0 (`0` or `off`) leaves them as the title made them.
+///
+/// Windows only, as the docs say: off Windows the setting is not read here
+/// at all and every reader reports 0, so raising the threads and the `ab`
+/// line are silent no-ops.
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+/// Off Windows this is 0 without reading, like [`opt_record_priority`].
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for: `0`/`off` map
+/// to 0, `1`/`on` to 1, `ab` to 2 (case-insensitive, padding ignored);
+/// unset or empty is 1 (this fork's default), and any other spelling warns
+/// and is 1. See [`opt_record_priority`].
+#[cfg(windows)]
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    let Some(value) = value else { return 1 };
+    let word = value.to_string_lossy();
+    match word.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => 0,
+        "" | "1" | "on" => 1,
+        "ab" => 2,
+        other => {
+            tracing::warn!("LARP_OPT_RECORD_PRIORITY={other}: not 0, off, 1, on or ab; using 1");
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

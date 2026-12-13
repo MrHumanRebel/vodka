@@ -16018,6 +16018,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::list::record_priority_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
