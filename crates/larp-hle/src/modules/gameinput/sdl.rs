@@ -51,6 +51,50 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// the title changes it, and ends by itself should this thread stop.
 const RUMBLE_HOLD_MS: u32 = 2000;
 const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+/// Enumerate SDL devices separately from sampling open pads. A disconnected
+/// open pad or joystick/gamepad device notification forces a scan immediately;
+/// periodic enumeration remains a fallback (nominally every 8 ms).
+const PLUG_SCAN: Duration = Duration::from_millis(8);
+
+fn plug_scan_due(
+    last: Option<Instant>,
+    now: Instant,
+    hotplug: bool,
+    disconnected: impl FnOnce() -> bool,
+) -> bool {
+    hotplug
+        || last.is_none_or(|last| now.saturating_duration_since(last) >= PLUG_SCAN)
+        || disconnected()
+}
+
+// SDL_events.h: joystick device notifications, not input samples.
+const SDL_EVENT_JOYSTICK_ADDED: u32 = 0x605;
+const SDL_EVENT_JOYSTICK_REMOVED: u32 = 0x606;
+// Gamepad device notifications also cover mapping changes for an
+// already-connected joystick.
+const SDL_EVENT_GAMEPAD_ADDED: u32 = 0x653;
+const SDL_EVENT_GAMEPAD_REMOVED: u32 = 0x654;
+const SDL_EVENT_GAMEPAD_REMAPPED: u32 = 0x655;
+
+// Keep the event configuration in sync with the ranges inspected by tick.
+// SDL 3.4's group toggles do not cover every input/update event.
+fn configure_device_events(mut set: impl FnMut(u32, bool)) {
+    for event in 0x600..=0x608 {
+        set(event, false);
+    }
+    for event in 0x650..=0x65b {
+        set(event, false);
+    }
+    for event in [
+        SDL_EVENT_JOYSTICK_ADDED,
+        SDL_EVENT_JOYSTICK_REMOVED,
+        SDL_EVENT_GAMEPAD_ADDED,
+        SDL_EVENT_GAMEPAD_REMOVED,
+        SDL_EVENT_GAMEPAD_REMAPPED,
+    ] {
+        set(event, true);
+    }
+}
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -161,6 +205,9 @@ api! {
     free: c"SDL_free" => unsafe extern "C" fn(*mut c_void),
     set_joystick_events_enabled: c"SDL_SetJoystickEventsEnabled" => unsafe extern "C" fn(bool),
     set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
+    set_event_enabled: c"SDL_SetEventEnabled" => unsafe extern "C" fn(u32, bool),
+    has_events: c"SDL_HasEvents" => unsafe extern "C" fn(u32, u32) -> bool,
+    flush_events: c"SDL_FlushEvents" => unsafe extern "C" fn(u32, u32),
     update_gamepads: c"SDL_UpdateGamepads" => unsafe extern "C" fn(),
     get_gamepads: c"SDL_GetGamepads" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
@@ -357,6 +404,8 @@ fn sdl() -> Result<(Api, String), String> {
         // Nothing reads SDL's events here: the state is read from the pads.
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
+        // Sample state directly; keep only device notifications enabled.
+        configure_device_events(|event, enabled| (api.set_event_enabled)(event, enabled));
     }
     // SAFETY: as above.
     let version = unsafe { (api.get_version)() };
@@ -450,6 +499,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// When SDL's devices were last enumerated successfully.
+    last_plug_scan: Option<Instant>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -469,6 +520,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        last_plug_scan: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -487,15 +539,39 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let now = Instant::now();
+        // SAFETY: SDL calls on its thread, with valid event types.
+        let hotplug = unsafe {
+            (self.api.has_events)(SDL_EVENT_JOYSTICK_ADDED, SDL_EVENT_JOYSTICK_REMOVED)
+                || (self.api.has_events)(SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMAPPED)
+        };
+        // SAFETY: the handles belong to this SDL thread and remain open.
+        if plug_scan_due(self.last_plug_scan, now, hotplug, || {
+            self.pads
+                .iter()
+                .flatten()
+                .any(|pad| unsafe { !(self.api.gamepad_connected)(pad.gamepad) })
+        }) {
+            // Drain before enumeration so notifications during the scan remain queued.
+            if hotplug {
+                // SAFETY: only device notifications in SDL's event
+                // queue are flushed; sampled button/axis state is unaffected.
+                unsafe {
+                    (self.api.flush_events)(SDL_EVENT_JOYSTICK_ADDED, SDL_EVENT_JOYSTICK_REMOVED);
+                    (self.api.flush_events)(SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMAPPED);
+                };
+            }
+            // Retry on the next tick if enumeration failed.
+            self.last_plug_scan = if self.plug() { Some(now) } else { None };
+        }
         self.read();
         self.rumble();
     }
 
     /// Closes the pads that went, opens those that came.
-    fn plug(&mut self) {
+    fn plug(&mut self) -> bool {
         let Some(listed) = self.api.gamepads() else {
-            return;
+            return false;
         };
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
@@ -517,7 +593,7 @@ impl Thread<'_> {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
+                return true;
             };
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
@@ -550,6 +626,7 @@ impl Thread<'_> {
                 is_playstation,
             });
         }
+        true
     }
 
     /// The open pads' states into the snapshot.
