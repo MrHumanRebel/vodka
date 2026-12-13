@@ -1053,15 +1053,7 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        // A barrier into unordered access makes a depth texture's colour
-        // twin if it has none yet (`crate::resource::host_side_twin`); out
-        // of it with none, the shaders wrote nothing for the depth texture.
-        let ask = if r.layout[1] == LAYOUT_UNORDERED_ACCESS {
-            crate::resource::host_side_twin
-        } else {
-            crate::resource::host_side
-        };
-        let Some((copy, twin)) = (!resource.is_null()).then(|| ask(resource)).flatten() else {
+        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
             return;
         };

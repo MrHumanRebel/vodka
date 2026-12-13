@@ -385,6 +385,8 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+    /// The census period it was last given a copy in ([`Twin::note_used`]).
+    used: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Twin {
@@ -412,7 +414,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = host_side_twin(this)?;
+    let (_, twin) = hosted(this, true)?;
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -430,7 +432,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = host_side_twin(this)?;
+    let (_, twin) = hosted(this, true)?;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -579,7 +581,33 @@ fn twin_texture(
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
+        used: std::sync::atomic::AtomicU64::new(u64::MAX),
     }))
+}
+
+/// The census period [`Twin::used`] counts in (`crate::mips` `census`).
+static TWIN_PERIOD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Twins given a copy in the current period: count and bytes.
+static TWINS_USED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl Twin {
+    /// A copy into or out of this twin was recorded: counted once a period.
+    pub(crate) fn note_used(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let period = TWIN_PERIOD.load(Relaxed);
+        if self.used.swap(period, Relaxed) != period {
+            TWINS_USED[0].fetch_add(1, Relaxed);
+            TWINS_USED[1].fetch_add(self.colour.bytes, Relaxed);
+        }
+    }
+}
+
+/// The twins given a copy since the last call, count and bytes; starts a
+/// new period.
+pub(crate) fn twins_used_period() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    TWIN_PERIOD.fetch_add(1, Relaxed);
+    [TWINS_USED[0].swap(0, Relaxed), TWINS_USED[1].swap(0, Relaxed)]
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -1196,9 +1224,6 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
-    /// No colour twin could be made for it ([`twin_texture`]): not tried
-    /// again.
-    twin_refused: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1458,42 +1483,6 @@ pub(crate) fn cast_at(
     }
 }
 
-/// A title texture's host copy and, for a depth texture shaders also
-/// write, its colour twin, the twin made now if this is the first ask for
-/// it: what an unordered access view of the texture, an unordered access
-/// barrier on it and a barrier into unordered access ask. Until then the
-/// twin takes no memory; it holds what the shaders write, and what the
-/// depth texture does from the next barrier into unordered access on
-/// (`HostList::twin_in`), as one made with the texture did.
-pub(crate) fn host_side_twin(this: This) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() {
-        return None;
-    }
-    let made = hosted(this, true)?;
-    if made.1.is_some() || !depth_and_unordered(this) {
-        return Some(made);
-    }
-    let r = resource(this);
-    if r.host.twin_refused.load(Relaxed) {
-        return Some(made);
-    }
-    // Made under the lock that makes and evicts host copies, with the
-    // copy's readers let through until the twin is stored.
-    let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(now) = r.host.made.read().unwrap_or_else(|e| e.into_inner()).clone() else { return Some(made) };
-    if now.1.is_some() {
-        return Some(now);
-    }
-    let Some(twin) = twin_texture(&r.desc, &now.0.texture) else {
-        r.host.twin_refused.store(true, Relaxed);
-        return Some(now);
-    };
-    let with: Made = (now.0, Some(twin));
-    *r.host.made.write().unwrap_or_else(|e| e.into_inner()) = Some(with.clone());
-    Some(with)
-}
-
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {
@@ -1619,19 +1608,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    // A depth texture shaders may write gets its colour twin only once
-    // something asks for that: an unordered access view of it or a barrier
-    // into unordered access ([`host_side_twin`]). Measured on a 6 GB card
-    // (Series S): of the 482 targets and depth textures, a twin of the
-    // same shape for most, 329 MiB, most of them shadow maps (256x256 by
-    // 3 and by 6, 512x384, 768x768, 1536x1536 of R16) whose shaders write
-    // only some.
-    let twin = None;
+    let twin = twin_texture(&r.desc, &texture);
     // One line per depth texture with unordered access: its address is
     // the one target dumps and the captured frame's list of commands
     // name.
     if r.desc.flags & 6 == 6 {
-        tracing::debug!(resource = ?this, desc = ?r.desc, "depth textures: one with unordered access made");
+        tracing::debug!(
+            resource = ?this,
+            desc = ?r.desc,
+            twin = twin.is_some(),
+            "depth textures: one with unordered access made"
+        );
     }
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
@@ -2652,7 +2639,6 @@ fn new_resource(
         host: Hosted {
             made: std::sync::RwLock::new(None),
             make_lock: std::sync::Mutex::new(()),
-            twin_refused: std::sync::atomic::AtomicBool::new(false),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
