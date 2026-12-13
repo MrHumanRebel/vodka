@@ -71,6 +71,20 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// `LARP_HEAP_COALESCE_WIDE=1`: wider fed-heap small-write coalescing
+/// (32 KiB small writes, 4 KiB gaps, 16 MiB scratch, 1 MiB spans) and
+/// pruning of buffered writes a direct upload fully covers. Off by default.
+#[inline]
+pub(crate) fn heap_coalesce_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_COALESCE_WIDE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        tracing::info!(on, "perf: wide fed-heap coalescing (LARP_HEAP_COALESCE_WIDE)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
