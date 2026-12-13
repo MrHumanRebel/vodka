@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1334,16 +1333,92 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed)
+        let mut packed = Scratch::take(Slot::Intermediate, request.intermediate_size as usize);
+        let n = inflate(&source, &mut packed.buf)
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        packed.buf.truncate(n);
+        return Ok(SourceBytes::Owned(packed));
     }
     Ok(source)
+}
+
+/// A worker's reusable buffers (larpcity/larp#1544): the source read from
+/// the file, and the zlib stage before BCPack. A request took a zeroed
+/// allocation of each before; its measurement put the allocation of
+/// `vec![0; size]` at 78.70 ms against 2.07 ms reused for the same reads.
+/// Kept up to [`SCRATCH_KEPT`] each; a larger one is let go with its use.
+#[derive(Clone, Copy)]
+enum Slot {
+    Source = 0,
+    Intermediate = 1,
+}
+
+/// The most a worker keeps of one slot's buffer between requests.
+const SCRATCH_KEPT: usize = 16 << 20;
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<[Vec<u8>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// A slot's buffer taken from this thread for one request, `len` bytes
+/// long (zeroed only where it grew), and given back when dropped.
+pub(super) struct Scratch {
+    buf: Vec<u8>,
+    slot: Slot,
+}
+
+impl Scratch {
+    fn take(slot: Slot, len: usize) -> Scratch {
+        let mut buf = SCRATCH
+            .try_with(|s| s.try_borrow_mut().map(|mut s| std::mem::take(&mut s[slot as usize])).unwrap_or_default())
+            .unwrap_or_default();
+        buf.truncate(len);
+        buf.resize(len, 0);
+        Scratch { buf, slot }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() == 0 || buf.capacity() > SCRATCH_KEPT {
+            return;
+        }
+        let slot = self.slot as usize;
+        let _ = SCRATCH.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut()
+                && buf.capacity() >= s[slot].capacity()
+            {
+                s[slot] = buf;
+            }
+        });
+    }
+}
+
+/// A request's source bytes: the title's memory, or a worker's buffer.
+pub(super) enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Owned(Scratch),
+}
+
+impl std::fmt::Debug for SourceBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SourceBytes({} bytes)", self.len())
+    }
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            SourceBytes::Borrowed(b) => b,
+            SourceBytes::Owned(s) => &s.buf,
+        }
+    }
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1496,6 +1571,19 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     if size == 0 {
         return Ok(Vec::new());
     }
+    check_source_range(request)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
+    bytes.resize(size, 0);
+    read_into(request, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// A file request's source range lies inside its file: an error (as the
+/// read would give) past its end.
+fn check_source_range(request: &Request) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let file_len = match state.length {
@@ -1513,26 +1601,27 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
-    bytes.resize(size, 0);
-    read_into(request, &mut bytes)?;
-    Ok(bytes)
+    Ok(())
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    if size > SCRATCH_KEPT {
+        let bytes = read_file_bytes(request)?;
+        return Ok(SourceBytes::Owned(Scratch { buf: bytes, slot: Slot::Source }));
+    }
+    check_source_range(request)?;
+    let mut bytes = Scratch::take(Slot::Source, size);
+    read_into(request, &mut bytes.buf)?;
+    Ok(SourceBytes::Owned(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.

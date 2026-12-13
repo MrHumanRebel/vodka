@@ -2,7 +2,6 @@
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -137,7 +136,7 @@ fn count(hit: bool, size: usize, memory: bool) {
 
 pub(super) enum Entry {
     Decoded(Arc<Vec<u8>>),
-    Replay(Cow<'static, [u8]>),
+    Replay(super::SourceBytes),
 }
 
 impl Entry {
