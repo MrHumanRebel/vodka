@@ -89,11 +89,12 @@ pub(crate) struct HostHeap {
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
+    /// buffers from the whole heap. One bit per slot (larp #888: no mutex
+    /// on the title's descriptor-write threads).
+    buffers: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them, one bit per slot.
+    changed: Box<[std::sync::atomic::AtomicU64]>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -158,6 +159,67 @@ pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
+/// The indices of the set bits of `words`, ascending, from bit `from` on.
+fn set_bits(words: &[std::sync::atomic::AtomicU64], from: u32) -> impl Iterator<Item = u32> + '_ {
+    let first = (from as usize) >> 6;
+    words.iter().enumerate().skip(first).flat_map(move |(i, w)| {
+        let mut bits = w.load(std::sync::atomic::Ordering::Relaxed);
+        if i == first {
+            bits &= !0 << (from & 63);
+        }
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            Some(i as u32 * 64 + bit)
+        })
+    })
+}
+
+/// Takes the pending indices once per word. A mark ordered after a word's
+/// swap stays pending for the next drain, including a new mark of a bit
+/// that this drain just took. As with the old set, repeated marks coalesce.
+fn drain_bits(words: &[std::sync::atomic::AtomicU64]) -> Vec<u32> {
+    let mut slots = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let mut bits = w.swap(0, std::sync::atomic::Ordering::Relaxed);
+        while bits != 0 {
+            slots.push(i as u32 * 64 + bits.trailing_zeros());
+            bits &= bits - 1;
+        }
+    }
+    slots
+}
+
+/// Whether bit `index` of `words` is set (none past their end).
+fn bit_is(words: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+    words
+        .get(index as usize >> 6)
+        .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & 1 << (index & 63) != 0)
+}
+
+/// Sets bit `index` of `words` (none past their end): whether it was set
+/// already. One atomic step: a set and a clear of one bit on two threads
+/// leave what the later of the two did, and a change of another bit of the
+/// word is not lost.
+fn bit_on(words: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+    let bit = 1u64 << (index & 63);
+    words
+        .get(index as usize >> 6)
+        .is_some_and(|w| w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit != 0)
+}
+
+/// Clears bit `index` of `words`: whether it was set. One atomic step, as
+/// [`bit_on`].
+fn bit_off(words: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+    let bit = 1u64 << (index & 63);
+    words
+        .get(index as usize >> 6)
+        .is_some_and(|w| w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed) & bit != 0)
+}
+
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
@@ -532,8 +594,12 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
-            buffers: Mutex::default(),
-            changed: Mutex::default(),
+            buffers: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            changed: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1489,36 +1555,33 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        set_bits(&self.buffers, 0).collect()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        set_bits(&self.buffers, from).take(most).collect()
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.buffers.iter().map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones() as usize).sum()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        drain_bits(&self.changed)
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        bit_is(&self.changed, index)
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1529,9 +1592,9 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        if bit_is(&self.buffers, index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            bit_on(&self.changed, index);
         }
     }
 
@@ -1568,12 +1631,14 @@ impl HostHeap {
         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
             return;
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        // The slot is taken out in one atomic step, whatever a look first
+        // would find: a write with a buffer view on another thread cannot
+        // land between a look and the clear (larp #888).
         let was = if stride.is_some() {
-            buffers.insert(index);
+            bit_on(&self.buffers, index);
             true
         } else {
-            buffers.remove(&index)
+            bit_off(&self.buffers, index)
         };
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
@@ -1584,10 +1649,7 @@ impl HostHeap {
         // larp: 70,149 of 72,800 found the same, 60-180 ms of a
         // frame). A title write on another thread names its slot as before.
         if was && !in_heap_pass() {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            bit_on(&self.changed, index);
         }
     }
 
@@ -2012,7 +2074,7 @@ impl HostHeap {
             if made.get() != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = bit_is(&self.buffers, index);
                     let was = made.get();
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
