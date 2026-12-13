@@ -238,9 +238,17 @@ fn reaper() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
-    // SAFETY: sets the priority of this worker only.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Opt-in: LARP_REAPER_NORMAL_PRIORITY=1 keeps the reaper at normal
+    // priority, so a starved reaper does not push drops inline onto callers.
+    static NORMAL: OnceLock<bool> = OnceLock::new();
+    let normal = *NORMAL.get_or_init(|| {
+        std::env::var("LARP_REAPER_NORMAL_PRIORITY").is_ok_and(|v| v == "1")
+    });
+    if !normal {
+        // SAFETY: sets the priority of this worker only.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
     }
     let mut slice = Vec::with_capacity(SLICE);
     loop {
