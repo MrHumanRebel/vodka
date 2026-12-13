@@ -1,6 +1,11 @@
-//! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
-//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
-//! empty: the title's own bias, the descriptor untouched.
+//! `LARP_MIP_BIAS`: a texture LOD bias added to the samplers the title
+//! makes (`CreateSampler` and `CreateSamplerX`). Unset or empty: `auto`, as
+//! an engine biases its samplers for its upscaler, so the textures of a
+//! scene rendered below the display's size are sampled at the detail of
+//! the display, not of the render size (DLSS Performance at 1080p renders
+//! 960x544: without it every texture shows the mip level of 544 lines).
+//! `off` (or anything unreadable): the title's own bias, the descriptor
+//! untouched.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -74,7 +79,10 @@ pub(crate) fn parse(value: &str) -> Mode {
 /// The mode configured by `LARP_MIP_BIAS` at startup.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| match std::env::var(SWITCH) {
+        Ok(v) if !v.trim().is_empty() => parse(&v),
+        _ => Mode::Auto,
+    })
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`

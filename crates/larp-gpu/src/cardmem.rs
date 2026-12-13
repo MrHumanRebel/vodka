@@ -280,7 +280,7 @@ pub fn ask_texture_auto(on: bool) {
 /// It starts by the card's budget ([`AutoCap::start_for`]: 2048 texels on a
 /// card of under 7 GiB, 4096 under 11, none above). Over the card's target
 /// for [`AUTO_HOT_FRAMES`] frames in a row it halves, down to
-/// [`AUTO_FLOOR`]; it doubles again, up to where it started, after a calm of
+/// [`AUTO_FLOOR`] (a 6 GB card starts there and stays); it doubles again, up to where it started, after a calm of
 /// [`AUTO_CALM_FRAMES`] frames with [`AUTO_ROOM`] under the target. A
 /// raise undone within [`AUTO_BOUNCE_FRAMES`] frames doubles the calm asked
 /// for next, up to [`AUTO_MOST_BOUNCES`] times, so a card at its edge
@@ -298,8 +298,11 @@ pub(crate) struct AutoCap {
     since_raise: u32,
 }
 
-/// The coarsest the automatic cap goes, in texels.
-const AUTO_FLOOR: u32 = 1024;
+/// The coarsest the automatic cap goes, in texels. Measured on a 6 GB card
+/// (RTX 3060 Laptop, Series S, DLSS Performance at 1080p): capped at 1024
+/// the streamed textures took 6 to 22 MiB less of the card than at 2048,
+/// while the largest ~40 textures in view lost a level; not worth it.
+const AUTO_FLOOR: u32 = 2048;
 /// Frames over the target in a row before the cap halves (about 1 s at 30).
 const AUTO_HOT_FRAMES: u32 = 30;
 /// Frames of calm before it doubles again (about 30 s at 30).
@@ -1103,8 +1106,8 @@ mod auto_cap_tests {
         for _ in 0..AUTO_HOT_FRAMES - 1 {
             assert_eq!(a.step(true, false), None);
         }
-        assert_eq!(a.step(true, false), Some(1024));
-        // The floor holds.
+        assert_eq!(a.step(true, false), None);
+        // At the floor already: it holds.
         for _ in 0..AUTO_HOT_FRAMES * 3 {
             assert_eq!(a.step(true, false), None);
         }
@@ -1112,10 +1115,6 @@ mod auto_cap_tests {
         for _ in 0..AUTO_CALM_FRAMES * 2 {
             assert_eq!(a.step(false, false), None);
         }
-        for _ in 0..AUTO_CALM_FRAMES - 1 {
-            assert_eq!(a.step(false, true), None);
-        }
-        assert_eq!(a.step(false, true), Some(2048));
         // Never above where it started.
         for _ in 0..AUTO_CALM_FRAMES * 16 {
             assert_eq!(a.step(false, true), None);
@@ -1124,14 +1123,14 @@ mod auto_cap_tests {
 
     #[test]
     fn a_bounce_lengthens_the_calm_asked_for() {
-        let mut a = AutoCap::new(5 << 30);
+        let mut a = AutoCap::new(8 << 30);
         let lower = |a: &mut AutoCap| (0..AUTO_HOT_FRAMES).filter_map(|_| a.step(true, false)).last();
-        assert_eq!(lower(&mut a), Some(1024));
-        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(2048));
+        assert_eq!(lower(&mut a), Some(2048));
+        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(4096));
         // Lowered again right after the raise: a bounce.
-        assert_eq!(lower(&mut a), Some(1024));
+        assert_eq!(lower(&mut a), Some(2048));
         assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), None);
-        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(2048));
+        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(4096));
     }
 
     #[test]
