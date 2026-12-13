@@ -213,10 +213,15 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 struct Kind {
     class: u8,
     waste: u64,
+    /// Width, height, slices or depth, levels and format, for [`largest_shapes`].
+    shape: Shape,
 }
 
+/// A texture object's width, height, slices or depth, levels, format and class.
+pub(crate) type Shape = (u32, u32, u16, u16, u32, u8);
+
 impl Kind {
-    const NONE: Kind = Kind { class: u8::MAX, waste: 0 };
+    const NONE: Kind = Kind { class: u8::MAX, waste: 0, shape: (0, 0, 0, 0, 0, u8::MAX) };
 
     fn of(desc: &D3D12_RESOURCE_DESC, bytes: u64, small: impl FnOnce() -> u64) -> Kind {
         let flags = desc.Flags.0;
@@ -238,7 +243,8 @@ impl Kind {
         } else {
             0
         };
-        Kind { class, waste }
+        let shape = (desc.Width as u32, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0 as u32, class);
+        Kind { class, waste, shape }
     }
 }
 
@@ -268,10 +274,39 @@ fn census_add(kind: Kind, bytes: u64, sign: bool) {
     };
     at(kind.class as usize, 0, 1);
     at(kind.class as usize, 1, bytes);
+    if kind.class <= 1 {
+        let mut shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+        let shapes = shapes.get_or_insert_with(std::collections::HashMap::new);
+        let e = shapes.entry(kind.shape).or_insert((0, 0));
+        if sign {
+            e.0 += 1;
+            e.1 += bytes;
+        } else {
+            e.0 = e.0.saturating_sub(1);
+            e.1 = e.1.saturating_sub(bytes);
+            if e.0 == 0 {
+                shapes.remove(&kind.shape);
+            }
+        }
+    }
     if kind.waste > 0 {
         at(4, 0, 1);
         at(4, 1, kind.waste);
     }
+}
+
+/// The targets and the textures shaders write, by shape: count and bytes.
+static SHAPES: std::sync::Mutex<Option<std::collections::HashMap<Shape, (u64, u64)>>> = std::sync::Mutex::new(None);
+
+/// The `n` shapes of targets and textures shaders write holding the most
+/// bytes on the card: shape, count, bytes.
+pub(crate) fn largest_shapes(n: usize) -> Vec<(Shape, u64, u64)> {
+    let shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<(Shape, u64, u64)> =
+        shapes.as_ref().map_or_else(Vec::new, |m| m.iter().map(|(k, &(c, b))| (*k, c, b)).collect());
+    v.sort_by_key(|&(_, _, b)| std::cmp::Reverse(b));
+    v.truncate(n);
+    v
 }
 
 /// The texture objects on the card by class ([`TEXTURE_CLASSES`]), count

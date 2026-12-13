@@ -878,6 +878,14 @@ fn census() {
         objects[4][1] >> 20,
         used.saturating_sub(named) >> 20,
     );
+    let shapes = crate::hostmem::largest_shapes(16)
+        .into_iter()
+        .map(|((w, h, d, l, f, c), n, bytes)| {
+            format!("{}{w}x{h}x{d} l{l} f{f} {n} ({} MiB)", if c == 0 { "T " } else { "W " }, bytes >> 20)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!("texture objects, targets (T) and written by shaders (W), largest shapes: {shapes}");
 }
 
 /// Seconds between [`census`] lines.
