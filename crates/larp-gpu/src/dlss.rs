@@ -423,6 +423,10 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
 /// for DLAA, Quality and Balanced.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: the CNN model, defaulted on
+/// pre-Ada NVIDIA GPUs (Turing, Ampere), which emulate FP8 and pay ~2 ms a
+/// frame for the transformer model (larpcity/larp#2546).
+const PRESET_E: u32 = 5;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -728,20 +732,32 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
+/// The default preset when `LARP_DLSS_PRESET` is unset or not a preset:
+/// E on pre-Ada NVIDIA GPUs (no native FP8), else K.
+const fn default_preset(pre_ada_nvidia: bool) -> u32 {
+    if pre_ada_nvidia { PRESET_E } else { PRESET_K }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else
+/// `default`, and whether that default was used.
+fn preset(default: u32) -> (u32, bool) {
+    resolve_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref(), default)
+}
+
+/// [`preset`] on a given value: an explicit preset always wins.
+fn resolve_preset(value: Option<&str>, default: u32) -> (u32, bool) {
+    match value {
+        Some(v) => {
             let v = v.trim();
             match v.parse::<u32>() {
-                Ok(n) => n,
+                Ok(n) => (n, false),
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
+                    [c @ b'A'..=b'O'] => (u32::from(c - b'A') + 1, false),
+                    _ => (default, true),
                 },
             }
         }
-        Err(_) => PRESET_K,
+        None => (default, true),
     }
 }
 
@@ -884,7 +900,9 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let pre_ada_nvidia = host.is_pre_ada_nvidia();
+    let (preset, used_default) = preset(default_preset(pre_ada_nvidia));
+    let auto_pre_ada = used_default && pre_ada_nvidia;
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         allocate,
@@ -898,9 +916,10 @@ pub fn prepare() -> Result<String, String> {
         rr_available,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}{}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if auto_pre_ada { " (default for pre-Ada NVIDIA)" } else { "" },
         if rr_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
@@ -2011,9 +2030,26 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure,
+        Console, DLSS, FSR, OWN, PRESET_E, PRESET_K, QUALITY, XESS, default_preset, feature_request,
+        scaled_size, native_allowed, perf_quality, resolve_preset, resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn the_dlss_preset_defaults_to_e_on_pre_ada_nvidia_and_an_explicit_one_wins() {
+        assert_eq!(default_preset(true), PRESET_E);
+        assert_eq!(default_preset(false), PRESET_K);
+        // Unset, blank or not a preset: the per-adapter default.
+        for value in [None, Some(""), Some("  "), Some("Z"), Some("KL")] {
+            assert_eq!(resolve_preset(value, default_preset(true)), (PRESET_E, true), "{value:?}");
+            assert_eq!(resolve_preset(value, default_preset(false)), (PRESET_K, true), "{value:?}");
+        }
+        // Explicit values win even on pre-Ada NVIDIA.
+        assert_eq!(resolve_preset(Some("K"), default_preset(true)), (PRESET_K, false));
+        assert_eq!(resolve_preset(Some(" m "), default_preset(true)), (13, false));
+        assert_eq!(resolve_preset(Some("E"), default_preset(false)), (PRESET_E, false));
+        assert_eq!(resolve_preset(Some("0"), default_preset(true)), (0, false));
+        assert_eq!(resolve_preset(Some("15"), default_preset(true)), (15, false));
+    }
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
