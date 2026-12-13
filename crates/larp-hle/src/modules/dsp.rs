@@ -179,51 +179,110 @@ pub mod conv {
     /// The first word of a trailing partition that is not response.
     const MARKER: u32 = 0xFFFF_ACE1;
 
-    const FFT_LOG2: u32 = N.trailing_zeros();
     const IFFT_SCALE: f32 = 2.0 / N as f32;
 
+    // The 2048-point real transform runs as a 1024-point complex one over
+    // packed even/odd samples (`z[n] = x[2n] + i x[2n+1]`), then an R2C
+    // unpack to bins 0..1024; the inverse packs (C2R) and runs the same
+    // 1024-point transform. Bin 1024 (Nyquist) is dropped as before.
+    /// Points of the complex transform.
+    const CFFT: usize = BLOCK;
+    const CFFT_HALF: usize = CFFT / 2;
+    const CFFT_LOG2: u32 = CFFT.trailing_zeros();
+    const SWAP_PAIR_COUNT: usize = (CFFT - (1 << (CFFT_LOG2 / 2))) / 2;
+    const _: () = assert!(N.is_power_of_two() && CFFT >= 8 && N / 2 == CFFT);
+
     struct FftPlan {
-        bit_rev: [u16; N],
-        fwd_re: Vec<f32>,
-        fwd_im: Vec<f32>,
-        inv_re: Vec<f32>,
-        inv_im: Vec<f32>,
+        /// 9-bit reversal, for packing the zero-padded input (whose first
+        /// stage is a copy).
+        bit_rev_9: [u16; CFFT_HALF],
+        swap_pairs: [(u16, u16); SWAP_PAIR_COUNT],
+        fwd_re: [f32; CFFT],
+        fwd_im: [f32; CFFT],
+        inv_re: [f32; CFFT],
+        inv_im: [f32; CFFT],
+        r2c_re: [f32; CFFT_HALF],
+        r2c_im: [f32; CFFT_HALF],
     }
 
     static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
 
     fn fft_plan() -> &'static FftPlan {
         FFT_PLAN.get_or_init(|| {
-            let mut bit_rev = [0; N];
-            let shift = u16::BITS - FFT_LOG2;
-            for i in 0..N {
-                bit_rev[i] = (i as u16).reverse_bits() >> shift;
+            let mut bit_rev_9 = [0u16; CFFT_HALF];
+            let shift9 = u16::BITS - (CFFT_LOG2 - 1);
+            for (q, slot) in bit_rev_9.iter_mut().enumerate() {
+                *slot = (q as u16).reverse_bits() >> shift9;
             }
-            let mut fwd_re = Vec::with_capacity(N - 1);
-            let mut fwd_im = Vec::with_capacity(N - 1);
-            let mut inv_re = Vec::with_capacity(N - 1);
-            let mut inv_im = Vec::with_capacity(N - 1);
-            for stage in 0..FFT_LOG2 {
+            let mut swap_pairs = [(0u16, 0u16); SWAP_PAIR_COUNT];
+            let mut pair_idx = 0usize;
+            let shift10 = u16::BITS - CFFT_LOG2;
+            for i in 0..CFFT {
+                let j = ((i as u16).reverse_bits() >> shift10) as usize;
+                if i < j {
+                    swap_pairs[pair_idx] = (i as u16, j as u16);
+                    pair_idx += 1;
+                }
+            }
+            assert_eq!(pair_idx, SWAP_PAIR_COUNT);
+            let (mut fwd_re, mut fwd_im) = ([0.0f32; CFFT], [0.0f32; CFFT]);
+            let (mut inv_re, mut inv_im) = ([0.0f32; CFFT], [0.0f32; CFFT]);
+            for stage in 2..CFFT_LOG2 {
                 let half = 1usize << stage;
                 let len = (half << 1) as f64;
                 for k in 0..half {
                     let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
                     let (sin, cos) = angle.sin_cos();
                     let (c, s) = (cos as f32, sin as f32);
-                    fwd_re.push(c);
-                    fwd_im.push(-s);
-                    inv_re.push(c);
-                    inv_im.push(s);
+                    fwd_re[half + k] = c;
+                    fwd_im[half + k] = -s;
+                    inv_re[half + k] = c;
+                    inv_im[half + k] = s;
                 }
             }
+            let mut r2c_re = [0.0f32; CFFT_HALF];
+            let mut r2c_im = [0.0f32; CFFT_HALF];
+            for k in 0..CFFT_HALF {
+                let angle = std::f64::consts::PI * (k as f64) / (CFFT as f64);
+                let (sin, cos) = angle.sin_cos();
+                r2c_re[k] = (-sin) as f32;
+                r2c_im[k] = (-cos) as f32;
+            }
             FftPlan {
-                bit_rev,
+                bit_rev_9,
+                swap_pairs,
                 fwd_re,
                 fwd_im,
                 inv_re,
                 inv_im,
+                r2c_re,
+                r2c_im,
             }
         })
+    }
+
+    /// Packs `input` (zero-padded to `N`) as `x[2n] + i x[2n+1]` in
+    /// bit-reversed order with the first stage done: its upper half is zero,
+    /// so each stage-0 butterfly is a copy.
+    #[inline]
+    fn pack_zero_padded_input(input: &[f32; BLOCK], re: &mut [f32; CFFT], im: &mut [f32; CFFT], plan: &FftPlan) {
+        for q in 0..CFFT_HALF {
+            let j = plan.bit_rev_9[q] as usize;
+            let even = input[2 * j];
+            let odd = input[2 * j + 1];
+            re[2 * q] = even;
+            re[2 * q + 1] = even;
+            im[2 * q] = odd;
+            im[2 * q + 1] = odd;
+        }
+    }
+
+    #[inline]
+    fn bit_reverse_swap(re: &mut [f32; CFFT], im: &mut [f32; CFFT], plan: &FftPlan) {
+        for &(i, j) in &plan.swap_pairs {
+            re.swap(i as usize, j as usize);
+            im.swap(i as usize, j as usize);
+        }
     }
 
     #[inline(always)]
@@ -261,56 +320,102 @@ pub mod conv {
         }
     }
 
-    /// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
-    /// both forward and inverse) so butterfly stages auto-vectorize cleanly.
-    fn fft(re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
-        let plan = fft_plan();
-        for i in 0..N {
-            let j = plan.bit_rev[i] as usize;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
+    /// In-place radix-2 DIT 1024-point FFT over split real/imaginary arrays
+    /// already in bit-reversed order (unnormalized both ways) so butterfly
+    /// stages auto-vectorize cleanly.
+    fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(re: &mut [f32; CFFT], im: &mut [f32; CFFT], plan: &FftPlan) {
+        // Stage 0 (half = 1): twiddle is (1.0, 0.0).
+        if !SKIP_STAGE0 {
+            for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+                let (ar, br) = (rc[0], rc[1]);
+                let (ai, bi) = (ic[0], ic[1]);
+                rc[0] = ar + br;
+                rc[1] = ar - br;
+                ic[0] = ai + bi;
+                ic[1] = ai - bi;
             }
         }
-        let (tw_re, tw_im) = if inverse {
-            (plan.inv_re.as_slice(), plan.inv_im.as_slice())
-        } else {
-            (plan.fwd_re.as_slice(), plan.fwd_im.as_slice())
-        };
-        // Stage 0 (half = 1): twiddle is (1.0, 0.0).
-        for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
-            let (ar, br) = (rc[0], rc[1]);
-            let (ai, bi) = (ic[0], ic[1]);
-            rc[0] = ar + br;
-            rc[1] = ar - br;
-            ic[0] = ai + bi;
-            ic[1] = ai - bi;
-        }
-        // Stage 1 (half = 2): two butterflies per 4-element block.
-        let (c0r, c0i, c1r, c1i) = (tw_re[1], tw_im[1], tw_re[2], tw_im[2]);
+        // Stage 1 (half = 2): twiddles 1 and -i (forward) or i (inverse).
         for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
-            let (t0r, t0i) = (rc[2] * c0r - ic[2] * c0i, rc[2] * c0i + ic[2] * c0r);
-            let (t1r, t1i) = (rc[3] * c1r - ic[3] * c1i, rc[3] * c1i + ic[3] * c1r);
-            let (a0r, a0i, a1r, a1i) = (rc[0], ic[0], rc[1], ic[1]);
-            rc[0] = a0r + t0r;
-            ic[0] = a0i + t0i;
-            rc[2] = a0r - t0r;
-            ic[2] = a0i - t0i;
-            rc[1] = a1r + t1r;
-            ic[1] = a1i + t1i;
-            rc[3] = a1r - t1r;
-            ic[3] = a1i - t1i;
+            let (u0r, u0i) = (rc[0], ic[0]);
+            let (t0r, t0i) = (rc[2], ic[2]);
+            rc[0] = u0r + t0r;
+            ic[0] = u0i + t0i;
+            rc[2] = u0r - t0r;
+            ic[2] = u0i - t0i;
+            let (u1r, u1i) = (rc[1], ic[1]);
+            let (v1r, v1i) = (rc[3], ic[3]);
+            let (t1r, t1i) = if INVERSE { (-v1i, v1r) } else { (v1i, -v1r) };
+            rc[1] = u1r + t1r;
+            ic[1] = u1i + t1i;
+            rc[3] = u1r - t1r;
+            ic[3] = u1i - t1i;
         }
-        for stage in 2..FFT_LOG2 {
+        let (tw_re, tw_im) = if INVERSE {
+            (&plan.inv_re, &plan.inv_im)
+        } else {
+            (&plan.fwd_re, &plan.fwd_im)
+        };
+        for stage in 2..CFFT_LOG2 {
             let half = 1usize << stage;
             let step = half << 1;
-            let wr = &tw_re[(half - 1)..(half - 1 + half)];
-            let wi = &tw_im[(half - 1)..(half - 1 + half)];
+            let wr = &tw_re[half..step];
+            let wi = &tw_im[half..step];
             for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
                 let (are, bre) = rc.split_at_mut(half);
                 let (aim, bim) = ic.split_at_mut(half);
                 fft_butterfly_block(are, aim, bre, bim, wr, wi);
             }
+        }
+    }
+
+    /// The packed transform to the real input's bins 0..1024 (`dst`, one
+    /// `BLOCK` of re and im); bin 0's imaginary part (Nyquist) is dropped.
+    fn r2c_unpack(src_re: &[f32; CFFT], src_im: &[f32; CFFT], dst_re: &mut [f32], dst_im: &mut [f32], plan: &FftPlan) {
+        let (dst_re, dst_im) = (&mut dst_re[..CFFT], &mut dst_im[..CFFT]);
+        dst_re[0] = src_re[0] + src_im[0];
+        dst_im[0] = 0.0;
+        dst_re[CFFT_HALF] = src_re[CFFT_HALF];
+        dst_im[CFFT_HALF] = -src_im[CFFT_HALF];
+        for k in 1..CFFT_HALF {
+            let nk = CFFT - k;
+            let (ar, ai) = (src_re[k], src_im[k]);
+            let (br, bi) = (src_re[nk], src_im[nk]);
+            let er = 0.5 * (ar + br);
+            let ei = 0.5 * (ai - bi);
+            let dr = 0.5 * (ar - br);
+            let di = 0.5 * (ai + bi);
+            let (tr, ti) = (plan.r2c_re[k], plan.r2c_im[k]);
+            let pr = tr * dr - ti * di;
+            let pi = tr * di + ti * dr;
+            dst_re[k] = er + pr;
+            dst_im[k] = ei + pi;
+            dst_re[nk] = er - pr;
+            dst_im[nk] = pi - ei;
+        }
+    }
+
+    /// Bins 0..1024 (Nyquist zero) packed in place for the inverse 1024-point
+    /// transform; scaled so the result matches the full 2048-point inverse.
+    fn c2r_pack(re: &mut [f32; CFFT], im: &mut [f32; CFFT], plan: &FftPlan) {
+        im[0] = re[0];
+        re[CFFT_HALF] *= 2.0;
+        im[CFFT_HALF] *= -2.0;
+        for k in 1..CFFT_HALF {
+            let nk = CFFT - k;
+            let (ar, ai) = (re[k], im[k]);
+            let (br, bi) = (re[nk], im[nk]);
+            let er = ar + br;
+            let ei = ai - bi;
+            let dr = ar - br;
+            let di = ai + bi;
+            let (tr, ti) = (plan.r2c_re[k], plan.r2c_im[k]);
+            let pr = tr * dr + ti * di;
+            let pi = tr * di - ti * dr;
+            re[k] = er + pr;
+            im[k] = ei + pi;
+            re[nk] = er - pr;
+            im[nk] = pi - ei;
         }
     }
 
@@ -387,8 +492,8 @@ pub mod conv {
         ring_re: Vec<f32>,
         ring_im: Vec<f32>,
         ring_head: usize,
-        fft_re: Box<[f32; N]>,
-        fft_im: Box<[f32; N]>,
+        fft_re: Box<[f32; CFFT]>,
+        fft_im: Box<[f32; CFFT]>,
     }
 
     impl Convolver {
@@ -417,22 +522,25 @@ pub mod conv {
                 ring_re: vec![0.0; num_partitions * BLOCK],
                 ring_im: vec![0.0; num_partitions * BLOCK],
                 ring_head: 0,
-                fft_re: Box::new([0.0; N]),
-                fft_im: Box::new([0.0; N]),
+                fft_re: Box::new([0.0; CFFT]),
+                fft_im: Box::new([0.0; CFFT]),
             })
         }
 
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
-            self.fft_re[..BLOCK].copy_from_slice(&input[..BLOCK]);
-            self.fft_re[BLOCK..].fill(0.0);
-            self.fft_im.fill(0.0);
-
-            fft(&mut self.fft_re, &mut self.fft_im, false);
+            let plan = fft_plan();
+            pack_zero_padded_input(input, &mut self.fft_re, &mut self.fft_im, plan);
+            fft1024::<false, true>(&mut self.fft_re, &mut self.fft_im, plan);
 
             let head = self.ring_head;
             let head_offset = head * BLOCK;
-            self.ring_re[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_re[..BLOCK]);
-            self.ring_im[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_im[..BLOCK]);
+            r2c_unpack(
+                &self.fft_re,
+                &self.fft_im,
+                &mut self.ring_re[head_offset..head_offset + BLOCK],
+                &mut self.ring_im[head_offset..head_offset + BLOCK],
+                plan,
+            );
 
             let split = head_offset + BLOCK;
             let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
@@ -473,24 +581,20 @@ pub mod conv {
                 head + 1
             };
 
-            self.fft_re[BLOCK] = 0.0;
-            self.fft_im[BLOCK] = 0.0;
-            for b in 1..BLOCK {
-                self.fft_re[N - b] = self.fft_re[b];
-                self.fft_im[N - b] = -self.fft_im[b];
-            }
+            c2r_pack(&mut self.fft_re, &mut self.fft_im, plan);
+            bit_reverse_swap(&mut self.fft_re, &mut self.fft_im, plan);
+            fft1024::<true, false>(&mut self.fft_re, &mut self.fft_im, plan);
 
-            fft(&mut self.fft_re, &mut self.fft_im, true);
-
+            // The second half of the 2048 samples (overlap-save), packed
+            // even/odd in the upper half of the complex result.
             let gain_start = gains[0];
             let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
-            for (i, (dst, &re)) in output[..BLOCK]
-                .iter_mut()
-                .zip(&self.fft_re[BLOCK..N])
-                .enumerate()
-            {
-                let gain = gain_start + gain_step * (i as f32);
-                *dst = re * IFFT_SCALE * gain;
+            for (j, out) in output[..BLOCK].chunks_exact_mut(2).enumerate() {
+                let i0 = 2 * j;
+                let g0 = gain_start + gain_step * (i0 as f32);
+                let g1 = gain_start + gain_step * ((i0 + 1) as f32);
+                out[0] = self.fft_re[CFFT_HALF + j] * IFFT_SCALE * g0;
+                out[1] = self.fft_im[CFFT_HALF + j] * IFFT_SCALE * g1;
             }
         }
     }
