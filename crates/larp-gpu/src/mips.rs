@@ -859,6 +859,25 @@ fn census() {
         CAPPED[0].load(Relaxed),
         CAPPED[1].load(Relaxed),
     );
+    // The texture objects (not streamed) by class, and what the card holds
+    // that no pool names (the driver's, DLSS's, the swap chain's, pipeline
+    // code): where the rest of the card's memory goes.
+    let objects = crate::hostmem::texture_census();
+    let classes = crate::hostmem::TEXTURE_CLASSES
+        .iter()
+        .zip(&objects)
+        .map(|(name, [n, bytes])| format!("{name} {n} ({} MiB)", bytes >> 20))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let account = crate::hostmem::now();
+    let named = account.total(crate::hostmem::Place::Card);
+    let used = crate::cardmem::figures().map_or(0, |f| f.used);
+    tracing::info!(
+        "texture objects on the card: {classes}; small ones in heaps of their own: {} (about {} MiB a shared heap would save); named by no pool: {} MiB",
+        objects[4][0],
+        objects[4][1] >> 20,
+        used.saturating_sub(named) >> 20,
+    );
 }
 
 /// Seconds between [`census`] lines.

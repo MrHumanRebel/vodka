@@ -184,14 +184,101 @@ fn sub(pool: usize, place: usize, bytes: u64) {
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
+    let mut kind = Kind::NONE;
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(64 << 10)
     } else {
         let Some(host) = crate::host::host() else { return };
         // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes };
+        if pool == Pool::Textures && place_of(heap) == Place::Card {
+            kind = Kind::of(&desc, bytes, || {
+                let mut small = desc;
+                small.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+                // SAFETY: as above; a size the host refuses comes back as
+                // `u64::MAX` and is not counted as small.
+                unsafe { host.device.GetResourceAllocationInfo(0, &[small]).SizeInBytes }
+            });
+        }
+        bytes
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag_as(resource, pool, place_of(heap), bytes, kind);
+}
+
+/// What a texture object on the card is, for [`texture_census`]: its class
+/// ([`TEXTURE_CLASSES`]) and the bytes its own heap takes past what it would
+/// in a heap shared with others at the small placement alignment (64 KiB
+/// for any committed texture, 4 KiB for a small one placed).
+#[derive(Clone, Copy)]
+struct Kind {
+    class: u8,
+    waste: u64,
+}
+
+impl Kind {
+    const NONE: Kind = Kind { class: u8::MAX, waste: 0 };
+
+    fn of(desc: &D3D12_RESOURCE_DESC, bytes: u64, small: impl FnOnce() -> u64) -> Kind {
+        let flags = desc.Flags.0;
+        let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
+        let class = if flags & target != 0 {
+            0
+        } else if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+            1
+        } else if block_compressed(desc.Format.0 as u32) {
+            2
+        } else {
+            3
+        };
+        // Only a texture of no target, no depth and one sample can be
+        // placed at the small alignment.
+        let waste = if class >= 1 && desc.SampleDesc.Count <= 1 && bytes <= 64 << 10 {
+            let s = small();
+            if s < bytes { bytes - s } else { 0 }
+        } else {
+            0
+        };
+        Kind { class, waste }
+    }
+}
+
+/// BC1 to BC5 (70 to 84) and BC6H, BC7 (94 to 99), their typeless and
+/// sRGB forms.
+fn block_compressed(format: u32) -> bool {
+    (70..=84).contains(&format) || (94..=99).contains(&format)
+}
+
+/// The texture objects' classes, in [`texture_census`]'s order.
+pub(crate) const TEXTURE_CLASSES: [&str; 4] =
+    ["targets and depth", "written by shaders", "read only, block compressed", "read only, not compressed"];
+/// Texture objects on the card by class: count and bytes; and the small
+/// ones' count and the bytes their own heaps take past a shared heap's.
+static CENSUS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+fn census_add(kind: Kind, bytes: u64, sign: bool) {
+    if kind.class == u8::MAX {
+        return;
+    }
+    let at = |i: usize, j: usize, v: u64| {
+        if sign {
+            CENSUS[i][j].fetch_add(v, Ordering::Relaxed);
+        } else {
+            CENSUS[i][j].fetch_sub(v, Ordering::Relaxed);
+        }
+    };
+    at(kind.class as usize, 0, 1);
+    at(kind.class as usize, 1, bytes);
+    if kind.waste > 0 {
+        at(4, 0, 1);
+        at(4, 1, kind.waste);
+    }
+}
+
+/// The texture objects on the card by class ([`TEXTURE_CLASSES`]), count
+/// and bytes, and last the small ones placed apart: count and the bytes
+/// a shared heap would save.
+pub(crate) fn texture_census() -> [[u64; 2]; 5] {
+    CENSUS.each_ref().map(|c| c.each_ref().map(|v| v.load(Ordering::Relaxed)))
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -228,12 +315,17 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    tag_as(object, pool, place, bytes, Kind::NONE);
+}
+
+fn tag_as(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, kind: Kind) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, kind }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    census_add(kind, bytes, true);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -254,6 +346,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    kind: Kind,
 }
 
 #[repr(C)]
@@ -297,6 +390,7 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            census_add(tag.kind, tag.bytes, false);
         }
         left
     }
