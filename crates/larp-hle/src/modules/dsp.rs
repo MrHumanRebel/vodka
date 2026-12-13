@@ -314,6 +314,72 @@ pub mod conv {
         }
     }
 
+    /// Scalar complex multiply-accumulate: `acc += x * h` over `BLOCK` bins.
+    #[inline]
+    fn cmac_scalar(acc_re: &mut [f32], acc_im: &mut [f32], xr: &[f32], xi: &[f32], ir: &[f32], ii: &[f32]) {
+        for b in 0..BLOCK {
+            let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir[b], ii[b]);
+            acc_re[b] += xr * ir_v - xi * ii_v;
+            acc_im[b] += xr * ii_v + xi * ir_v;
+        }
+    }
+
+    /// AVX2 and FMA are present (detected once).
+    #[cfg(target_arch = "x86_64")]
+    fn has_avx2_fma() -> bool {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+    }
+
+    /// [`cmac_scalar`] with AVX2+FMA, 16 bins per iteration (unaligned
+    /// loads: the rings and partitions are plain `Vec<f32>`).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn cmac_avx2(acc_re: &mut [f32], acc_im: &mut [f32], xr: &[f32], xi: &[f32], ir: &[f32], ii: &[f32]) {
+        use std::arch::x86_64::*;
+        const _: () = assert!(BLOCK.is_multiple_of(16));
+        let (acc_re, acc_im) = (&mut acc_re[..BLOCK], &mut acc_im[..BLOCK]);
+        let (xr, xi, ir, ii) = (&xr[..BLOCK], &xi[..BLOCK], &ir[..BLOCK], &ii[..BLOCK]);
+        let (dre, dim) = (acc_re.as_mut_ptr(), acc_im.as_mut_ptr());
+        let (xre, xim, hre, him) = (xr.as_ptr(), xi.as_ptr(), ir.as_ptr(), ii.as_ptr());
+        let mut i = 0usize;
+        // SAFETY: every slice was cut to `BLOCK` floats (a multiple of 16),
+        // so every unaligned 8-float load/store is in bounds.
+        unsafe {
+            while i < BLOCK {
+                let mut ar0 = _mm256_loadu_ps(dre.add(i));
+                let mut ai0 = _mm256_loadu_ps(dim.add(i));
+                let xr0 = _mm256_loadu_ps(xre.add(i));
+                let xi0 = _mm256_loadu_ps(xim.add(i));
+                let hr0 = _mm256_loadu_ps(hre.add(i));
+                let hi0 = _mm256_loadu_ps(him.add(i));
+
+                let mut ar1 = _mm256_loadu_ps(dre.add(i + 8));
+                let mut ai1 = _mm256_loadu_ps(dim.add(i + 8));
+                let xr1 = _mm256_loadu_ps(xre.add(i + 8));
+                let xi1 = _mm256_loadu_ps(xim.add(i + 8));
+                let hr1 = _mm256_loadu_ps(hre.add(i + 8));
+                let hi1 = _mm256_loadu_ps(him.add(i + 8));
+
+                ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+                ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+                ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+                ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+                ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+                _mm256_storeu_ps(dre.add(i), ar0);
+                _mm256_storeu_ps(dim.add(i), ai0);
+                _mm256_storeu_ps(dre.add(i + 8), ar1);
+                _mm256_storeu_ps(dim.add(i + 8), ai1);
+                i += 16;
+            }
+        }
+    }
+
     pub struct Convolver {
         ir_re: Vec<f32>,
         ir_im: Vec<f32>,
@@ -378,6 +444,8 @@ pub mod conv {
             let acc_im = &mut self.fft_im[..BLOCK];
             acc_re.fill(0.0);
             acc_im.fill(0.0);
+            #[cfg(target_arch = "x86_64")]
+            let avx2 = has_avx2_fma();
             for (rr, ri, ir, ii) in [
                 (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
                 (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
@@ -389,11 +457,13 @@ pub mod conv {
                     .zip(ir.chunks_exact(BLOCK))
                     .zip(ii.chunks_exact(BLOCK))
                 {
-                    for b in 0..BLOCK {
-                        let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                        acc_re[b] += xr * ir_v - xi * ii_v;
-                        acc_im[b] += xr * ii_v + xi * ir_v;
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 {
+                        // SAFETY: AVX2 and FMA were detected at run time.
+                        unsafe { cmac_avx2(acc_re, acc_im, xr, xi, ir_p, ii_p) };
+                        continue;
                     }
+                    cmac_scalar(acc_re, acc_im, xr, xi, ir_p, ii_p);
                 }
             }
 
