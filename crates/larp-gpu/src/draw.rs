@@ -364,6 +364,52 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// Bytes of one [`TableSlab`] chunk.
+const TABLE_SLAB_BYTES: usize = 4 << 10;
+
+/// Bump allocator over one `scratch_words` chunk of a list, for small table
+/// lists: the chunk, its byte offset and CPU address, the bytes taken, and
+/// the chunk's raw view. Valid only for `list_id` (the list's number since
+/// its last reset) and `heap_key`.
+#[derive(Default)]
+struct TableSlab {
+    list_id: u64,
+    heap_key: usize,
+    chunk: usize,
+    base_offset: u64,
+    base_ptr: Option<std::ptr::NonNull<u8>>,
+    used: usize,
+    cap: usize,
+    view: u32,
+}
+
+// SAFETY: the pointer is into upload memory the list holds until its reset;
+// only used by the `State` that owns the slab.
+unsafe impl Send for TableSlab {}
+
+impl TableSlab {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn alloc(&mut self, list_id: u64, heap_key: usize, bytes: usize) -> Option<(usize, u64, *mut u32)> {
+        if bytes == 0 || bytes & 3 != 0 || self.list_id != list_id || self.heap_key != heap_key || self.chunk == 0 {
+            return None;
+        }
+        let base = self.base_ptr?;
+        let next = self.used.checked_add(bytes)?;
+        if next > self.cap {
+            return None;
+        }
+        let at = self.used;
+        self.used = next;
+        // SAFETY: `at + bytes <= cap`, within the chunk's mapped range.
+        let ptr = unsafe { base.as_ptr().add(at) }.cast::<u32>();
+        Some((self.chunk, self.base_offset + at as u64, ptr))
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -511,6 +557,9 @@ pub(crate) struct State {
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
+    /// Bump slab over one 4 KiB `scratch_words` chunk for small table
+    /// lists ([`State::place`]): skips the `HostList` scratch lock per list.
+    table_slab: TableSlab,
     /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`:
     /// `(title_heap_ptr, staged_here)`.
     last_staged_heap: (usize, bool),
@@ -1148,6 +1197,7 @@ impl State {
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.last_list_view = (0, 0, 0);
+        self.table_slab.clear();
         self.tables_gone = true;
     }
 }
@@ -3090,6 +3140,7 @@ impl State {
             own_cache_list,
             own_table_cache,
             last_list_view,
+            table_slab,
             last_staged_heap,
             last_sig,
             tables_gone,
@@ -3177,6 +3228,7 @@ impl State {
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
+        table_slab.clear();
         *last_staged_heap = (0, false);
         *last_sig = (0, 0, None);
         *tables_gone = false;
@@ -3727,6 +3779,7 @@ impl State {
     /// Empty trailing lists and compute-only segments pay zero graphics state
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.table_slab.clear();
         self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
@@ -6746,7 +6799,14 @@ impl State {
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = if all_in_target && target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
+        let view = if all_in_target
+            && target != 0
+            && self.table_slab.chunk == target
+            && self.table_slab.heap_key == heap_key
+            && self.table_slab.list_id == list.id()
+        {
+            self.table_slab.view
+        } else if all_in_target && target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
             self.last_list_view.2
         } else {
             match self.list_views.get(&(heap_key, target)) {
@@ -7264,20 +7324,45 @@ impl State {
     ) -> Option<(usize, u64, *mut u32)> {
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_words`.)
-        let Some((buffer, offset, _, to)) = list.scratch_words(n) else {
+        let bytes = n.checked_mul(4)?;
+        let list_id = list.id();
+        if let Some(hit) = self.table_slab.alloc(list_id, heap_key, bytes) {
+            return Some(hit);
+        }
+        self.table_slab.clear();
+        // Small lists take a whole 4 KiB chunk and bump within it; larger
+        // ones bypass the slab.
+        let slabbed = bytes > 0 && bytes <= TABLE_SLAB_BYTES;
+        let alloc_bytes = if slabbed { TABLE_SLAB_BYTES } else { bytes };
+        let Some((buffer, offset, _, to)) = list.scratch_words(alloc_bytes / 4) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !(self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk)
-            && !self.list_views.contains_key(&(heap_key, chunk))
-        {
+        let view = if self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk {
+            self.last_list_view.2
+        } else if let Some(&view) = self.list_views.get(&(heap_key, chunk)) {
+            view
+        } else {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
             self.last_list_view = (heap_key, chunk, view);
+            view
+        };
+        if slabbed {
+            self.table_slab = TableSlab {
+                list_id,
+                heap_key,
+                chunk,
+                base_offset: offset,
+                base_ptr: std::ptr::NonNull::new(to),
+                used: bytes,
+                cap: alloc_bytes,
+                view,
+            };
         }
         Some((chunk, offset, to.cast()))
     }
