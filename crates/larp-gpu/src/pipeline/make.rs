@@ -1217,6 +1217,8 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
+    // A worker making it may wait in the compile gate: it passes it by now.
+    super::blobs::wake_compile_gate();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
         match episode.as_mut() {
@@ -1856,8 +1858,14 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
-        // disk are passed over undescribed (`Pending::make`).
-        super::manifest::load();
+        // disk are passed over undescribed (`Pending::make`). The manifest
+        // (which hashes the executable) loads while the blob folder's index
+        // is scanned (larpcity/larp#2843).
+        std::thread::scope(|s| {
+            let index = s.spawn(super::blobs::prime_on_disk_index);
+            super::manifest::load();
+            let _ = index.join();
+        });
         let list = super::created::list();
         let mut containers = super::created::containers();
         let with_variant = super::created::quads();
@@ -1870,7 +1878,7 @@ fn listed() {
                 .filter_map(|listed| Some(listed.graphics()?.target_set()))
                 .collect()
         };
-        let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+        let [mut queued, mut fast_skipped, mut variants, mut without_shader, mut drawn_marked] = [0u64; 5];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1889,8 +1897,12 @@ fn listed() {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             }
-            queue(&p);
-            queued += 1;
+            if try_fast_skip_listed(&p) {
+                fast_skipped += 1;
+            } else {
+                queue(&p);
+                queued += 1;
+            }
             if variant {
                 let q = shared(Pending::quad_of(&p));
                 if drawn_keys.contains(q.key()) {
@@ -1904,6 +1916,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            fast_skipped,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
             their_target_sets = target_sets.len(),
@@ -1918,6 +1931,59 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
+}
+
+/// Non-resident warm-manifest pipelines passed over during the hold without
+/// entering `QUEUE` ([`try_fast_skip_listed`]).
+static FAST_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Marks an unqueued, unasked pipeline as already warmed from its blob on
+/// disk without routing it through `QUEUE` or waking a worker. Under `QUEUE`
+/// against a concurrent ask or queueing.
+fn try_mark_warmed_unasked(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.world.load(Ordering::Relaxed)
+        || p.made.get().is_some()
+        || p.warmed.load(Ordering::Relaxed)
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    p.warmed.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Adapted from larpcity/larp#2843. During the hold, with the warm manifest
+/// on (`Mode::On`), a non-resident graphics pipeline whose blob the manifest
+/// names and is on disk is passed over here, as a worker would
+/// (`Warm::Skip`), instead of being queued only for a worker to release it.
+fn try_fast_skip_listed(p: &Pending) -> bool {
+    if !HOLD.load(Ordering::Relaxed)
+        || super::manifest::mode() != super::manifest::Mode::On
+        || p.computes()
+        || p.base.is_some()
+        || p.should_preload_keep()
+        || p.world.load(Ordering::Relaxed)
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.warmed.load(Ordering::Relaxed)
+        || p.made.get().is_some()
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || p.shaders.is_empty()
+        || super::skipped_shader(&p.shaders).is_some()
+    {
+        return false;
+    }
+    if !super::manifest::expected(&p.key).is_some_and(|name| super::blobs::on_disk(&name)) {
+        return false;
+    }
+    if !try_mark_warmed_unasked(p) {
+        return false;
+    }
+    FAST_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+    super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Whether [`listed`] has queued all it had.
@@ -2034,6 +2100,7 @@ fn progress() {
                     sync_driver_compiler_priority(false);
                     tracing::info!(
                         made,
+                        fast_skipped = FAST_SKIPPED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
@@ -2577,8 +2644,18 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// Startup menu-hold burst worker count: up to 100% of logical processors
 /// (capped at 24 and by RAM) while the title waits at its menu; extra workers
 /// past `steady` exit once the hold ends (`larpcity/larp`).
+/// From larpcity/larp#2843: on machines reporting more than 12 GiB, the
+/// hold uses every logical processor; cold driver compiles are bounded
+/// separately to [`memory_cap`] (`super::blobs::set_compile_limit`), so
+/// cached blob loads and translations use all of them. On low-RAM or
+/// unknown-RAM hosts the `memory_cap` worker limit stays.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    let target = if ram_gib.is_none_or(|gb| gb <= 12) {
+        logical.clamp(2, 24).min(memory_cap(ram_gib))
+    } else {
+        logical.clamp(2, 24)
+    };
+    target.max(default_workers_for(logical, ram_gib))
 }
 
 // AMD's driver compiler can crash with more than eight jobs in flight
@@ -2629,13 +2706,17 @@ fn worker_count() -> (usize, usize) {
         None => None,
     };
     let limits = worker_limits(logical, ram_gib, asked, larp_shader::emit::host_is_amd());
+    // Cold driver compiles are bounded by memory, not the workers
+    // (`super::blobs::set_compile_limit`).
+    let compile_limit = asked.unwrap_or_else(|| memory_cap(ram_gib));
+    super::blobs::set_compile_limit(compile_limit);
     let avail_phys = memory_status().map(|m| m.ull_avail_phys);
     let (steady, while_held) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
     let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
         .map_or(steady, |n| n.clamp(1, while_held.max(1)));
     tracing::info!(
-        workers, while_held, logical, ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
+        workers, while_held, compile_limit, logical, ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
     (workers, while_held)
@@ -2971,7 +3052,14 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
-                        worker_makes(&p, asked, |p| p.make(prebind_on_worker));
+                        // Its cold driver compiles wait for a permit of the
+                        // compile gate unless a draw asked for it
+                        // (`super::blobs::with_compile_gate`).
+                        let asked_for = Arc::clone(&p);
+                        super::blobs::with_compile_gate(
+                            move || asked_for.asked.load(Ordering::Relaxed) != u64::MAX,
+                            || worker_makes(&p, asked, |p| p.make(prebind_on_worker)),
+                        );
                     }
                 });
             if let Err(e) = spawned {
@@ -3363,10 +3451,10 @@ mod tests {
     fn worker_counts_scale_with_cpu_and_ram() {
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
         assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
+        assert_eq!(hold_workers_for(16, Some(15)), 16);
         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
         assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
+        assert_eq!(hold_workers_for(12, Some(31)), 12);
         // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
         assert_eq!(default_workers_for(16, Some(63)), 12);
         assert_eq!(hold_workers_for(16, Some(63)), 16);

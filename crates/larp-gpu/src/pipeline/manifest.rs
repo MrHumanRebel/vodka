@@ -42,7 +42,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::Strips;
 
@@ -237,7 +237,7 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    state: Mutex<State>,
+    state: RwLock<State>,
 }
 
 struct State {
@@ -250,8 +250,14 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+fn state(loaded: &Loaded) -> std::sync::RwLockWriteGuard<'_, State> {
+    loaded.state.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`state`] for reading: the workers' lookups ([`expected`]) do not
+/// serialize on one another (larpcity/larp#2843).
+fn state_read(loaded: &Loaded) -> std::sync::RwLockReadGuard<'_, State> {
+    loaded.state.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -285,7 +291,7 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path, identity, state: RwLock::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -322,14 +328,14 @@ pub(crate) fn waiting() -> bool {
 
 /// [`waiting`] for a loaded manifest (a test's, without the process-wide one).
 fn waiting_of(loaded: &Loaded) -> bool {
-    state(loaded).dirty
+    state_read(loaded).dirty
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let name = *state_read(loaded).entries.get(&key)?;
     Some(to_hex(&name))
 }
 
@@ -885,7 +891,7 @@ mod tests {
             mode: Mode::On,
             path: PathBuf::new(),
             identity: [0; IDENTITY],
-            state: Mutex::new(State { entries: Entries::new(), dirty: false }),
+            state: RwLock::new(State { entries: Entries::new(), dirty: false }),
         };
         assert!(!waiting_of(&loaded));
         let key = "0123456789abcdef0123456789abcdef";

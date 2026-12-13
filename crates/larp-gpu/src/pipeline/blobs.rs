@@ -426,6 +426,112 @@ impl DiskIndex {
 
 static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
 
+/// Scans the blob folder into [`DISK_INDEX`] now (`make::listed`, in
+/// parallel with the warm manifest's load) so the listed pipelines' checks
+/// find it built.
+pub(crate) fn prime_on_disk_index() {
+    if let Some(dir) = entries() {
+        disk_index(dir);
+    }
+}
+
+// Adapted from larpcity/larp#2843: bound concurrent cold driver compiles,
+// not workers.
+
+/// Bounds concurrent background cold D3D12 driver compiles (`create` without
+/// a cached blob), each of which can allocate ~400-600 MB working set inside
+/// the driver. Cached blob loads, shader translations, and disk I/O do not
+/// take a permit, so startup workers can use all logical CPUs on 16-24 GiB
+/// machines. Title threads and pipelines a draw asked for pass it by.
+struct CompileGate {
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+impl CompileGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new((0, usize::MAX)), cv: Condvar::new() }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 = limit.max(1);
+        self.cv.notify_all();
+    }
+
+    fn acquire_unless(&self, bypass: impl Fn() -> bool) -> Option<CompilePermit<'_>> {
+        if bypass() {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.0 >= state.1 {
+            if bypass() {
+                return None;
+            }
+            // Re-checks `bypass` at least this often: a draw can ask for the
+            // pipeline while its worker waits here.
+            state = self.cv.wait_timeout(state, Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        state.0 += 1;
+        Some(CompilePermit(self))
+    }
+
+    fn notify_all(&self) {
+        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+}
+
+struct CompilePermit<'a>(&'a CompileGate);
+
+impl Drop for CompilePermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = state.0.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+static COMPILE_GATE: CompileGate = CompileGate::new();
+
+/// Sets the most concurrent background cold driver compiles ([`COMPILE_GATE`]).
+pub(crate) fn set_compile_limit(limit: usize) {
+    COMPILE_GATE.set_limit(limit);
+}
+
+/// Wakes workers waiting in [`COMPILE_GATE`] so one whose pipeline a draw
+/// now waits for passes it by at once.
+pub(crate) fn wake_compile_gate() {
+    COMPILE_GATE.notify_all();
+}
+
+thread_local! {
+    /// Set on a pipeline worker while it makes one ([`with_compile_gate`]):
+    /// whether a draw asked for that pipeline. Unset (title threads), the
+    /// gate is passed by.
+    static COMPILE_GATED: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
+}
+
+fn compile_gate_bypassed() -> bool {
+    COMPILE_GATED.with(|g| g.borrow().as_ref().is_none_or(|asked| asked()))
+}
+
+/// Runs `f` (a worker making a pipeline) with its cold compiles bounded by
+/// [`COMPILE_GATE`] unless `asked` (a draw asked for the pipeline, also
+/// while it waits there).
+pub(crate) fn with_compile_gate<R>(asked: impl Fn() -> bool + 'static, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Box<dyn Fn() -> bool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            COMPILE_GATED.with(|g| *g.borrow_mut() = prev);
+        }
+    }
+    let prev = COMPILE_GATED.with(|g| g.borrow_mut().replace(Box::new(asked)));
+    let _restore = Restore(prev);
+    f()
+}
+
 fn disk_index(dir: &Path) -> &'static DiskIndex {
     DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
 }
@@ -752,11 +858,13 @@ pub(super) fn pipeline(
             ("its blob damaged".to_owned(), true)
         }
     };
+    let permit = COMPILE_GATE.acquire_unless(compile_gate_bypassed);
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
         create(Attempt { name, cached: None })?
     };
+    drop(permit);
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
