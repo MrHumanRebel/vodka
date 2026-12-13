@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -160,7 +160,13 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let held = hold();
-            private_data().retain(|&(object, _), _| object != this as usize);
+            let addr = this as usize;
+            if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
+                remove_private_data(addr);
+            }
+            if NAMED_LEN.load(Ordering::Acquire) != 0 {
+                remove_title_name(addr);
+            }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             drop(held);
@@ -173,9 +179,29 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+static PRIVATE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Removes all private-data entries belonging to `addr` in O(log N + k)
+/// without scanning unrelated objects or allocating.
+fn remove_private_data_from(map: &mut BTreeMap<(usize, Iid), Vec<u8>>, addr: usize) -> usize {
+    let mut removed = 0usize;
+    let range = (addr, [0u8; 16])..=(addr, [u8::MAX; 16]);
+    while let Some(key) = map.range(range.clone()).next().map(|(&k, _)| k) {
+        map.remove(&key);
+        removed += 1;
+    }
+    removed
+}
+
+fn remove_private_data(addr: usize) {
+    let mut map = private_data();
+    if remove_private_data_from(&mut map, addr) != 0 {
+        PRIVATE_LEN.store(map.len(), Ordering::Release);
+    }
 }
 
 extern "system" fn get_private_data(
@@ -188,6 +214,10 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if PRIVATE_LEN.load(Ordering::Acquire) == 0 {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -225,6 +255,7 @@ extern "system" fn set_private_data(
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
     }
+    PRIVATE_LEN.store(map.len(), Ordering::Release);
     S_OK
 }
 
@@ -239,19 +270,38 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 
 /// The names the title gave its objects, by object, while host objects are
 /// named (`crate::host::names_on`): each is taken by the naming of the
-/// object's host copy ([`title_name`]).
+/// object's host copy ([`title_name`]) or cleared when the object is released.
 static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+static NAMED_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn remove_title_name(addr: usize) -> Option<String> {
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = named.as_mut()?;
+    let removed = map.remove(&addr);
+    if removed.is_some() {
+        NAMED_LEN.store(map.len(), Ordering::Release);
+    }
+    removed
+}
 
 /// The name the title gave object `this`, once: for the name of its host
 /// copy. (Taken, not read: an object that ends with its name still here
-/// would hand it to the next one made at its address.)
+/// is also cleared on release so it cannot alias a new object at the same
+/// address.)
 pub(crate) fn title_name(this: This) -> Option<String> {
-    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
+    if NAMED_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    remove_title_name(this as usize)
 }
 
 /// The object methods' name setter: names reach our log, and the host copy
 /// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    let names_on = crate::host::names_on();
+    if !names_on && !tracing::enabled!(tracing::Level::TRACE) {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {
@@ -261,13 +311,15 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
     tracing::trace!(object = ?this, %name, "object: named");
-    if crate::host::names_on() && !name.is_empty() {
+    if names_on && !name.is_empty() {
         static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::debug!(%name, "object names: the title names its objects, the first");
         }
         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        named.get_or_insert_default().insert(this as usize, name);
+        let map = named.get_or_insert_default();
+        map.insert(this as usize, name);
+        NAMED_LEN.store(map.len(), Ordering::Release);
     }
     S_OK
 }
@@ -402,4 +454,144 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table[1] = add_ref as *const ();
     table[2] = release as *const ();
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct Dummy {
+        header: Object,
+        value: u64,
+    }
+
+    static DUMMY_TABLE: Table<8> = Table([std::ptr::null(); 8]);
+
+    #[test]
+    fn remove_private_data_from_removes_only_target_object_entries() {
+        let mut map = BTreeMap::new();
+        let id_a = guid(1, 2, 3, [4; 8]);
+        let id_b = guid(5, 6, 7, [8; 8]);
+        let id_max = [u8::MAX; 16];
+        let id_zero = [0u8; 16];
+
+        map.insert((0x1000, id_a), vec![1]);
+        map.insert((0x2000, id_zero), vec![2]);
+        map.insert((0x2000, id_a), vec![3]);
+        map.insert((0x2000, id_b), vec![4]);
+        map.insert((0x2000, id_max), vec![5]);
+        map.insert((0x3000, id_a), vec![6]);
+
+        assert_eq!(remove_private_data_from(&mut map, 0x2000), 4);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&(0x1000, id_a)).map(Vec::as_slice), Some(&[1][..]));
+        assert_eq!(map.get(&(0x3000, id_a)).map(Vec::as_slice), Some(&[6][..]));
+        assert_eq!(remove_private_data_from(&mut map, 0x2000), 0);
+    }
+
+    #[test]
+    fn release_boxed_cleans_up_private_data_and_stale_title_name() {
+        let obj = Box::into_raw(Box::new(Dummy {
+            header: Object::new(&DUMMY_TABLE),
+            value: 0xDEAD_BEEF,
+        }));
+        let this = obj.cast::<Object>() as This;
+        assert_eq!(add_ref(this), 1);
+
+        let id1 = guid(0x11, 0x22, 0x33, [0x44; 8]);
+        let id2 = guid(0x55, 0x66, 0x77, [0x88; 8]);
+        let payload = [1u8, 2, 3, 4];
+        assert_eq!(set_private_data(this, &id1, payload.len() as u32, payload.as_ptr()), S_OK);
+        assert_eq!(set_private_data(this, &id2, payload.len() as u32, payload.as_ptr()), S_OK);
+
+        // Insert a name directly into NAMED to verify release removes it even if host naming was off.
+        {
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            let map = named.get_or_insert_default();
+            map.insert(this as usize, String::from("transient_obj"));
+            NAMED_LEN.store(map.len(), Ordering::Release);
+        }
+
+        let mut len = 4u32;
+        let mut out = [0u8; 4];
+        assert_eq!(get_private_data(this, &id1, &mut len, out.as_mut_ptr()), S_OK);
+        assert_eq!(out, payload);
+
+        // Last release frees the object and removes both private data and stale title name.
+        assert_eq!(release_boxed::<Dummy>(this), 0);
+        assert_eq!(title_name(this), None);
+
+        let mut check_len = 4u32;
+        assert_eq!(get_private_data(this, &id1, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
+        assert_eq!(check_len, 0);
+        assert_eq!(get_private_data(this, &id2, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_release_private_data_and_set_name() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. O(N) retain vs O(log N + k) range removal when PRIVATE has 4,096 unrelated entries.
+        const ENTRIES: usize = 4_096;
+        const RELEASES: usize = 20_000;
+        let id = guid(0xAA, 0xBB, 0xCC, [0xDD; 8]);
+        let mut map_old = BTreeMap::new();
+        let mut map_new = BTreeMap::new();
+        for i in 0..ENTRIES {
+            let addr = 0x1000_0000 + i * 0x100;
+            map_old.insert((addr, id), vec![1u8; 8]);
+            map_new.insert((addr, id), vec![1u8; 8]);
+        }
+
+        let t0 = Instant::now();
+        for i in 0..RELEASES {
+            let miss_addr = 0x8000_0000 + i * 0x100;
+            map_old.retain(|&(object, _), _| object != miss_addr);
+        }
+        let retain_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(map_old.len());
+
+        let t0 = Instant::now();
+        for i in 0..RELEASES {
+            let miss_addr = 0x8000_0000 + i * 0x100;
+            black_box(remove_private_data_from(&mut map_new, miss_addr));
+        }
+        let range_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(map_new.len());
+
+        // 2. set_name fast-path vs UTF-16 walk + String allocation.
+        let utf16: Vec<u16> = "StreamingTexture_WorldChunk_0042_Mip0\0".encode_utf16().collect();
+        const SET_ITERS: usize = 500_000;
+
+        let t0 = Instant::now();
+        let mut sum = 0usize;
+        for _ in 0..SET_ITERS {
+            let p = utf16.as_ptr();
+            let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+            let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) });
+            sum = sum.wrapping_add(s.len());
+        }
+        let alloc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(sum);
+
+        let t0 = Instant::now();
+        let mut hr_sum = 0i32;
+        for _ in 0..SET_ITERS {
+            hr_sum = hr_sum.wrapping_add(set_name(std::ptr::null(), utf16.as_ptr()));
+        }
+        let fast_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(hr_sum);
+
+        eprintln!(
+            "PRIVATE cleanup ({RELEASES} releases, {ENTRIES} entries): retain {retain_ms:.2} ms -> range {range_ms:.2} ms ({:.1}x)",
+            retain_ms / range_ms.max(0.001)
+        );
+        eprintln!(
+            "set_name ({SET_ITERS} calls, names_on=false): UTF-16+String {alloc_ms:.2} ms -> fast-path {fast_ms:.2} ms ({:.1}x)",
+            alloc_ms / fast_ms.max(0.001)
+        );
+    }
 }

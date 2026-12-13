@@ -148,6 +148,14 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, true, f);
+}
+
+/// [`with_state`], noting the state used ([`crate::draw::State::mark_used`])
+/// only if `mark_used`: a reset leaves a recycled clean state to skip its
+/// second clear.
+#[inline]
+fn with_state_raw(this: This, mark_used: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     if this.is_null() {
@@ -161,7 +169,11 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if mark_used {
+        guard.mark_used();
+    }
+    f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -254,6 +266,7 @@ pub(crate) fn with_recording<R>(
     host.note_gpu_work();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_used();
     Some(f(host, &mut state))
 }
 
@@ -377,7 +390,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
+            state.clear_for_recycle();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < SPARE_STATES_MOST {
                 spare.push(state);
@@ -977,7 +990,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
+    with_state_raw(this, false, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);

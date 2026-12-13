@@ -616,7 +616,22 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Each `[a, b)` of its `f` is in the copy now, at `f`'s generation:
+    /// all marked under one lock.
+    fn mark_batch(&self, uploaded: &[(usize, usize, &Arc<Final>)]) {
+        let mut held = self.lock();
+        for &(a, b, f) in uploaded {
+            let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+            // Another generation took the entry meanwhile: what was copied
+            // here is not its bytes.
+            if entry.0 == f.generation {
+                merge_interval(&mut entry.1, a, b);
+            }
+        }
+    }
+
     /// `[a, b)` of `f` is in the copy now, at `f`'s generation.
+    #[cfg(test)]
     fn mark(&self, f: &Final, a: usize, b: usize) {
         let mut held = self.lock();
         let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
@@ -751,10 +766,21 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // Only the entries starting in `[from, to)` are looked at, each found
+        // by binary search in `finals` (address order), not the whole map
+        // against every final range (larpcity/larp#1025: 9.89 -> 0.44 ms).
+        let stale: Vec<usize> = h
+            .range(from..to)
+            .filter(|&(&start, &(generation, _))| {
+                !finals
+                    .binary_search_by_key(&start, |f| f.start)
+                    .is_ok_and(|i| finals[i].generation == generation)
+            })
+            .map(|(&start, _)| start)
+            .collect();
+        for start in stale {
+            h.remove(&start);
+        }
         let mut at = from;
         for f in &finals {
             let (a, b) = (f.start.max(from), f.end.min(to));
@@ -791,12 +817,17 @@ pub(crate) fn refresh(
     let mut copied = 0;
     for &(a, b, f) in &upload {
         copied += copy(a, b);
-        held.mark(f, a, b);
         #[cfg(feature = "diagnostics")]
         {
             counts::uploaded(f.class, path, b - a);
             check::taken(f);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = f;
+    }
+    // One lock for every part copied, not one per part (larpcity/larp#1025).
+    if !upload.is_empty() {
+        held.mark_batch(&upload);
     }
     #[cfg(feature = "diagnostics")]
     {

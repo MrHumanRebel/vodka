@@ -516,6 +516,9 @@ pub(crate) struct State {
     last_sig: (u32, u32, Option<CachedSig>),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Cleared when recycled and untouched since: the title's next reset
+    /// skips a second clear (larpcity/larp#4219).
+    recycled_clean: bool,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
     upload_blocks: Vec<UploadBlock>,
@@ -1100,6 +1103,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.mark_used();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2988,8 +2992,23 @@ fn same_target_views<T: PartialEq>(
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        if !std::mem::take(&mut self.recycled_clean) {
+            self.clear();
+        }
         self.pipeline = pipeline as usize;
+    }
+
+    /// The state may hold more than a clear leaves: the next reset clears it.
+    #[inline]
+    pub(crate) fn mark_used(&mut self) {
+        self.recycled_clean = false;
+    }
+
+    /// Clears a state going back to the spares; the reset of the title list
+    /// that takes it next has nothing left to clear.
+    pub(crate) fn clear_for_recycle(&mut self) {
+        self.clear();
+        self.recycled_clean = true;
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -3059,6 +3078,7 @@ impl State {
             last_staged_heap,
             last_sig,
             tables_gone,
+            recycled_clean,
             upload_blocks,
             part,
             scratch,
@@ -3143,6 +3163,7 @@ impl State {
         *last_staged_heap = (0, false);
         *last_sig = (0, 0, None);
         *tables_gone = false;
+        *recycled_clean = false;
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
@@ -3161,6 +3182,7 @@ impl State {
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
     /// before `list` is checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        self.mark_used();
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
         }
@@ -3687,6 +3709,7 @@ impl State {
     /// Empty trailing lists and compute-only segments pay zero graphics state
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -9036,6 +9059,33 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recycled_clean_skips_redundant_clear_only_when_untouched() {
+        let mut state = Box::<super::State>::default();
+        state.set_pipeline(0x1234 as crate::object::This);
+        state.upload_block(0x1000, 64);
+        state.clear_for_recycle();
+        assert!(state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        // Recorded into before the reset: cleared.
+        state.upload_block(0x2000, 128);
+        state.mark_used();
+        state.reset(std::ptr::null());
+        assert!(!state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        // Untouched since the recycle: the reset keeps the flag's promise.
+        state.clear_for_recycle();
+        state.reset(0x5678 as crate::object::This);
+        assert!(!state.recycled_clean);
+        assert_eq!(state.pipeline, 0x5678);
+
+        state.clear_for_recycle();
+        state.tables_done();
+        assert!(!state.recycled_clean);
+    }
+
     use super::*;
 
     #[test]

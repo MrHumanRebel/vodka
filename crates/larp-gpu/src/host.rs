@@ -3469,6 +3469,71 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
+/// The intermediate chunk between the first and the regular ones
+/// (larpcity/larp#6050: allocated list scratch 56 -> 44 MiB).
+const SCRATCH_MIDDLE: u64 = 1 << 20;
+
+/// A list can grow through one intermediate chunk before taking full-sized
+/// chunks. The caller handles requests larger than SCRATCH_CHUNK separately.
+fn scratch_chunk_size(previous: Option<u64>, len: u64) -> u64 {
+    if previous.is_none() && len <= SCRATCH_FIRST {
+        SCRATCH_FIRST
+    } else if previous.unwrap_or(0) < SCRATCH_MIDDLE && len <= SCRATCH_MIDDLE {
+        SCRATCH_MIDDLE
+    } else {
+        SCRATCH_CHUNK
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_chunks_grow_without_undersizing_a_request() {
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST), SCRATCH_FIRST);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST + 256), SCRATCH_MIDDLE);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE),
+        SCRATCH_MIDDLE,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_MIDDLE), 256), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_MIDDLE + 256), SCRATCH_CHUNK);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE + 1),
+        SCRATCH_CHUNK,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_CHUNK), 256), SCRATCH_CHUNK);
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_middle_tier_tradeoff_is_visible_for_escalating_lists() {
+    // One 256 KiB request, then two 1 MiB requests. The second 1 MiB
+    // request forces a 4 MiB chunk after the intermediate chunk fills.
+    let first = scratch_chunk_size(None, SCRATCH_FIRST);
+    let middle = scratch_chunk_size(Some(first), SCRATCH_MIDDLE);
+    let last = scratch_chunk_size(Some(middle), SCRATCH_MIDDLE);
+    assert_eq!(
+        [first, middle, last],
+        [SCRATCH_FIRST, SCRATCH_MIDDLE, SCRATCH_CHUNK],
+    );
+
+    // If the list stops after this growth, the 1 MiB tier retains 3 MiB
+    // less than the previous 4 MiB allocation.
+    let one_growth_with_middle = first + middle;
+    let one_growth_without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(one_growth_with_middle, 5 * (1 << 18));
+    assert_eq!(
+        one_growth_without_middle - one_growth_with_middle,
+        3 * (1 << 20),
+    );
+
+    let with_middle = first + middle + last;
+    // Before the intermediate tier, both 1 MiB requests shared one 4 MiB
+    // chunk. This documents the 1 MiB worst-case increase for this pattern.
+    let without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(with_middle, 5 * (1 << 20) + (1 << 18));
+    assert_eq!(without_middle, 4 * (1 << 20) + (1 << 18));
+    assert_eq!(with_middle - without_middle, SCRATCH_MIDDLE);
+}
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 const SPARE_TIGHT: u64 = 32 << 20;
@@ -3526,23 +3591,25 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     host.upload_buffer(Pool::Bind, size)
 }
 
-/// The two sizes handed out by HostList::scratch_at share one byte limit.
+/// The three sizes handed out by HostList::scratch_at share one byte limit.
 /// Keep the most recently returned chunk of each size at the end of its stack.
 struct Spare<T> {
     /// Each chunk with the time it was given back, oldest first.
     first: Vec<(T, u64)>,
+    middle: Vec<(T, u64)>,
     full: Vec<(T, u64)>,
     bytes: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { first: Vec::new(), full: Vec::new(), bytes: 0 }
+        Spare { first: Vec::new(), middle: Vec::new(), full: Vec::new(), bytes: 0 }
     }
 
     fn take(&mut self, size: u64) -> Option<T> {
         let chunk = match size {
             SCRATCH_FIRST => self.first.pop()?,
+            SCRATCH_MIDDLE => self.middle.pop()?,
             SCRATCH_CHUNK => self.full.pop()?,
             _ => return None,
         };
@@ -3560,17 +3627,17 @@ impl<T> Spare<T> {
     /// [`Spare::give`] at `now_ms`, keeping at most `most` bytes.
     fn give_at(&mut self, chunks: &mut Vec<(T, u64)>, now_ms: u64, most: u64) {
         let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > most.saturating_sub(self.bytes) {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_MIDDLE | SCRATCH_CHUNK) || size > most.saturating_sub(self.bytes) {
                 return false;
             }
             self.bytes += size;
             true
         });
         for (chunk, size) in kept {
-            if size == SCRATCH_FIRST {
-                self.first.push((chunk, now_ms));
-            } else {
-                self.full.push((chunk, now_ms));
+            match size {
+                SCRATCH_FIRST => self.first.push((chunk, now_ms)),
+                SCRATCH_MIDDLE => self.middle.push((chunk, now_ms)),
+                _ => self.full.push((chunk, now_ms)),
             }
         }
     }
@@ -3581,11 +3648,20 @@ impl<T> Spare<T> {
         let mut evicted = Vec::new();
         loop {
             let oldest = |v: &Vec<(T, u64)>| v.first().map(|c| c.1);
-            let (stack, size) = match (oldest(&self.first), oldest(&self.full)) {
-                (Some(a), Some(b)) if a <= b => (&mut self.first, SCRATCH_FIRST),
-                (Some(_), None) => (&mut self.first, SCRATCH_FIRST),
-                (_, Some(_)) => (&mut self.full, SCRATCH_CHUNK),
-                (None, None) => break,
+            // The stack whose first chunk was given back longest ago.
+            let pick = [
+                (oldest(&self.first), SCRATCH_FIRST),
+                (oldest(&self.middle), SCRATCH_MIDDLE),
+                (oldest(&self.full), SCRATCH_CHUNK),
+            ]
+            .into_iter()
+            .filter_map(|(at, size)| at.map(|at| (at, size)))
+            .min_by_key(|&(at, _)| at);
+            let Some((_, size)) = pick else { break };
+            let stack = match size {
+                SCRATCH_FIRST => &mut self.first,
+                SCRATCH_MIDDLE => &mut self.middle,
+                _ => &mut self.full,
             };
             let at = stack[0].1;
             if now_ms.saturating_sub(at) < idle_ms && self.bytes <= limit {
@@ -13725,11 +13801,7 @@ impl HostList {
             at = 0;
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            let size = scratch_chunk_size(s.chunks.last().map(|(_, size)| *size), len);
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
