@@ -255,7 +255,7 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<Free>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -310,6 +310,70 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+const ABOVE_NORMAL: i32 = 1;
+const HIGHEST: i32 = 2;
+const NO_PRIORITY: i32 = 0x7fff_ffff;
+
+/// A thread under the frame's threads (below above-normal) holds the
+/// state at the highest priority, so a preempted holder does not stall
+/// the submission waiting on the lock.
+fn raised_from(priority: i32) -> Option<i32> {
+    (priority != NO_PRIORITY && priority < ABOVE_NORMAL).then_some(HIGHEST)
+}
+
+/// The thread's priority before it was raised, put back on drop.
+struct Raised(Option<i32>);
+
+impl Raised {
+    fn now() -> Raised {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY};
+        // SAFETY: the current thread's pseudo handle.
+        unsafe {
+            let was = GetThreadPriority(GetCurrentThread());
+            match raised_from(was) {
+                Some(to) if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(to)).is_ok() => Raised(Some(was)),
+                _ => Raised(None),
+            }
+        }
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        if let Some(was) = self.0 {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+            // SAFETY: the current thread's pseudo handle.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(was)) };
+        }
+    }
+}
+
+/// The state's lock, held raised ([`raised_from`]). The lock is let go
+/// before the priority goes back.
+struct Held {
+    state: std::sync::MutexGuard<'static, Option<State>>,
+    _raised: Raised,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Option<State>;
+
+    fn deref(&self) -> &Option<State> {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Option<State> {
+        &mut self.state
+    }
+}
+
+fn held() -> Held {
+    let raised = Raised::now();
+    Held { state: state(), _raised: raised }
+}
+
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
@@ -349,7 +413,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     drop(span);
                 }
@@ -441,7 +505,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| Free::whole(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -467,7 +531,7 @@ impl State {
         if found.is_none() {
             for (&slot, b) in &mut self.buffers {
                 let Some(free) = b.free.as_mut() else { continue };
-                if let Some(first) = take_units(free, n) {
+                if let Some(first) = free.take(n) {
                     found = Some((slot, first));
                     break;
                 }
@@ -478,7 +542,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -488,7 +552,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -636,22 +700,87 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
+/// Units per block of [`Free::longest`].
+const BLOCK: u32 = 4096;
+
+/// A large buffer's free units: first unit → units, apart; and per block
+/// of [`BLOCK`] units, the longest run starting in it, so a search skips
+/// blocks of slivers.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Free {
+    runs: BTreeMap<u32, u32>,
+    longest: Vec<u32>,
+}
+
+impl Free {
+    fn whole(units: u32) -> Free {
+        let mut free = Free { runs: BTreeMap::new(), longest: vec![0; units.div_ceil(BLOCK) as usize] };
+        free.insert(0, units);
+        free
     }
-    Some(first)
+
+    #[cfg(test)]
+    fn from_runs(runs: BTreeMap<u32, u32>) -> Free {
+        let mut free = Free::default();
+        for (first, len) in runs {
+            free.insert(first, len);
+        }
+        free
+    }
+
+    fn insert(&mut self, first: u32, len: u32) {
+        self.runs.insert(first, len);
+        let block = (first / BLOCK) as usize;
+        if block >= self.longest.len() {
+            self.longest.resize(block + 1, 0);
+        }
+        self.longest[block] = self.longest[block].max(len);
+    }
+
+    fn remove(&mut self, first: u32) -> Option<u32> {
+        let len = self.runs.remove(&first)?;
+        let block = first / BLOCK;
+        if self.longest[block as usize] == len {
+            let from = block * BLOCK;
+            self.longest[block as usize] =
+                self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
+        }
+        Some(len)
+    }
+
+    /// `n` units from the first free run that has them.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let block = self.longest.iter().position(|&len| len >= n)? as u32;
+        let (&first, &len) = self.runs.range(block * BLOCK..).find(|&(_, &len)| len >= n)?;
+        self.remove(first);
+        if len > n {
+            self.insert(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.runs.range(..first).next_back()
+            && a + len == first
+        {
+            self.remove(a);
+            first = a;
+            n += len;
+        }
+        if let Some(len) = self.remove(first + n) {
+            n += len;
+        }
+        self.insert(first, n);
+    }
 }
 
 /// Where `n` units may go, from the first `most` free runs that hold them:
 /// (the run's first unit, the first unit taken), at the run's start and,
 /// where it is longer, at its end.
-fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
+fn fit_tries(free: &Free, n: u32, most: usize) -> Vec<(u32, u32)> {
     let mut tries = Vec::new();
-    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
+    for (&run, &len) in free.runs.iter().filter(|&(_, &len)| len >= n).take(most) {
         tries.push((run, run));
         if len > n {
             tries.push((run, run + len - n));
@@ -662,8 +791,8 @@ fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> 
 
 /// Units `[at, at + n)` taken from the free run that starts at `run` (and
 /// holds them): what is left of the run before and after them stays free.
-fn take_at(free: &mut BTreeMap<u32, u32>, run: u32, at: u32, n: u32) {
-    let Some(len) = free.remove(&run) else { return };
+fn take_at(free: &mut Free, run: u32, at: u32, n: u32) {
+    let Some(len) = free.remove(run) else { return };
     debug_assert!(run <= at && at + n <= run + len);
     if at > run {
         free.insert(run, at - run);
@@ -671,22 +800,6 @@ fn take_at(free: &mut BTreeMap<u32, u32>, run: u32, at: u32, n: u32) {
     if run + len > at + n {
         free.insert(at + n, run + len - at - n);
     }
-}
-
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
-    }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -711,7 +824,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
+        if let Some(s) = held().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
             s.release(old);
@@ -725,7 +838,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let (address, id) = {
-        let mut g = state();
+        let mut g = held();
         let s = g.get_or_insert_with(State::default);
         s.settle();
         // The same object made again with no end between: its piece is
@@ -796,7 +909,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let mut g = state();
+    let mut g = held();
     if let Some(s) = g.as_mut() {
         s.release(address);
     }
@@ -810,7 +923,7 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
+    let mut g = held();
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
@@ -842,7 +955,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
-    let mut g = state();
+    let mut g = held();
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
@@ -910,7 +1023,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         return;
     }
     let found: Vec<(u64, u64, usize, usize, u64)> = {
-        let mut g = state();
+        let mut g = held();
         let Some(s) = g.as_mut() else { return };
         let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
@@ -945,7 +1058,7 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
+    let mut g = held();
     let Some(s) = g.as_mut() else { return };
     for address in s.meeting(system, system + len.max(1)) {
         s.release(address);
@@ -1578,24 +1691,24 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod held_fit_tests {
-    use super::{fit_tries, give, take_at, take_units};
+    use super::{Free, fit_tries, take_at};
     use std::collections::BTreeMap;
 
     #[test]
     fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
         // Runs: 0..4, 10..30, 40..42 (too short for 3).
-        let mut free = BTreeMap::from([(0, 4), (10, 20), (40, 2)]);
+        let mut free = Free::from_runs(BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
         assert_eq!(fit_tries(&free, 3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
         assert_eq!(fit_tries(&free, 3, 1), vec![(0, 0), (0, 1)]);
         // Taken at a run's end: the start stays free; in its middle: both sides.
         take_at(&mut free, 10, 27, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
+        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
         take_at(&mut free, 10, 12, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
+        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
         // Given back, the units join their neighbours again.
-        give(&mut free, 12, 3);
-        give(&mut free, 27, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
-        assert_eq!(take_units(&mut free, 5), Some(10));
+        free.give(12, 3);
+        free.give(27, 3);
+        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
+        assert_eq!(free.take(5), Some(10));
     }
 }
