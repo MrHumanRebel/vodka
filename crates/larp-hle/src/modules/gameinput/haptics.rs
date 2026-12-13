@@ -133,28 +133,47 @@ impl Ring {
         }
     }
 
+    /// Pushes a mixer frame's samples in contiguous runs: one `push` per
+    /// mixer frame ran two integer divides per sample on the title's mixer
+    /// thread (a hard audio deadline), where a run copy needs two divides
+    /// per call whatever the sample count.
     fn push(&mut self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
-        for (&l, &r) in left.iter().zip(right) {
-            if self.len == cap {
-                self.start = (self.start + 1) % cap;
-                self.len -= 1;
-                self.dropped += 1;
+        let total = left.len().min(right.len());
+        let mut done = 0;
+        while done < total {
+            // Drop the oldest frames the new ones will not fit beside (when
+            // the ring is full, each new frame evicts the oldest one, as it
+            // did per sample before).
+            let overflow = (total - done).saturating_sub(cap - self.len);
+            if overflow > 0 {
+                let drop = overflow.min(self.len);
+                self.start = (self.start + drop) % cap;
+                self.len -= drop;
+                self.dropped += drop as u64;
             }
-            self.data[(self.start + self.len) % cap] = [l, r];
-            self.len += 1;
-            self.peak = self.peak.max(l.abs()).max(r.abs());
+            // Copy as far as the samples, the room, and the wrap allow.
+            let head = (self.start + self.len) % cap;
+            let take = (total - done).min(cap - self.len).min(cap - head);
+            let (chunk_l, chunk_r) = (&left[done..done + take], &right[done..done + take]);
+            for (i, (&l, &r)) in chunk_l.iter().zip(chunk_r).enumerate() {
+                self.data[head + i] = [l, r];
+                self.peak = self.peak.max(l.abs()).max(r.abs());
+            }
+            done += take;
+            self.len += take;
         }
         self.frames += 1;
     }
 
-    /// Takes up to `out.len()` frames; returns how many.
+    /// Takes up to `out.len()` frames; returns how many. At most two
+    /// contiguous copies: to the end of the ring, then its wrapped start.
     fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.len);
         let cap = self.data.len();
-        for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.data[(self.start + i) % cap];
-        }
+        let first = n.min(cap - self.start);
+        out[..first].copy_from_slice(&self.data[self.start..self.start + first]);
+        out[first..n].copy_from_slice(&self.data[..n - first]);
         self.start = (self.start + n) % cap;
         self.len -= n;
         n
@@ -940,6 +959,140 @@ mod tests {
         r.trim(1);
         assert_eq!(r.pop_into(&mut out), 1);
         assert_eq!(out[0], [3.0, 0.0]);
+    }
+
+    #[test]
+    fn ring_push_crosses_the_wrap_in_runs_without_losing_order() {
+        let mut r = Ring::new(4);
+        r.push(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]);
+        // Six samples into four slots: the oldest two are evicted, in runs,
+        // and the rest keeps its order across the wrap.
+        r.push(&[4.0, 5.0, 6.0], &[4.0, 5.0, 6.0]);
+        assert_eq!(r.dropped, 2);
+        assert_eq!(r.peak, 6.0);
+        let mut out = [[0.0; 2]; 4];
+        assert_eq!(r.pop_into(&mut out), 4);
+        assert_eq!(out, [[3.0, 3.0], [4.0, 4.0], [5.0, 5.0], [6.0, 6.0]]);
+    }
+
+    #[test]
+    fn ring_pop_spans_the_wrap_in_two_copies() {
+        let mut r = Ring::new(4);
+        r.push(&[1.0, 2.0, 3.0, 4.0], &[0.0; 4]);
+        let mut out = [[0.0; 2]; 8];
+        assert_eq!(r.pop_into(&mut out[..3]), 3);
+        // The write position now sits one slot before the ring's end: the
+        // next pop reads the last slot, then wraps to the start.
+        r.push(&[5.0, 6.0], &[0.0; 2]);
+        assert_eq!(r.pop_into(&mut out), 3);
+        assert_eq!(out[..3], [[4.0, 0.0], [5.0, 0.0], [6.0, 0.0]]);
+    }
+
+    #[test]
+    fn ring_push_takes_the_shorter_side_and_counts_one_frame() {
+        let mut r = Ring::new(4);
+        r.push(&[1.0, 2.0, 3.0], &[1.0, 2.0]);
+        assert_eq!(r.frames, 1);
+        let mut out = [[0.0; 2]; 4];
+        assert_eq!(r.pop_into(&mut out), 2);
+        assert_eq!(out[..2], [[1.0, 1.0], [2.0, 2.0]]);
+    }
+
+    #[test]
+    fn ring_push_and_pop_match_the_per_sample_model_across_wraps() {
+        // The per-sample push and pop this replaced, kept here as the model
+        // the run-based copies must agree with.
+        struct Model {
+            data: Vec<[f32; 2]>,
+            start: usize,
+            len: usize,
+            dropped: u64,
+            peak: f32,
+        }
+        impl Model {
+            fn push(&mut self, left: &[f32], right: &[f32]) {
+                let cap = self.data.len();
+                for (&l, &r) in left.iter().zip(right) {
+                    if self.len == cap {
+                        self.start = (self.start + 1) % cap;
+                        self.len -= 1;
+                        self.dropped += 1;
+                    }
+                    self.data[(self.start + self.len) % cap] = [l, r];
+                    self.len += 1;
+                    self.peak = self.peak.max(l.abs()).max(r.abs());
+                }
+            }
+            fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
+                let n = out.len().min(self.len);
+                let cap = self.data.len();
+                for (i, o) in out[..n].iter_mut().enumerate() {
+                    *o = self.data[(self.start + i) % cap];
+                }
+                self.start = (self.start + n) % cap;
+                self.len -= n;
+                n
+            }
+        }
+
+        let cap = 7;
+        let mut ring = Ring::new(cap);
+        let mut model = Model { data: vec![[0.0; 2]; cap], start: 0, len: 0, dropped: 0, peak: 0.0 };
+        let mut state = 0x1234_5678u32;
+        let next = |state: &mut u32| {
+            *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (*state >> 16) as usize
+        };
+
+        let mut sample = 0.0f32;
+        for _ in 0..300 {
+            match next(&mut state) % 3 {
+                0 => {
+                    let n = next(&mut state) % 10;
+                    let (left, right): (Vec<f32>, Vec<f32>) = (0..n)
+                        .map(|_| {
+                            sample += 1.0;
+                            (sample, -sample)
+                        })
+                        .unzip();
+                    ring.push(&left, &right);
+                    model.push(&left, &right);
+                }
+                1 => {
+                    let mut a = [[0.0; 2]; 8];
+                    let mut b = [[0.0; 2]; 8];
+                    let n = next(&mut state) % 8;
+                    let got_ring = ring.pop_into(&mut a[..n]);
+                    let got_model = model.pop_into(&mut b[..n]);
+                    assert_eq!(got_ring, got_model);
+                    assert_eq!(a[..got_ring], b[..got_model]);
+                    // Put what was popped back, so the contents stay
+                    // comparable through the run.
+                    ring.push(
+                        &a[..got_ring].iter().map(|f| f[0]).collect::<Vec<_>>(),
+                        &a[..got_ring].iter().map(|f| f[1]).collect::<Vec<_>>(),
+                    );
+                    model.push(
+                        &b[..got_model].iter().map(|f| f[0]).collect::<Vec<_>>(),
+                        &b[..got_model].iter().map(|f| f[1]).collect::<Vec<_>>(),
+                    );
+                }
+                _ => {
+                    let max = next(&mut state) % cap;
+                    ring.trim(max);
+                    if model.len > max {
+                        let extra = model.len - max;
+                        model.start = (model.start + extra) % cap;
+                        model.len = max;
+                        model.dropped += extra as u64;
+                    }
+                }
+            }
+            assert_eq!(ring.len, model.len, "len after step {}", ring.frames);
+            assert_eq!(ring.start, model.start, "start after step {}", ring.frames);
+            assert_eq!(ring.dropped, model.dropped, "dropped after step {}", ring.frames);
+            assert_eq!(ring.peak, model.peak, "peak after step {}", ring.frames);
+        }
     }
 
     #[test]
