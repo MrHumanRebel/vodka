@@ -4185,7 +4185,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
 /// copies, with a thread that asks no more.
 ///
-/// Why the span answers alike ([`holding_span`]): the buffer that holds an
+/// Why the span answers alike ([`holding_entry`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
 /// that start at or below it, that ends at or past the ask's end. From
 /// `from` to `until` the buffers that start at or below the address are the
@@ -4912,30 +4912,30 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(hit);
     }
-    // Fast read-lock lookup returning the full `holding_span` when already materialized.
+    // Fast read-lock lookup returning the full span when already materialized.
     {
         let map = buffers();
-        if let Some((key, from, until)) = holding_span(&map, address, end) {
-            let entry = &map[&key];
-            if let Some(shadow) = &entry.shadow {
-                if entry.object.is_none() {
-                    if shadow.fed {
-                        #[cfg(feature = "diagnostics")]
-                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                        keep(Kept {
-                            opened: OPENED.load(Ordering::Acquire),
-                            from,
-                            until,
-                            end: entry.end,
-                            copy: std::rc::Rc::new(shadow.clone()),
-                        });
-                    }
-                    note_small(shadow);
-                    return Some((shadow.clone(), from, until, entry.end));
+        if let Some((_key, entry, from)) = holding_entry(&map, address, end)
+            && let Some(shadow) = &entry.shadow
+        {
+            if entry.object.is_none() {
+                let until = next_start(&map, address);
+                if shadow.fed {
+                    #[cfg(feature = "diagnostics")]
+                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    keep(Kept {
+                        opened: OPENED.load(Ordering::Acquire),
+                        from,
+                        until,
+                        end: entry.end,
+                        copy: std::rc::Rc::new(shadow.clone()),
+                    });
                 }
-                if let Some(object) = &entry.object && object.in_class() {
-                    return Some((shadow.clone(), address, address.saturating_add(1), end));
-                }
+                note_small(shadow);
+                return Some((shadow.clone(), from, until, entry.end));
+            }
+            if let Some(object) = &entry.object && object.in_class() {
+                return Some((shadow.clone(), address, address.saturating_add(1), end));
             }
         }
     }
@@ -5085,26 +5085,26 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// Like [`holding`], also returning `&entry` and the lower bound `from` of its
+/// uniform span without a second tree lookup.
+fn holding_entry(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), &Entry, u64)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, e, from.max(passed)));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// Start address of the first buffer registered strictly above `address` (or `u64::MAX`).
+fn next_start(map: &Buffers, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -5391,15 +5391,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, entry, from)) = holding_entry(&map, address, end) else {
                 return missed(map, address, end, len);
             };
-            let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
                 if entry.object.is_none() && shadow.fed {
+                    let until = next_start(&map, address);
                     #[cfg(feature = "diagnostics")]
                     KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
                     keep(Kept {
@@ -6901,6 +6901,40 @@ mod wide_pool_tests {
         assert_eq!(p3.passed, 32);
         assert_eq!(p3.walked, 32);
         assert_eq!(p3.runs, vec![(dirty_page * PAGE, (dirty_page + 1) * PAGE)]);
+    }
+
+    #[test]
+    fn holding_entry_bounds_exclude_overlapping_shorter_buffers() {
+        use crate::shadow::{Buffers, Entry, holding_entry, next_start};
+        let entry = |end| Entry {
+            end,
+            taken: false,
+            upload: false,
+            object: None,
+            shadow: None,
+        };
+        let mut map = Buffers::new();
+        map.insert((0x1000, 1), entry(0x5000));
+        map.insert((0x2000, 2), entry(0x3000));
+        map.insert((0x4000, 3), entry(0x4800));
+        map.insert((0x6000, 4), entry(0x7000));
+
+        for (addr, expected) in [
+            (0x0500, None),
+            (0x1000, Some((1, 0x1000, 0x2000))),
+            (0x2500, Some((2, 0x2000, 0x4000))),
+            (0x3200, Some((1, 0x3000, 0x4000))),
+            (0x4100, Some((3, 0x4000, 0x6000))),
+            (0x4900, Some((1, 0x4800, 0x6000))),
+            (0x5000, None),
+            (0x6200, Some((4, 0x6000, u64::MAX))),
+        ] {
+            let actual = holding_entry(&map, addr, addr + 0x100).map(|(key, entry, from)| {
+                assert!(std::ptr::eq(entry, &map[&key]));
+                (key.1, from, next_start(&map, addr))
+            });
+            assert_eq!(actual, expected, "mismatch at {addr:#x}");
+        }
     }
 }
 

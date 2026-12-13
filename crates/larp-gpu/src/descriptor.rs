@@ -632,14 +632,28 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. Processes 64-bit word pairs across two
+/// independent accumulators to expose ILP across the 28-dword shape. (An
+/// in-process index only: no cache key.)
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut h0 = u64::from(shape.0).wrapping_mul(K0) ^ 0x517C_C1B7_2722_0A95;
+    let mut h1 = 0x94D0_49BB_1331_11EB_u64;
+    let mut i = 0;
+    while i < 14 {
+        let w0 = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+        let w1 = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K0);
+        h1 = (h1 ^ w1).wrapping_mul(K1);
+        h0 ^= h0 >> 29;
+        h1 ^= h1 >> 31;
+        i += 2;
     }
-    h
+    let mut h = h0 ^ h1.rotate_left(17);
+    h = (h ^ (h >> 30)).wrapping_mul(K1);
+    h ^ (h >> 27)
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],

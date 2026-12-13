@@ -317,11 +317,22 @@ pub fn wait_for_previous() {
     }
 }
 
+#[allow(unexpected_cfgs)]
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // Flush LLVM PGO counters before TerminateProcess bypasses CRT atexit.
+    #[cfg(vodka_pgo_generate)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: linked by rustc's profiler_builtins when built with -C profile-generate.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: flushed LLVM profile counters before TerminateProcess");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
