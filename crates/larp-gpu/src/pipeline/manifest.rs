@@ -59,6 +59,9 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Task-graph join wake (title CPU hook only, no shader or pipeline effect).
+    "LARP_JOIN_WAKE",
+    "LARP_JOIN_WAKE_MS",
     // Reaper thread priority only.
     "LARP_REAPER_NORMAL_PRIORITY",
     // Title wait polling only (WaitForSingleObject(Ex) spin window).
