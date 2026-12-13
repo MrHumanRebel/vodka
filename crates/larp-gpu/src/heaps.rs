@@ -551,6 +551,39 @@ pub(crate) fn trim_idle_card_spare() {
     }
 }
 
+/// Empty this long before [`release_empty_card`] lets a heap go: past the
+/// frames that could still take it back, so a heap is not made again at once.
+const RECLAIM_IDLE_MS: u64 = 500;
+
+/// Past the card's hard budget (`crate::cardmem` `reclaim_now`): every card
+/// heap empty for [`RECLAIM_IDLE_MS`] is released at once, not after
+/// [`SPARE_IDLE_MS`] one at a time ([`trim_idle_card_spare`]). The bytes
+/// released.
+pub(crate) fn release_empty_card() -> u64 {
+    let now = crate::host::now_ms();
+    let released: Vec<(Kind, Heap)> = {
+        let mut pools = pools();
+        [Kind::Card, Kind::CardTilesFixed]
+            .into_iter()
+            .flat_map(|kind| {
+                pools[kind as usize]
+                    .heaps
+                    .iter_mut()
+                    .filter(|h| h.as_ref().is_some_and(|h| h.empty() && h.empty_since.is_some_and(|t| now.saturating_sub(t) >= RECLAIM_IDLE_MS)))
+                    .filter_map(Option::take)
+                    .map(move |h| (kind, h))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let mut bytes = 0;
+    for (kind, heap) in released {
+        bytes += heap.size;
+        release(kind, Some(heap));
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

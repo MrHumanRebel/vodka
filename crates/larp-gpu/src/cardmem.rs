@@ -504,6 +504,13 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+/// Frames over the hard budget in a row before the nearest textures are
+/// thinned too (past [`CARD_OVER_MOST`], with no refusals): about 2 s at 30.
+/// Meanwhile the card's empty heaps are let go at once ([`reclaim_now`]),
+/// so the nearest textures yield last, after what nothing shows, as an
+/// engine's streaming pool reclaims its free memory before it drops the
+/// mips of what is in view.
+const NEAR_RAISE_FRAMES: u32 = 60;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
@@ -531,7 +538,8 @@ impl Pressure {
         if pressed {
             self.calm = 0;
             self.hot += 1;
-            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+            let after = if self.level >= CARD_OVER_MOST && s.refused == 0 { NEAR_RAISE_FRAMES } else { RAISE_FRAMES };
+            if self.hot >= after && self.level < MOST_PRESSURE {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -585,6 +593,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (card_over, card_over_budget) = figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
     crate::sparse::set_tight(card_over);
     auto_cap_tick(figures());
+    if card_over_budget && frame.is_multiple_of(RECLAIM_EVERY) {
+        reclaim_now();
+    }
     // World geometry pipelines no draw used for a while let go, so the
     // driver's code heap takes the room of their code for the next ones
     // (`crate::pipeline::make::evict_idle`): after 3 minutes unused, after 1
@@ -617,6 +628,29 @@ pub(crate) fn pressure_tick(frame: u64) {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
     }
 }
+
+/// Frames between two [`reclaim_now`] passes while the card is past its
+/// hard budget.
+const RECLAIM_EVERY: u64 = 10;
+
+/// Past the hard budget: lets go at once of the card memory nothing holds,
+/// which the once-a-second sweep lets go only after it has been idle a
+/// while: the card heaps left empty (`crate::heaps::release_empty_card`),
+/// the empty texture blocks and the spare command allocators. Counted, and
+/// said in the card memory summary.
+fn reclaim_now() {
+    let heaps = crate::heaps::release_empty_card();
+    let blocks = crate::texheap::trim_empty_if_over_target();
+    crate::allocators::trim_idle();
+    let freed = heaps + blocks;
+    if freed > 0 {
+        RECLAIMED[0].fetch_add(1, Relaxed);
+        RECLAIMED[1].fetch_add(freed, Relaxed);
+    }
+}
+
+/// Since the start: [`reclaim_now`] passes that freed memory, and the bytes.
+static RECLAIMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Free space in the texture heaps the pool's next textures are placed in,
 /// less one heap (the allocator keeps one empty): room under the card's
@@ -667,6 +701,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        reclaimed_now_mb = RECLAIMED[1].load(Relaxed) >> 20,
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -1057,7 +1092,11 @@ mod tests {
         const OVER_TARGET: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false };
         let mut p = Pressure::default();
         // Exceeding hard VRAM budget escalates all the way to MOST_PRESSURE even with 0 refusals.
-        assert_eq!(run(&mut p, OVER_BUDGET, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        assert_eq!(run(&mut p, OVER_BUDGET, RAISE_FRAMES * CARD_OVER_MOST), [1, 2]);
+        // The nearest yield only after the budget stays exceeded a while.
+        assert!(run(&mut p, OVER_BUDGET, NEAR_RAISE_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut p, OVER_BUDGET, 1), [3]);
+        assert_eq!(run(&mut p, OVER_BUDGET, NEAR_RAISE_FRAMES), [4]);
         assert!(run(&mut p, OVER_BUDGET, 10_000).is_empty());
         assert_eq!(p.level, MOST_PRESSURE);
         // Once back under hard budget (still above target), relaxes smoothly back to CARD_OVER_MOST.
