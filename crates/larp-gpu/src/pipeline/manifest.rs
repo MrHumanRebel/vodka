@@ -26,7 +26,10 @@
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
 //! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! creations (`super::blobs::save_created`), when something changed; the
+//! blobs' sweep (`super::blobs::save_soon`) also saves it when only its
+//! entries changed, so names a warm start learns are not lost with a title
+//! that is killed before its end.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -287,6 +290,24 @@ pub(crate) fn load() {
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+}
+
+/// Whether entries changed since the file was read or last written.
+///
+/// A warm start that passes listed pipelines over or loads them from their
+/// blobs notes their names here, but writes no new list record and no new
+/// entry: [`super::created::waiting`] stays false. Without this check
+/// [`super::blobs::save_soon`] would not save the manifest during such a
+/// run, and a title killed before `end_title` would lose every name it
+/// learned, so the next start translates those pipelines again. The sweep
+/// then writes the manifest at most every 20 s when only it changed.
+pub(crate) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(waiting_of)
+}
+
+/// [`waiting`] for a loaded manifest (a test's, without the process-wide one).
+fn waiting_of(loaded: &Loaded) -> bool {
+    state(loaded).dirty
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -841,6 +862,29 @@ mod tests {
         assert!(!described_into(&mut entries, key, None, false));
         assert!(described_into(&mut entries, key, Some(later), true));
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn waiting_follows_changes_until_a_save() {
+        let loaded = Loaded {
+            mode: Mode::On,
+            path: PathBuf::new(),
+            identity: [0; IDENTITY],
+            state: Mutex::new(State { entries: Entries::new(), dirty: false }),
+        };
+        assert!(!waiting_of(&loaded));
+        let key = "0123456789abcdef0123456789abcdef";
+        let name = "fedcba9876543210fedcba9876543210";
+        {
+            let mut state = state(&loaded);
+            if described_into(&mut state.entries, key, Some(name), false) {
+                state.dirty = true;
+            }
+        }
+        assert!(waiting_of(&loaded), "a name learned on a warm start is waiting for a save");
+        // What `flush` does before it writes, and restores if the write fails.
+        state(&loaded).dirty = false;
+        assert!(!waiting_of(&loaded));
     }
 
     #[test]
