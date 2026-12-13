@@ -32,7 +32,7 @@
 //! no legacy `ResourceBarrier` (the specification allows the two on one
 //! texture only through the common state): a legacy transition of the
 //! title's is recorded as the texture barrier it stands for
-//! ([`title_transition`]), its other legacy barriers of a texture name no
+//! ([`title_transitions`]), its other legacy barriers of a texture name no
 //! resource (`crate::list` `host_barrier`). The layer's own textures (a
 //! depth texture's twins, an object at a loaded handle,
 //! `crate::resource::HostTexture::rest`) keep legacy states, and an entry
@@ -1586,24 +1586,77 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
-/// A legacy transition of the title's (`ResourceBarrier`) of title texture
-/// `resource` from state `before` to `after`, of one subresource or all
-/// (`u32::MAX`): the texture barrier between the layouts the specification
-/// gives the two states, with every access either holds, recorded as a
-/// title entry is ([`title_groups`]). A title texture is driven by
-/// enhanced barriers alone.
-pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+/// A legacy transition of the title's (`ResourceBarrier`): title texture
+/// `resource`, of one subresource or all (`u32::MAX`), from state `before`
+/// to `after` ([`title_transitions`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+/// The legacy transitions `transitions` of one title call, in order: each
+/// the texture barrier between the layouts the specification gives the two
+/// states, with every access either holds (sync ALL to ALL), recorded as a
+/// title entry is ([`title_groups`]), in as few `Barrier` calls as
+/// [`transition_runs`] allows. A title texture is driven by enhanced
+/// barriers alone.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<TextureRecord>, crate::host::FastSet<usize>)> =
+            Default::default();
+    }
+    if transitions.is_empty() {
+        return;
+    }
+    SCRATCH.with_borrow_mut(|(records, seen)| {
+        for run in transition_runs(transitions, seen) {
+            records.clear();
+            records.extend(run.iter().map(|t| TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            }));
+            let group = Group {
+                kind: GROUP_TEXTURE,
+                count: records.len() as u32,
+                records: records.as_ptr().cast(),
+            };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+    });
+}
+
+/// `transitions` cut, in order, into runs that each name a texture at most
+/// once and hold at most [`MOST_RECORDS`]: the entries of one `Barrier`
+/// call are not ordered among themselves, so a texture named again (A to B,
+/// then B to C) starts a new call, behind the one before. `seen` holds the
+/// textures of the run being cut, so each transition is looked at once.
+fn transition_runs<'a>(
+    transitions: &'a [Transition],
+    seen: &mut crate::host::FastSet<usize>,
+) -> impl Iterator<Item = &'a [Transition]> {
+    let mut rest = transitions;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        seen.clear();
+        let end = rest
+            .iter()
+            .take(MOST_RECORDS as usize)
+            .take_while(|t| seen.insert(t.resource))
+            .count();
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -2393,6 +2446,46 @@ mod tests {
     fn sync_all_is_never_combined_with_other_scopes() {
         let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    fn t(resource: usize) -> Transition {
+        Transition {
+            resource,
+            subresource: u32::MAX,
+            before: 0,
+            after: 0x80,
+        }
+    }
+
+    #[test]
+    fn transition_runs_batch_distinct_textures_into_one_call() {
+        let all = [t(1), t(2), t(3)];
+        let runs: Vec<&[Transition]> = transition_runs(&all, &mut Default::default()).collect();
+        assert_eq!(runs, vec![&all[..]]);
+    }
+
+    #[test]
+    fn transition_runs_cut_where_a_texture_is_named_again() {
+        let all = [t(1), t(2), t(1), t(3), t(2), t(2)];
+        let runs: Vec<&[Transition]> = transition_runs(&all, &mut Default::default()).collect();
+        assert_eq!(runs, vec![&all[..2], &all[2..5], &all[5..]]);
+        assert_eq!(transition_runs(&[], &mut Default::default()).count(), 0);
+    }
+
+    #[test]
+    fn transition_runs_hold_at_most_most_records() {
+        let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5).map(t).collect();
+        let runs: Vec<usize> = transition_runs(&all, &mut Default::default())
+            .map(<[Transition]>::len)
+            .collect();
+        assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+
+    #[test]
+    fn transition_runs_start_each_call_with_no_texture_seen() {
+        let mut seen = Default::default();
+        assert_eq!(transition_runs(&[t(1), t(2)], &mut seen).count(), 1);
+        assert_eq!(transition_runs(&[t(2), t(1)], &mut seen).count(), 1);
     }
 }
 
