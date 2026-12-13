@@ -1255,7 +1255,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::BufferCopyBefore, &[&from.buffer, &to.buffer]);
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
@@ -1281,7 +1281,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::BufferCopyAfter, &[&from.buffer, &to.buffer]);
     true
 }
 

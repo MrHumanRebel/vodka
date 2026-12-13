@@ -8398,10 +8398,8 @@ impl Host {
                         } else {
                             D3D12_RESOURCE_STATE_GENERIC_READ
                         };
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            ..Default::default()
-                        }]);
+                        // Per source buffer, not a null UAV barrier (larp #3569).
+                        list.ResourceBarrier(&uav_barriers_for(fills.iter().map(|f| &f.2.buffer)));
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
@@ -8502,11 +8500,9 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // What shaders of submissions before wrote, first (per
+                // destination buffer, larp #3569).
+                list.ResourceBarrier(&uav_barriers_for(owned.iter().map(|send| &send.copy.buffer)));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -13579,10 +13575,8 @@ impl HostList {
             // What shaders of this list wrote to the copy before, first; in
             // the same call as the buffer's move to the copy state, both
             // done before the copy.
-            let uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            };
+            // (Scoped to the copy's source, larp #3569.)
+            let uav = uav_barrier_for(&shadow.buffer);
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST), uav]);
             } else {
@@ -19231,4 +19225,42 @@ mod removal_report_tests {
         assert!(thread_priority_enabled(Some(OsStr::new(""))));
         assert!(!thread_priority_enabled(Some(OsStr::new("0"))));
     }
+}
+
+/// A UAV barrier naming `resource` alone (not a null UAV barrier, which
+/// waits for every UAV access on the queue; larp #3569).
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// UAV barriers naming each of `resources` once ([`uav_barrier_for`]); past
+/// 16 distinct resources, one null UAV barrier instead.
+pub(crate) fn uav_barriers_for<'a>(
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) -> smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> {
+    let mut seen: smallvec::SmallVec<[*mut std::ffi::c_void; 8]> = smallvec::SmallVec::new();
+    let mut barriers = smallvec::SmallVec::new();
+    for resource in resources {
+        let raw = resource.as_raw();
+        if seen.contains(&raw) {
+            continue;
+        }
+        if seen.len() == 16 {
+            barriers.clear();
+            barriers.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() });
+            return barriers;
+        }
+        seen.push(raw);
+        barriers.push(uav_barrier_for(resource));
+    }
+    barriers
 }

@@ -1453,6 +1453,62 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[global], &[]);
 }
 
+/// Records the wait `wait` scoped to `buffers` (deduplicated, at most
+/// four): `D3D12_BARRIER_TYPE_BUFFER` barriers with [`Wait::global`]'s sync
+/// and access instead of a global barrier, so unrelated GPU render/RT work
+/// is not stalled (larp #3569). Only for waits whose copies read and write
+/// nothing but `buffers`. Falls back to [`wait`] on an async compute list
+/// and when more than four buffers are named.
+pub(crate) fn wait_buffers(list: &HostList, wait: Wait, buffers: &[&ID3D12Resource]) {
+    if buffers.is_empty() {
+        return;
+    }
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list.list7.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let mut entries = [Buffer {
+        sync: [0; 2],
+        access: [0; 2],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 4];
+    let mut count = 0usize;
+    for res in buffers {
+        let raw = res.as_raw();
+        if entries[..count].iter().any(|e| e.resource == raw) {
+            continue;
+        }
+        if count == entries.len() || on_compute {
+            self::wait(list, wait);
+            return;
+        }
+        entries[count].resource = raw;
+        count += 1;
+    }
+    let global = wait.global();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, {}): {count} buffer barriers {}", wait.name(), global.text()));
+        recorded(list, wait.site());
+        crate::passes::by(wait.site());
+    }
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    for e in &mut entries[..count] {
+        e.sync = global.sync;
+        e.access = global.access;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: count as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: entries.as_ptr().cast() },
+    };
+    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+    // `entries` outlives the call, and `buffers` are borrowed from the caller.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
