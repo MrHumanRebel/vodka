@@ -208,15 +208,18 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
-    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS])
+    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS]).0
 }
 
-pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
+/// Return full capture and the individual closing presses still hidden
+/// from gameplay together, using the same poll and connection identities.
+pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> (bool, u32) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
-        return false;
+        return (false, 0);
     };
-    poll_with_pad_ids(s, held, anything, raw_vks, ids)
+    let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
+    (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
 }
 
 fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
@@ -320,14 +323,14 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     if !s.menu.open {
         if let Some(hold) = &mut s.menu.swallow {
             hold.sources &= held;
-            if hold.sources != 0 || (anything && Instant::now() < hold.deadline) {
+            if anything && Instant::now() < hold.deadline {
                 return true;
             }
-            if anything {
-                tracing::warn!(keyboard_keys = raw_vks.len(), actions = held,
-                    "settings menu: input still held after closing, given back to the title");
+            // The grace period is bounded even if Escape, F10 or a single
+            // pad's B never comes up. GameInput filters just those sources.
+            if hold.sources == 0 {
+                s.menu.swallow = None;
             }
-            s.menu.swallow = None;
         }
         return false;
     }
@@ -1109,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn close_waits_for_the_original_press_even_past_the_deadline() {
+    fn close_returns_gameplay_at_the_deadline_and_tracks_only_the_original_press() {
         for (action, keys) in [(TOGGLE, &[0x79][..]), (BACK, &[0x1b][..]), (PAD_BACK, &[][..])] {
             let mut s = open_menu();
             // Controls accepts Back without a settings file or picture rows.
@@ -1118,7 +1121,12 @@ mod tests {
             assert!(!s.menu.open);
             assert!(poll(&mut s, action, true, keys));
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
-            assert!(poll(&mut s, action, true, keys));
+            let mut moving = keys.to_vec();
+            moving.push(b'W');
+            assert!(!poll(&mut s, action | UP, true, &moving));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, action);
+            assert!(!poll(&mut s, UP, true, b"W"));
+            assert!(s.menu.swallow.is_none());
             assert!(!poll(&mut s, 0, false, &[]));
             assert!(!poll(&mut s, BACK, true, &[0x1b]));
         }
@@ -1163,7 +1171,8 @@ mod tests {
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3600);
             assert!(read(&mut s, next));
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
-            assert_eq!(read(&mut s, last), taken, "{first:?} -> {next:?} -> {last:?}");
+            assert!(!read(&mut s, last));
+            assert_eq!(s.menu.swallow.is_some(), taken, "{first:?} -> {next:?} -> {last:?}");
         }
     }
 
@@ -1193,8 +1202,10 @@ mod tests {
             s.menu.page = CONTROLS_PAGE;
             assert!(poll_back(&mut s, first));
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
-            assert!(poll_back(&mut s, first | second));
+            assert!(!poll_back(&mut s, first | second));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, first);
             assert!(!poll_back(&mut s, second));
+            assert!(s.menu.swallow.is_none());
 
             // Both closed together. Once released, the first button cannot
             // take over again when the second is finally released.
@@ -1202,9 +1213,11 @@ mod tests {
             s.menu.page = CONTROLS_PAGE;
             assert!(poll_back(&mut s, first | second));
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
-            assert!(poll_back(&mut s, second));
-            assert!(poll_back(&mut s, first | second));
+            assert!(!poll_back(&mut s, second));
+            assert!(!poll_back(&mut s, first | second));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, second);
             assert!(!poll_back(&mut s, first));
+            assert!(s.menu.swallow.is_none());
         }
     }
 
@@ -1383,7 +1396,8 @@ mod tests {
             assert!(poll(&mut s, CONFIRM | TOGGLE, true, &[0x0d, 0x79]));
             assert!(!s.menu.open && s.menu.rebind.is_none());
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
-            assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+            assert!(!poll(&mut s, TOGGLE, true, &[0x79]));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, TOGGLE);
             assert!(!poll(&mut s, CONFIRM, true, &[0x0d]));
         }
     }
@@ -1470,6 +1484,47 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn neural_rendering_round_trips_launcher_and_f10_choices() {
+        use crate::settings::options;
+        use larp_gpu::dlss::nr;
+
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-nr-menu-{}.ini", std::process::id()));
+        let launcher = "[picture]\nneural_rendering = off\nneural_rendering_scale = 75%\n; keep\n";
+        std::fs::write(&s.path, launcher).unwrap();
+        s.file = file::File::parse(launcher);
+        s.opts = options(&s.path, &s.file);
+        let find = |target| s.opts.iter().position(|o| o.def.target == target).unwrap();
+        let on = find(Target::NeuralRendering);
+        let scale = find(Target::NeuralRenderingScale);
+        for index in [on, scale] {
+            let opt = &s.opts[index];
+            assert!(on_page(&s, 0).contains(&index));
+            assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+            assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
+            assert_eq!(opt.when(false), When::Now);
+            crate::settings::ours(opt.def.target, opt.written());
+        }
+        assert!(!nr::asked());
+        assert_eq!(nr::scale(), 0.75);
+        change(&mut s, on, Some(1));
+        change(&mut s, scale, Some(2));
+        assert!(nr::asked());
+        assert_eq!(nr::scale(), 0.5);
+        assert!(nr::status().chars().count() <= usize::from(COLUMNS - 2));
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep"));
+        let reread = options(&s.path, &file::File::parse(&saved));
+        assert_eq!(reread[on].written(), Some(1.0));
+        assert_eq!(reread[scale].written(), Some(0.5));
+        change(&mut s, on, None);
+        change(&mut s, scale, None);
+        assert!(!nr::asked());
+        assert_eq!(nr::scale(), 1.0);
+        std::fs::remove_file(s.path).unwrap();
     }
 
     /// The screen effects' help texts carry their warnings: each is shown whole in the

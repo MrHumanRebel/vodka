@@ -823,6 +823,35 @@ pub(crate) struct Listed {
     state: Option<Rc<Stream>>,
 }
 
+#[cfg(test)]
+pub(super) fn replay_record(record: &Record) -> Listed {
+    listed(&record.body(), &mut HashMap::new()).unwrap()
+}
+
+/// Adapted from @frizzynero's Whiskey v0.1.1. A previous draw predicts
+/// alternate state only for the *entire* ordered set of graphics stages.
+/// Collect families before selecting so a late draw can seed an earlier
+/// creation. Borrow the names and return only bounded, distinct PSO keys.
+pub(super) fn sibling_keys(list: &[Listed], drawn: &HashSet<String>, limit: usize) -> HashSet<String> {
+    if limit == 0 || drawn.is_empty() {
+        return HashSet::new();
+    }
+    let families: HashSet<_> = list.iter()
+        .filter(|r| r.shaders.iter().any(|(stage, _)| *stage == "pixel") && drawn.contains(&r.key()))
+        .map(|r| r.shaders.as_slice())
+        .collect();
+    let mut keys = HashSet::new();
+    for record in list {
+        if families.contains(record.shaders.as_slice()) {
+            let key = record.key();
+            if !drawn.contains(&key) && keys.insert(key) && keys.len() == limit {
+                break;
+            }
+        }
+    }
+    keys
+}
+
 /// The reader shares byte-identical streams within one file. A pending
 /// pipeline keeps the decoded state alive. The index only needs a weak
 /// reference so a key lookup alone never pins a full description.
@@ -1062,6 +1091,33 @@ mod stream_tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(!probed_history, "drawn manifest opened hardware");
         assert!(!crate::host::hardware_host_attempted(), "translation cache opened hardware");
+    }
+
+    #[test]
+    fn sibling_selection_is_bounded_by_distinct_states_of_a_drawn_pixel_family() {
+        let record = |mask: u32, stages: &[(&'static str, &str)]| Listed {
+            shaders: stages.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect(),
+            state: Some(Stream::new(&subobject(9, &mask.to_le_bytes()))),
+        };
+        let mesh = ("mesh", "0123456789abcdef");
+        let pixel = ("pixel", "fedcba9876543210");
+        let family = [mesh, pixel];
+        let list = [
+            record(1, &family),
+            record(1, &family),
+            record(2, &[mesh, ("pixel", "9999999999999999")]),
+            record(3, &[("vertex", mesh.1), pixel]),
+            record(4, &[pixel, mesh]),
+            record(5, &[mesh]),
+            record(6, &family),
+            record(7, &[mesh]),
+            record(8, &family),
+        ];
+        let drawn = HashSet::from([list[7].key(), list[8].key()]);
+        assert!(sibling_keys(&list, &drawn, 0).is_empty());
+        assert!(sibling_keys(&list, &HashSet::new(), 2).is_empty());
+        assert_eq!(sibling_keys(&list, &drawn, 1), HashSet::from([list[0].key()]));
+        assert_eq!(sibling_keys(&list, &drawn, 32), HashSet::from([list[0].key(), list[6].key()]));
     }
 
     #[test]

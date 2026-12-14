@@ -3017,6 +3017,11 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 pub mod recording;
 mod thin;
 
+/// Configured Windows priority of the list translators, without starting them.
+pub fn translator_priority() -> i32 {
+    thin::priority()
+}
+
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {

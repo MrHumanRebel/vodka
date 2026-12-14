@@ -485,23 +485,43 @@ fn unspill(
         })
         .collect();
     let mut webs = site_webs(&candidates, &parks, &partner, &graph);
-    for web in &mut webs {
-        let Some(c) = take_pair(&mut free) else {
-            return Vec::new();
-        };
-        web.code = c;
-    }
-    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
-    for &slot in &slots {
-        if codes.iter().any(|c| c.0 == slot) {
-            continue;
+    // A code of its own for every parked lane that has none yet, from the codes `left` has free.
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+    let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
+        let mut out = Vec::new();
+        for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
+            let c = (108..=123)
+                .chain((0..105).rev())
+                .chain(past..255)
+                .find(|&c| left[c])?;
+            left[c] = false;
+            out.push((slot, c as u8));
         }
-        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c]) else {
-            return Vec::new();
-        };
-        free[c] = false;
-        codes.push((slot, c as u8));
-    }
+        Some(out)
+    };
+    // The webs take their pairs first. If they don't all get one, or leave a lane without a
+    // code, no web keeps any: their sites move one scalar at a time like the others.
+    let mut after_webs = free;
+    let web_codes: Option<Vec<u8>> = webs.iter().map(|_| take_pair(&mut after_webs)).collect();
+    let fitted = web_codes.and_then(|c| Some((c, single_codes(after_webs)?)));
+    let singles = match fitted {
+        Some((web_codes, singles)) => {
+            for (web, c) in webs.iter_mut().zip(web_codes) {
+                web.code = c;
+            }
+            singles
+        }
+        None if !crate::paired_shadows() => return Vec::new(),
+        None => {
+            webs.clear();
+            let Some(singles) = single_codes(free) else {
+                return Vec::new();
+            };
+            singles
+        }
+    };
+    codes.extend(singles);
+    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
     let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction {

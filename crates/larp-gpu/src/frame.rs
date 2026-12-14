@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub mod mip_limits;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -74,12 +76,14 @@ struct FrameClock {
     timer: Option<Clock>,
     configured_fps: Option<u32>,
     live: Option<(Duration, u64)>,
+    mip_sample: Option<mip_limits::Sample>,
 }
 
 static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     timer: None,
     configured_fps: None,
     live: None,
+    mip_sample: None,
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
@@ -294,6 +298,7 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        mip_limits::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

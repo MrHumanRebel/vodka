@@ -4,7 +4,8 @@
 //! `LARP_LOG=larp_loader=trace,info`. A plain release build logs info
 //! and above whatever the filter asks for; a build with the `diagnostics`
 //! feature can log every level and by default logs the layer's own debug
-//! lines too.
+//! lines too. Set `LARP_LOG_FILE` to an absolute path to mirror the same
+//! events to a plain-text file, replacing the previous run's log.
 //!
 //! # Levels
 //!
@@ -40,6 +41,10 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::fs::File;
+use std::path::Path;
+use std::sync::Mutex;
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -66,7 +71,32 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
-    let _ = tracing_subscriber::registry()
+    let path = std::env::var_os("LARP_LOG_FILE");
+    let _ = subscriber(filter, path.as_deref().map(Path::new)).try_init();
+}
+
+fn open_log(path: &Path) -> anyhow::Result<File> {
+    anyhow::ensure!(path.is_absolute(), "expected an absolute log path");
+    crate::ensure_outside_repo(path)?;
+    Ok(File::create(path)?)
+}
+
+fn subscriber(filter: EnvFilter, path: Option<&Path>) -> impl tracing::Subscriber + Send + Sync {
+    // Proton can lose stderr. Keep both outputs under the same level and target filters.
+    let file_layer =
+        path.filter(|path| !path.as_os_str().is_empty())
+            .and_then(|path| match open_log(path) {
+                Ok(file) => Some(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(Mutex::new(file)),
+                ),
+                Err(error) => {
+                    eprintln!("logging: cannot open {path:?}: {error}, continuing with stderr");
+                    None
+                }
+            });
+    tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
@@ -74,5 +104,45 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
-        .try_init();
+        .with(file_layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Scratch;
+    use std::fs;
+
+    #[test]
+    fn log_mirrors_filtered_events_as_plain_text_for_the_current_run() {
+        let dir = Scratch::new("log");
+        let path = dir.0.join("last run.log");
+        fs::write(&path, "previous run").unwrap();
+        let sub = subscriber(EnvFilter::new("warn"), Some(&path));
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!("filtered out");
+            tracing::warn!("current run");
+        });
+        let log = fs::read_to_string(&path).unwrap();
+        assert!(log.contains("current run"));
+        assert!(!log.contains("previous run"));
+        assert!(!log.contains("filtered out"));
+        assert!(!log.contains('\x1b'));
+    }
+
+    #[test]
+    fn disabled_or_unavailable_log_keeps_stderr_enabled() {
+        let dir = Scratch::new("log-fallback");
+        let path = dir.0.join("last-run.log");
+        fs::write(&path, "keep").unwrap();
+        for dest in [None, Some(Path::new("")), Some(dir.0.as_path())] {
+            let sub = subscriber(EnvFilter::new("info"), dest);
+            tracing::subscriber::with_default(sub, || {
+                assert!(tracing::enabled!(tracing::Level::INFO))
+            });
+        }
+        fs::write(dir.0.join(crate::policy::ROOT_MARKER), "").unwrap();
+        assert!(open_log(&path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    }
 }

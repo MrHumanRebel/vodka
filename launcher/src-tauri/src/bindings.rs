@@ -130,7 +130,7 @@ impl Default for Bindings {
             ("MoveLeft", &["A"][..]),
             ("MoveRight", &["D"][..]),
             // Default is empty because A = Shift, Enter maps Shift directly to
-            // Run/Sprint on GTA VI's Classic scheme without crouching.
+            // Run/Sprint on the Classic scheme without crouching.
             ("Sprint", &[][..]),
             ("RT", &["Mouse1"][..]),
             ("LT", &["Mouse2"][..]),
@@ -426,6 +426,39 @@ pub fn parse(text: &str) -> Result<Bindings> {
     parse_with_extras(text, |_| {})
 }
 
+// The editor preserves hex spellings. For legacy layout detection they
+// represent the same physical keys as the stock names in the runtime.
+fn stock_key_name(key: &str) -> String {
+    match key {
+        "0x01" => "Mouse1",
+        "0x02" => "Mouse2",
+        "0x04" => "Mouse3",
+        "0x05" => "Mouse4",
+        "0x06" => "Mouse5",
+        "0x08" => "Backspace",
+        "0x09" => "Tab",
+        "0x0D" => "Enter",
+        "0x10" => "Shift",
+        "0x11" => "Ctrl",
+        "0x12" => "Alt",
+        "0x14" => "CapsLock",
+        "0x1B" => "Esc",
+        "0x20" => "Space",
+        "0x25" => "Left",
+        "0x26" => "Up",
+        "0x27" => "Right",
+        "0x28" => "Down",
+        _ => {
+            if let Some(hex) = key.strip_prefix("0x")
+                && let Ok(vk @ b'A'..=b'Z') = u8::from_str_radix(hex, 16)
+            {
+                return char::from(vk).to_string();
+            }
+            key
+        }
+    }.to_owned()
+}
+
 fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings> {
     let defaults = Bindings::default();
     let mut b = Bindings {
@@ -448,6 +481,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             .map(|&k| (k.to_owned(), Vec::new()))
             .collect(),
     };
+    let mut explicit_layout = false;
     let mut sprint_mode_set = false;
     let mut sensitivity_set = false;
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
@@ -523,6 +557,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             continue;
         }
         if key.eq_ignore_ascii_case("AutoPadLayout") || key.eq_ignore_ascii_case("auto_pad_layout") {
+            explicit_layout = true;
             b.auto_pad_layout = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid AutoPadLayout"))?;
             continue;
@@ -607,6 +642,23 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             }
             b.keys.insert(action.to_owned(), keys);
         }
+    }
+    // Match runtime migration before an unrelated launcher edit can persist
+    // an implicit choice. A missing Focus line is CapsLock alone in game.
+    if !explicit_layout && !seen_actions.is_empty() {
+        b.auto_pad_layout = seen_actions.contains("Focus") && defaults.keys.iter().all(|(action, stock)| {
+            let mut effective = Vec::new();
+            for key in &b.keys[action] {
+                let key = stock_key_name(key);
+                if !effective.contains(&key) {
+                    effective.push(key);
+                }
+                if SINGLE_KEY_ACTIONS.contains(&action.as_str()) {
+                    break;
+                }
+            }
+            effective == *stock
+        });
     }
     Ok(b)
 }
@@ -878,8 +930,8 @@ mod tests {
         let initial = load(&path).unwrap();
         let original = initial.bindings.unwrap();
         let mut ui = serde_json::to_value(&original).unwrap();
-        assert_eq!(ui["autoPadLayout"], true);
-        ui["autoPadLayout"] = false.into();
+        assert_eq!(ui["autoPadLayout"], false);
+        ui["invertY"] = true.into();
         let edited = serde_json::from_value(ui).unwrap();
         let saved = edit(&path, &initial.source, Some(edited)).unwrap().bindings.unwrap();
         assert!(!saved.auto_pad_layout);
@@ -895,9 +947,32 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("AutoPadLayout = ").count(), 1);
         assert!(!text.contains("auto_pad_layout"));
-        assert_eq!(parse(&text).unwrap(), original);
+        assert_eq!(parse(&text).unwrap(), Bindings { auto_pad_layout: true, ..original });
         assert!(parse("AutoPadLayout = invalid").is_err());
         assert!(reset(&path).unwrap().bindings.unwrap().auto_pad_layout);
+    }
+
+    #[test]
+    fn legacy_auto_layout_compares_keys_after_backfill_and_respects_explicit_choices() {
+        let legacy = format_ini(&Bindings::default()).lines()
+            .filter(|line| !["AutoPadLayout", "Horn", "AircraftPitch", "AircraftGear"]
+                .iter().any(|name| line.starts_with(name)))
+            .collect::<Vec<_>>().join("\n");
+        let stock = legacy.replace("Shift, Enter", "0x10, Return").replace("Ctrl", "Control")
+            .replace("MoveUp = W", "MoveUp = 0x57").replace("0.135", "0.2");
+        assert!(parse(&stock).unwrap().auto_pad_layout);
+        assert!(!parse(&format!("{stock}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
+        for custom in [
+            legacy.replace("B = R, Backspace", "B = C, Backspace"),
+            legacy.replace("LS = Ctrl", "LS = none"),
+            legacy.replace("MoveUp = W", "MoveUp = Z"),
+            legacy.replace("SwitchShoulder = X", "SwitchShoulder = Z"),
+            "A = Space\nB = Ctrl\nLS = Shift\nX = R".to_owned(),
+        ] {
+            assert!(!parse(&custom).unwrap().auto_pad_layout, "{custom}");
+            assert!(!parse(&format!("{custom}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
+            assert!(parse(&format!("{custom}\nauto_pad_layout = 1")).unwrap().auto_pad_layout);
+        }
     }
 
     #[test]

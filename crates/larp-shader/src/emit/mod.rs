@@ -96,6 +96,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod abi;
 mod alike;
 mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
@@ -132,14 +133,22 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
+pub use lower::{
+    host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia,
+    set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,
+};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
+    PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
+    SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
+    USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
+    view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -202,6 +211,12 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// DXIL intrinsics instead of multi-instruction NaN/signed-zero/software
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
+
+/// In a program with a float class check, keep the exact legacy multiply
+/// only where a class check, an ordered or unordered compare, or a strict
+/// output can read the product (its backward cone), and take the host
+/// multiply elsewhere as programs without a check do.
+pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -298,9 +313,9 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
     let default = if amd && lighting_override(amd_fast) != Some(true) {
-        all & !(FAST_FP | FAST_MUL_LEGACY)
+        all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
     } else {
         all
     };
@@ -334,7 +349,7 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
 #[test]
 fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
     assert_ne!(strict, all);
     for mask in [None, Some(""), Some("bogus")] {
         for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
@@ -360,7 +375,7 @@ fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
         assert!(!rx_9000_device(0x1002, id));
     }
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
     for mask in [None, Some(""), Some("bad")] {
         for fast in [None, Some(""), Some("invalid"), Some("1"), Some(" ON ")] {
             assert_eq!(ShaderPasses::new(mask, fast).rx_9000, all);
@@ -461,11 +476,62 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Static table-bound constant buffers promoted to native root CBVs
+    /// (`b<b_reg>` in [`ROOT_CBV_SPACE`]): `(b_reg, table_root_slot, table_entry_index)`.
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// Static read-only constant-offset table buffer SRVs promoted to native root
+    /// SRVs (`t<t_reg>` in [`ROOT_CBV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, max_bytes)`.
+    pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
+    /// Static read-only table SRVs (dynamic-offset raw buffers and textures/typed buffers)
+    /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
+    /// `1,2,4,5,6,7,10,11` with bit `0x80` set for unsigned-integer typed views.
+    pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
+    /// How many of [`Self::promoted_table_srvs`], counted from its end, share
+    /// one root descriptor table (a *bundle*, `LARP_BUNDLE_TABLE_SRVS`).
+    pub promoted_bundle: u8,
+    /// Sampler tables bound as root descriptor tables (`s<s_reg>..` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`], `LARP_PROMOTE_SAMPLERS`):
+    /// `(first_s_reg, table_root_slot, first_entry, count)`.
+    pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
+    /// Static table UAVs promoted to a 1-DWORD root descriptor table
+    /// (`u<u_reg>` in [`PROMOTED_TABLE_SRV_SPACE`], `LARP_PROMOTE_TABLE_UAVS`):
+    /// `(u_reg, table_root_slot, table_entry_index, dxil_shape)`.
+    pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
+    /// Number of planned raw table SRVs (`t0..t(base-1)`) ahead of any promoted
+    /// raw table UAVs in `USER_PROMOTED_SRV_SHIFTS`.
+    pub raw_uav_shift_base: u8,
+    /// True when non-heap [`SLOT_TABLES`] words pack `(shift >> 2)` in bits
+    /// `28..29` (`SHIFT_PACK_SHIFT`).
+    pub packed_shifts: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
+
+/// The most DWORDs a D3D12 root signature holds.
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The most root-signature DWORDs one stage's parameters may take while it
+/// carries promoted bindings (`LARP_ROOT_BUDGET_GUARD`).
+pub fn stage_root_cap(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => ROOT_SIGNATURE_DWORDS,
+        HwStage::Ps => 36,
+        _ => 28,
+    }
+}
+
+/// The root-signature DWORDs of one stage's parameters as `larp-gpu`
+/// declares them (`pipeline/host.rs`).
+pub fn root_dwords_of(user_dwords: u32, root_cbvs: &[u8], root_srvs: &[u8], root_uavs: &[u8], tables: u32) -> u32 {
+    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum();
+    let uavs: u32 = root_uavs.iter().map(|&s| if s < 64 { 1 } else { 2 }).sum();
+    user_dwords + 2 * root_cbvs.len() as u32 + srvs + uavs + tables
+}
 
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
@@ -479,6 +545,58 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// The root-signature DWORDs this stage's parameters take ([`root_dwords_of`]).
+    pub fn root_dwords(&self) -> u32 {
+        root_dwords_of(
+            self.user_data_dwords(),
+            &self.root_cbvs,
+            &self.root_srvs,
+            &self.root_uavs,
+            promoted_tables_of(
+                self.promoted_table_srvs.len(),
+                self.promoted_bundle,
+                self.promoted_samplers.len(),
+                self.promoted_table_uavs.len(),
+            ),
+        )
+    }
+
+    /// The entries of [`Self::promoted_table_srvs`] that have a root
+    /// descriptor table each, and those of the bundle ([`Self::promoted_bundle`]).
+    pub fn table_srv_split(&self) -> (&[(u8, u8, u32, u8)], &[(u8, u8, u32, u8)]) {
+        let n = self.promoted_table_srvs.len();
+        let bundled = bundle_len(n, self.promoted_bundle);
+        self.promoted_table_srvs.split_at(n - bundled)
+    }
+
+    /// The bundle's range: its first register and its descriptor count.
+    pub fn bundle_range(&self) -> Option<(u8, u8)> {
+        let (_, bundled) = self.table_srv_split();
+        let (first, last) = (bundled.first()?.0, bundled.last()?.0);
+        Some((first, last.checked_sub(first)?.checked_add(1)?))
+    }
+
+    /// Whether any binding of the stage was promoted out of its tables.
+    pub fn has_promotions(&self) -> bool {
+        !(self.promoted_cbvs.is_empty()
+            && self.promoted_srvs.is_empty()
+            && self.promoted_table_srvs.is_empty()
+            && self.promoted_samplers.is_empty()
+            && self.promoted_table_uavs.is_empty())
+    }
+}
+
+/// How many of `n` promoted table SRVs a bundle of `bundle` holds.
+pub fn bundle_len(n: usize, bundle: u8) -> usize {
+    let b = usize::from(bundle).min(n);
+    if b >= 2 { b } else { 0 }
+}
+
+/// The root descriptor tables the promoted bindings take, a DWORD each.
+pub fn promoted_tables_of(table_srvs: usize, bundle: u8, samplers: usize, table_uavs: usize) -> u32 {
+    let bundled = bundle_len(table_srvs, bundle);
+    (table_srvs - bundled + usize::from(bundled != 0) + samplers + usize::from(table_uavs != 0)) as u32
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -531,6 +649,44 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
+/// A pixel variant paired only with a reduced mesh output signature.
+/// Preserve the normal and quad variants' original interpolation and ABI.
+pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader, ShaderError> {
+    lower::with_linked_pixel(|| {
+        let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
+        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    })
+}
+
+/// Oversized mesh stages cache a depth-only form. A color pipeline must
+/// link these against its actual pixel signature before PSO creation. Keep
+/// the same root ABI and never infer reachability from a shader hash.
+pub fn link_mesh(
+    original: &[u8], cached: &[u8], pixel: &[u8], lean: bool,
+) -> Result<Option<HostShader>, ShaderError> {
+    let element_count = |bytes: &[u8]| -> Result<u32, ShaderError> {
+        let c = Container::parse(bytes)?;
+        c.part(FourCC::OSG1).map_or(Ok(0), |part| crate::dxbc::u32_at(part.data, 0))
+    };
+    if element_count(original)? <= element_count(cached)? {
+        return Ok(None);
+    }
+    let ps = Container::parse(pixel)?;
+    let mut inputs = Vec::new();
+    if let Some(part) = ps.part(FourCC::ISG1) {
+        inputs = signature(part.data)?;
+        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.usage = part.data.get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
+        }
+    }
+    lower::with_mesh_inputs(inputs, || {
+        let emit = || translate(original);
+        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    }).map(Some)
+}
+
 /// [`translate`] of a pixel program's container, as the variant that takes the
 /// quad sample mask: the program begins by killing every pixel whose bit of the
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
@@ -579,6 +735,14 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
         lds_meetings: [0; 2],
     })
 }
@@ -1817,6 +1981,14 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        promoted_cbvs: l.promoted_cbvs,
+        promoted_srvs: l.promoted_srvs,
+        promoted_table_srvs: l.promoted_table_srvs,
+        promoted_bundle: l.promoted_bundle,
+        promoted_samplers: l.promoted_samplers,
+        promoted_table_uavs: l.promoted_table_uavs,
+        raw_uav_shift_base: l.raw_uav_shift_base,
+        packed_shifts: l.packed_shifts,
     };
     Ok((
         Form {
@@ -2150,6 +2322,14 @@ mod paired_retry_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         }
     }
 

@@ -50,6 +50,8 @@ const TIER_DRAWN: u8 = 1;
 const TIER_NO_DEPTH_SHADOW: u8 = 2;
 /// Remaining non-depth-tested graphics pipelines (lighting, post-FX, UI, decals).
 const TIER_NO_DEPTH_OTHER: u8 = 3;
+/// Optional predictions are never counted as prior draws.
+const TIER_PREDICTED: u8 = 4;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -126,7 +128,7 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, _) => None,
         (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
@@ -359,7 +361,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
-    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
+    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
@@ -464,6 +466,12 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
+        if tier == TIER_PREDICTED {
+            // Recheck at execution: live creation and replay can run far
+            // ahead of the workers. Never spend the streaming reserve.
+            return prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
+                && preload_allowed_for(tier);
+        }
         (tier != TIER_NONE && preload_allowed_for(tier))
             || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
     }
@@ -521,6 +529,15 @@ impl Pending {
         // loaded from disk blobs into RAM at startup, eliminating multi-second
         // mid-gameplay draw-thread stalls.
         let keep_preload = self.should_preload_keep();
+        // Lazy mode has no obligation to populate a blob for a prediction
+        // refused under pressure. A concurrent draw still wins under QUEUE.
+        if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
+            && self.release_unasked(false)
+        {
+            PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            notify_done();
+            return;
+        }
         let is_compute = self.computes();
         let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
         #[cfg(feature = "diagnostics")]
@@ -682,12 +699,16 @@ impl Pending {
     /// Releases a passed-over warming pipeline if no draw asked for it
     /// meanwhile; returns `true` when released.
     fn release_if_unasked(&self) -> bool {
+        self.release_unasked(true)
+    }
+
+    fn release_unasked(&self, warmed: bool) -> bool {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
         if !asked {
             #[cfg(feature = "diagnostics")]
             self.evidence.make_kind.store(DropEvidence::UNDECIDED, Ordering::Relaxed);
-            self.warmed.store(true, Ordering::Relaxed);
+            self.warmed.store(warmed, Ordering::Relaxed);
             self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         }
         !asked
@@ -1268,6 +1289,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             frame,
             being_made = waiting(),
             shaders = ?p.shaders,
+            key = %p.key(),
+            prior_draw = prior_draws().contains(p.key()),
+            tier = p.preload_tier(),
+            warmed = p.warmed.load(Ordering::Relaxed),
             "pipeline: stall on draw/dispatch"
         );
     }
@@ -1645,8 +1670,120 @@ fn prior_quads() -> &'static HashSet<String> {
     QUADS.get_or_init(super::created::quads)
 }
 
+// Whiskey v0.1.1 (@frizzynero) identified these exact stage pairs and
+// the 8755... mesh. The other mesh blocked a local first draw at zero RTs.
+// A material using the same mesh is a different candidate.
+fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
+    let (first, pixel) = match (a, b) {
+        (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
+        _ => return false,
+    };
+    matches!((first, pixel),
+        // Three open-world first-use stalls (625-1286 ms). Ten recorded
+        // state combinations. Use the exact pair, never all materials of a mesh.
+        (("mesh", "d04087a4bd8de86b"), "31d101adb46262b6") |
+        (("mesh", "70c4f59493d78540"), "3212e1d185104746") |
+        (("mesh", "d04087a4bd8de86b"), "d5ac07c00db5790d") |
+        // First visits to the full-coverage UHD shop and following scene.
+        (("mesh", "674e860f9713b8ce"), "fb93cb23cbe58dc0") |
+        (("mesh", "c0b56ee903fc6dfb"), "87649fe3f22a8ade") |
+        (("mesh", "235e56869c1ea883"), "62f761fb777fc811") |
+        (("mesh", "437f1c94d0cac7d3"), "fc1cab9b70dd327a") |
+        (("mesh", "5fa075058694eb75"), "de9dbcece5957319") |
+        (("mesh", "190b97af9168d89f"), "498ee7c94137af1e") |
+        (("vertex", "0260409b066ffdbe"), "cf9264a021fd83a4") |
+        (("vertex", "0260409b066ffdbe"), "4144eaa5e864f64c") |
+        (("mesh", "49c2ee5f1a758bf0"), "726bf0324e615ffd") |
+        (("vertex", "dfafaf385b2f94e8"), "3fcf2e878b000017") |
+        (("mesh", "f967ec7ce0b9a469"), "7e32d16aaae63999") |
+        (("mesh", "afa8b72f7a6e0236"), "5a85914b4dbf77fa") |
+        (("vertex", "6afab03d484fdba3"), "397891dd39597b0b") |
+        (("mesh", "51143b3b48a006c2"), "5a85914b4dbf77fa") |
+        (("vertex", "f9d0d11bffca1372"), "84115dd138edbac6")
+    )
+}
+
+/// Leave room for the observed mesh even when many material states are
+/// listed first. Apply the same limits before resolving and at admission.
+fn cut_limit<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    zero_targets: impl Fn() -> bool,
+) -> usize {
+    match (stages.next(), stages.next(), stages.next()) {
+        (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
+        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
+        (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
+        _ => 0,
+    }
+}
+
+// Keep the two experiments independent and opt-in. The old drawn-only,
+// off and explicit broad modes retain their existing semantics.
+#[derive(Clone, Copy, Default)]
+struct Predictions {
+    cuts: bool,
+    siblings: bool,
+}
+
+fn predictions() -> Predictions {
+    static PLAN: OnceLock<Predictions> = OnceLock::new();
+    *PLAN.get_or_init(|| {
+        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+        let cuts = enabled("LARP_CUT_PSO_PRELOAD");
+        let siblings = enabled("LARP_WARM_SIBLINGS");
+        if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
+            Predictions { cuts, siblings }
+        } else {
+            Predictions::default()
+        }
+    })
+}
+
+// Per process, base PSOs only. Avoid the much broader 1,536-sibling
+// working set and never manufacture quad history from a prediction.
+const CUT_LIMIT: usize = 64;
+const SIBLING_LIMIT: usize = 128;
+static CUTS: AtomicUsize = AtomicUsize::new(0);
+static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
+    memory.is_some_and(|(commit, ram)| commit.min(ram) >= PRELOAD_UNSEEN_FLOOR_BYTES)
+        && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
+}
+
+fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
+    if p.computes() || p.base.is_some() {
+        return;
+    }
+    let tier = p.preload_tier();
+    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!lazy && tier == TIER_NO_DEPTH_SHADOW) {
+        return;
+    }
+    let limit = if cuts {
+        cut_limit(
+            p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
+            || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
+        )
+    } else {
+        0
+    };
+    if limit != 0 {
+        // The list reader and the title may race to admit the same key.
+        if count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).is_err() {
+            return;
+        }
+    } else if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
+        return;
+    }
+    if p.preload_tier.compare_exchange(tier, TIER_PREDICTED, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        && limit != 0
+    {
+        count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
-    !lazy || compute || tier == TIER_DRAWN
+    !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
 }
 
 /// Compute dispatches are synchronous. Deferring them to their first
@@ -1656,23 +1793,27 @@ fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static START: std::sync::Once = std::sync::Once::new();
     let lazy = lazy_pipelines();
+    let plan = predictions();
     START.call_once(|| {
         let replay_drawn = lazy
             && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_some_and(|v| v == "1")
             && preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).is_some()
             && (!prior_draws().is_empty() || !prior_quads().is_empty());
-        if lazy && !replay_drawn {
+        let predict_list = plan.cuts || (plan.siblings && !prior_draws().is_empty());
+        if lazy && !replay_drawn && !predict_list {
             set_worker_phase(&HOLD, true);
             tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
             progress();
         } else {
-            listed(lazy);
+            listed(lazy, replay_drawn, plan);
         }
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
+    } else if plan.cuts {
+        mark_prediction(&p, lazy, true, false, &CUTS);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
@@ -1704,6 +1845,36 @@ fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) ->
     (variant || drawn.contains(key), variant)
 }
 
+/// Select by recorded stage names and original state before resolving any
+/// containers. Exact history never consumes the optional prediction budget.
+fn select_lazy(
+    list: &mut Vec<super::created::Listed>,
+    history: Option<(&HashSet<String>, &HashSet<String>)>,
+    siblings: &HashSet<String>,
+    predict_cuts: bool,
+) {
+    let mut cuts = 0;
+    list.retain(|record| {
+        if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
+            return false;
+        }
+        if history.is_some() || !siblings.is_empty() {
+            let key = record.key();
+            if siblings.contains(&key) || history.is_some_and(|(drawn, quads)| drawn_history(&key, drawn, quads).0) {
+                return true;
+            }
+        }
+        if predict_cuts && cuts < cut_limit(
+            record.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
+            || record.graphics().is_none_or(|g| g.targets.NumRenderTargets == 0),
+        ) {
+            cuts += 1;
+            return true;
+        }
+        false
+    });
+}
+
 /// Queues the pipelines the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1719,9 +1890,9 @@ fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) ->
 /// which pipelines fade is said only at the draw, but a creation
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do. The optional lazy replay is deliberately narrower:
-/// only the exact recorded base and variant keys are eligible.
-fn listed(drawn_only: bool) {
+/// creations do. Lazy replay uses exact mask history. Optional predictions
+/// add only bounded base keys before loading any shader containers.
+fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
@@ -1729,7 +1900,7 @@ fn listed(drawn_only: bool) {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
         // disk are passed over undescribed (`Pending::make`).
-        if !drawn_only {
+        if !lazy {
             // The manifest (which hashes the executable) loads while the
             // blob folder's index is scanned (larpcity/larp#2843).
             std::thread::scope(|s| {
@@ -1738,20 +1909,28 @@ fn listed(drawn_only: bool) {
                 let _ = index.join();
             });
         }
+        let predict = (plan.cuts || plan.siblings)
+            && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
+        if lazy && !replay_drawn && !predict {
+            tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
+            return;
+        }
         let mut list = super::created::list();
         let with_variant = prior_quads();
         let drawn_keys = prior_draws();
         let count = list.len();
+        let siblings = if predict && plan.siblings {
+            super::created::sibling_keys(&list, drawn_keys, SIBLING_LIMIT)
+        } else {
+            HashSet::new()
+        };
         // Some world geometry is created for the first time mid-drive.
         // Lazy creation alone cannot prepare it before the immediate draw.
         // Filter before resolving shaders so unused permutations retain
         // neither a container nor a shared Pending for the entire session.
-        let mut containers = if drawn_only {
-            list.retain(|record| {
-                !record.shaders.is_empty()
-                    && !matches!(record.shaders.as_slice(), [only] if only.0 == "compute")
-                    && drawn_history(&record.key(), drawn_keys, with_variant).0
-            });
+        let mut containers = if lazy {
+            let history = replay_drawn.then_some((drawn_keys, with_variant));
+            select_lazy(&mut list, history, &siblings, predict && plan.cuts);
             let hashes = list.iter().flat_map(|record| record.shaders.iter().map(|(_, h)| h.as_str())).collect();
             super::created::selected_containers(&hashes)
         } else {
@@ -1769,7 +1948,7 @@ fn listed(drawn_only: bool) {
                 .collect();
             let Some(shaders) = shaders else {
                 // Even an unavailable shader can identify targets for other records.
-                if !drawn_only && !with_variant.is_empty()
+                if !lazy && !with_variant.is_empty()
                     && with_variant.contains(&listed.key())
                     && let Some(g) = listed.graphics()
                 {
@@ -1779,13 +1958,13 @@ fn listed(drawn_only: bool) {
                 return None;
             };
             let p = Pending::new(shaders, listed.graphics());
-            if drawn_only && listed_quad_key(&listed.shaders, &p).as_ref() != p.key() {
+            if lazy && listed_quad_key(&listed.shaders, &p).as_ref() != p.key() {
                 // A shared container resolved with a different stage.
                 // Let live creation supply this record instead.
                 without_shader += 1;
                 return None;
             }
-            if !drawn_only && !with_variant.is_empty()
+            if !lazy && !with_variant.is_empty()
                 && let Some(g) = &p.graphics
                 && with_variant.contains(listed_quad_key(&listed.shaders, &p).as_ref())
             {
@@ -1793,16 +1972,26 @@ fn listed(drawn_only: bool) {
             }
             Some(shared(p))
         });
+        let mut related_preloads = 0;
         let mut enqueue = |p: Arc<Pending>, variant: bool| {
-            if drawn_only || drawn_keys.contains(p.key()) {
+            if (lazy && variant) || drawn_keys.contains(p.key()) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
+            } else if predict {
+                let sibling = siblings.contains(p.key());
+                mark_prediction(&p, lazy, plan.cuts, sibling, &CUTS);
+                if sibling && p.preload_tier() == TIER_PREDICTED {
+                    related_preloads += 1;
+                }
+            }
+            if !preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+                return;
             }
             queue(&p);
             queued += 1;
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                if drawn_only || drawn_keys.contains(q.key()) {
+                if lazy || drawn_keys.contains(q.key()) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
@@ -1810,7 +1999,7 @@ fn listed(drawn_only: bool) {
                 variants += 1;
             }
         };
-        if drawn_only {
+        if lazy {
             for p in resolved {
                 let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
                 enqueue(p, variant);
@@ -1830,7 +2019,8 @@ fn listed(drawn_only: bool) {
         }
         tracing::info!(
             listed = count,
-            drawn_only,
+            drawn_only = lazy && replay_drawn && !predict,
+            related_preloads,
             selected,
             stored_shaders,
             queued,
@@ -1962,6 +2152,8 @@ pub fn wait_until_all_made() {
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
+        cut_preloads = CUTS.load(Ordering::Relaxed),
+        predictions_skipped = PREDICTIONS_SKIPPED.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
     #[cfg(feature = "replay")]
@@ -2471,7 +2663,7 @@ impl Queue {
             match p.preload_tier() {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
-                TIER_NO_DEPTH_OTHER => self.preload_other.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER | TIER_PREDICTED => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
         }
@@ -3780,6 +3972,118 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn lazy_replay_can_select_the_recorded_transition_before_its_first_draw() {
+        use super::super::created::{Record, replay_record};
+        let mesh = test_shader("mesh", "308fb94acd6bff45");
+        let mut base = Record::new(true);
+        base.shader(&mesh);
+        let mut material = Record::new(true);
+        material.shader(&mesh);
+        material.shader(&test_shader("pixel", "84115dd138edbac6"));
+        let records = || vec![replay_record(&material), replay_record(&base)];
+        let empty = HashSet::new();
+        let mut list = records();
+        select_lazy(&mut list, None, &empty, false);
+        assert!(list.is_empty());
+        let mut list = records();
+        select_lazy(&mut list, None, &empty, true);
+        assert_eq!(list.len(), 1);
+        let live = Pending::new(vec![mesh.clone()], Some(Arc::new(GraphicsState::default())));
+        assert_eq!(list[0].key(), live.key());
+        let mut list = records();
+        let drawn = HashSet::from([list[0].key()]);
+        select_lazy(&mut list, Some((&drawn, &empty)), &empty, true);
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn transition_stages_require_the_exact_material_or_zero_target_mesh() {
+        let mesh = ("mesh", "308fb94acd6bff45");
+        let other = ("mesh", "87558b78c7580ac2");
+        let vertex = ("vertex", "0260409b066ffdbe");
+        let pixel = ("pixel", "cf9264a021fd83a4");
+        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true) > 0;
+        assert!(matches(&[mesh]) && matches(&[other]));
+        assert_eq!(cut_limit([mesh].into_iter(), || false), 0);
+        assert!(!matches(&[("vertex", mesh.1)]));
+        assert!(!matches(&[mesh, pixel]));
+        assert!(matches(&[vertex, pixel]) && matches(&[pixel, vertex]));
+        assert!(!matches(&[("mesh", vertex.1), pixel]));
+        assert!(!matches(&[vertex, ("pixel", "84115dd138edbac6")]));
+        assert!(!matches(&[vertex, pixel, mesh]));
+    }
+
+    #[test]
+    fn lazy_transition_uses_one_base_slot_and_preserves_draw_history() {
+        let mesh = || Arc::new(Pending::new(
+            vec![test_shader("mesh", "308fb94acd6bff45")],
+            Some(Arc::new(GraphicsState::default())),
+        ));
+        let count = AtomicUsize::new(CUT_LIMIT - 1);
+        let p = mesh();
+        assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
+        assert!(!preload_on_creation(true, false, p.preload_tier()));
+        mark_prediction(&p, true, false, false, &count);
+        mark_prediction(&p, false, true, false, &count);
+        assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
+        let other = Pending::new(vec![test_shader("mesh", "87558b78c7580ac2")], None);
+        mark_prediction(&other, true, true, false, &count);
+        assert_ne!(other.preload_tier(), TIER_PREDICTED);
+        mark_prediction(&p, true, true, false, &count);
+        mark_prediction(&p, true, true, false, &count);
+        assert_eq!(count.load(Ordering::Relaxed), CUT_LIMIT);
+        assert_eq!(p.preload_tier(), TIER_PREDICTED);
+        assert!(preload_on_creation(true, false, p.preload_tier()));
+        let excess = mesh();
+        mark_prediction(&excess, true, true, false, &count);
+        assert_ne!(excess.preload_tier(), TIER_PREDICTED);
+        let quad = Pending::quad_of(&p);
+        mark_prediction(&quad, true, true, true, &AtomicUsize::new(0));
+        assert_eq!(quad.preload_tier(), TIER_NONE);
+        p.mark_preload_drawn();
+        mark_prediction(&p, true, true, true, &AtomicUsize::new(0));
+        assert_eq!(p.preload_tier(), TIER_DRAWN);
+    }
+
+    #[test]
+    fn predictions_need_both_ram_limits_and_the_cards_streaming_reserve() {
+        let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
+        let ram = Some((floor, floor));
+        let mut card = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        card.used = card.target() - card.reserve();
+        assert!(prediction_room(ram, Some(card)));
+        assert!(!prediction_room(None, Some(card)));
+        assert!(!prediction_room(ram, None));
+        assert!(!prediction_room(Some((floor - 1, floor)), Some(card)));
+        assert!(!prediction_room(Some((floor, floor - 1)), Some(card)));
+        card.used += 1;
+        assert!(!prediction_room(ram, Some(card)));
+        use PreloadNoDepthMode::*;
+        assert_eq!(preload_floor_for(Auto, TIER_PREDICTED), Some(floor));
+        for mode in [Off, Drawn, All, Force] {
+            assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
+        }
+    }
+
+    #[test]
+    fn refused_sibling_remains_requestable_without_claiming_a_warm_blob() {
+        let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
+        mark_prediction(&p, true, false, true, &AtomicUsize::new(0));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        assert_eq!(queue.preload_other.len(), 1);
+        assert!(queue.preload_drawn.is_empty());
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        assert!(p.release_unasked(false));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        p.asked.store(1951, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        assert!(!p.release_unasked(false));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
     #[test]

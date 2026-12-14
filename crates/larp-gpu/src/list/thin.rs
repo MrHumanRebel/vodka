@@ -523,8 +523,14 @@ fn trace_us() -> u64 {
 }
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
+/// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
+/// `Pool::Bind` / allocator VRAM.
+const BACKS_MOST: usize = 48;
+
+/// Lists of ours no recording uses, split by host command list type:
+/// `[0]` direct, `[1]` compute (`kind == 2`).
+static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -842,9 +848,9 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
+            let pool = usize::from(compute_for(self.kind));
             let keep = {
-                let mut backs = held(&BACKS);
+                let mut backs = held(&BACKS[pool]);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -867,7 +873,7 @@ impl Drop for Recording {
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
     let kept = {
-        let mut backs = held(&BACKS);
+        let mut backs = held(&BACKS[usize::from(compute)]);
         let at = backs.iter().rposition(|&back| {
             // SAFETY: a list of ours nobody uses.
             let host = unsafe { &(*(back as *const List)).host };
@@ -904,12 +910,18 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
+fn priority_for(asked: Option<&str>) -> i32 {
+    i32::from(!matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")))
+}
+
+pub(super) fn priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| priority_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+}
+
 fn start() {
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let boost_prio = priority() > 0;
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -2007,6 +2019,16 @@ const MINE: [(usize, *const ()); 56] = [
 mod scheduler_tests {
     use super::*;
 
+    #[test]
+    fn translator_priority_preserves_the_existing_normal_overrides() {
+        for asked in [None, Some("fast"), Some("Normal"), Some("")] {
+            assert_eq!(priority_for(asked), 1);
+        }
+        for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+            assert_eq!(priority_for(Some(asked)), 0);
+        }
+    }
+
     fn job(required: bool) -> Arc<Recording> {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
@@ -2599,5 +2621,13 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn backs_cache_is_tightly_bounded_well_below_whiskey() {
+        // Direct + compute back-list cache stays <= 96 total (NOT Whiskey's 512)
+        // so idle back-lists cannot hoard Bind/upload VRAM.
+        assert!(super::BACKS_MOST <= 48);
+        assert!(super::BACKS_MOST * 2 <= 96);
     }
 }

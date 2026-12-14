@@ -165,7 +165,7 @@ pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
 
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
-fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
+pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
     ensure!(exe.starts_with(b"MZ"), "Not a VODKA executable");
     let mut stamp = None;
     for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'V') {

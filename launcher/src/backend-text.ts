@@ -51,6 +51,16 @@ export function backendText(source: string): string {
     return t('Scanning game shader archives (~1–2 min on first pass)…')
   }
   if (getLanguage() === 'en') return source
+  const conflict = /^The selected core differs from this installation\. Select (.+)\.$/.exec(source)
+  if (conflict) return t('The selected core differs from this installation. Select {0}.', conflict[1])
+  const script = /^Missing or linked launcher script: (.+)$/.exec(source)
+  if (script) return t('Missing or linked launcher script: {0}', script[1])
+  const foreign = /^Warning: found (\d+) foreign file\(s\) in shader-replace(.*?) — foreign shader packs .*Open System → Remove foreign shaders to clean it\.$/.exec(source)
+  if (foreign) return t('Warning: found {0} foreign file(s) in shader-replace{1} — foreign shader packs can cause missing pipelines or a black 3D world. Open System → Remove foreign shaders to clean it.', foreign[1], foreign[2])
+  const memory = /^RAM (.+?), swap (.+?), free cache space (.+)$/.exec(source)
+  if (memory) return t('RAM {0}, swap {1}, free cache space {2}', memory[1], memory[2], memory[3])
+  const gpu = /^(\d+) adapter\(s\): (.+)\. Guest selection unverified\.$/.exec(source)
+  if (gpu) return t('{0} adapter(s): {1}. Guest selection unverified.', gpu[1], gpu[2])
   // The expected directory can contain parentheses and is only shown here.
   const missingShaders = /^Missing 'shader-replace' folder next to vodka\.exe \((.+)\)\. Extract the full vodka-win64\.zip archive \(including the shader-replace folder\) into one folder, not just the \.exe files\.$/.exec(source)
   if (missingShaders) {

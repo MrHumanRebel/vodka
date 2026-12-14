@@ -72,7 +72,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${list.warnings.map(warning => `<bdi class="mod-path">${esc(warning)}</bdi>`).join('')}</details>` : ''}
     <section class="card">
       ${row(t('Native mods'), { kind: 'native' }, !disabled, list.noMods ? 'LARP_NO_MODS=1' : '', list.noMods)}
-      ${native || `<p class="setting-desc">${esc(t('Select the game folder and vodka.exe.'))}</p>`}
+      ${native || `<p class="setting-desc">${esc(t('Check the game folder and VODKA core in Settings → Folders.'))}</p>`}
       ${list.mods.length === 0 ? `<p class="setting-desc">${esc(t('No native mods found.'))}</p>` : ''}
       <div class="mod-head">
         <div><strong>${esc(t('Extra mods folder'))}</strong>
@@ -86,7 +86,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       </div>
     </section>
     ${visePanel}
-    <div class="mod-head"><p class="setting-desc">${esc(t('Check the console for mods that failed to load.'))}</p>
-      <button class="btn sm" data-tab="Console">${esc(t('Console'))}</button></div>
+    <div class="mod-head"><p class="setting-desc">${esc(t('Check Logs for mods that failed to load.'))}</p>
+      <button class="btn sm" data-tab="Logs">${esc(t('Logs'))}</button></div>
   </div>`
 }

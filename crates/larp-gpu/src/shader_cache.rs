@@ -128,7 +128,45 @@ pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
 /// Translates `container` through the disk shader cache using the exact same
 /// cache key as `larp run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
-    host_shader(container)
+    let hex = blake3::hash(container).to_hex();
+    if replacement_abi(container, &hex[..16], None) {
+        host_shader_unpromoted(container)
+    } else {
+        host_shader(container)
+    }
+}
+
+/// Replacement code expects the original unpromoted bindings. A stripped
+/// program keeps the translated code and its ordinary ABI in both paths.
+pub(crate) fn replacement_abi(container: &[u8], hash: &str, stage: Option<&str>) -> bool {
+    use_replacement_abi(
+        stage,
+        |stage| crate::shader_replace::has(hash, stage),
+        || {
+            let c = larp_shader::Container::parse(container).ok()?;
+            let programs = larp_shader::native_programs(c.part(larp_shader::FourCC::DXIL)?.data).ok()?;
+            programs.iter().find_map(|p| crate::shader_replace::stage_name(p.stage))
+        },
+        || postfx_strips(container).any(),
+    )
+}
+
+fn use_replacement_abi(
+    stage: Option<&str>,
+    has: impl Fn(&str) -> bool,
+    discover: impl FnOnce() -> Option<&'static str>,
+    stripped: impl FnOnce() -> bool,
+) -> bool {
+    // Offline discovery has no stage. Decode native programs only for
+    // candidate hashes, then verify the actual stage just as gameplay does.
+    let stage = stage.or_else(|| {
+        if ["vertex", "pixel", "compute", "mesh"].into_iter().any(&has) {
+            discover()
+        } else {
+            None
+        }
+    });
+    stage.is_some_and(has) && !stripped()
 }
 
 /// Shaders found in the disk cache and newly translated during this process.
@@ -305,7 +343,18 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, translate)
+    translation(container, Variant::Base, translate)
+}
+
+/// Stock-interface translation (`LARP_PROMOTE_CBVS`, `LARP_PROMOTE_SRVS`, and
+/// `LARP_PACKED_SHIFTS` disabled) cached separately for hand-written HLSL
+/// replacements and 64-DWORD root-signature fallback pipelines.
+pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, Variant::BaseUnpromoted, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -313,20 +362,40 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, translate)
+    translation(container, Variant::Quad, translate)
 }
 
-fn variant_id(quad: bool) -> &'static str {
-    if quad {
-        "shader-quad-mask.dxil"
-    } else {
-        "shader.dxil"
+/// Retain the per-pixel coverage test even when promotions were the
+/// reason the masked graphics pipeline exceeded the device root limit.
+/// Never share cache entries with the normal or promoted mask variants.
+pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, Variant::QuadUnpromoted, translate)
+}
+
+#[derive(Clone, Copy)]
+enum Variant {
+    Base,
+    Quad,
+    BaseUnpromoted,
+    QuadUnpromoted,
+}
+
+fn variant_id(variant: Variant) -> &'static str {
+    match variant {
+        Variant::Base => "shader.dxil",
+        Variant::Quad => "shader-quad-mask.dxil",
+        Variant::BaseUnpromoted => "shader-replace-base.dxil",
+        Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
     }
 }
 
-fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
+fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
     cache_key(
-        variant_id(quad),
+        variant_id(variant),
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
@@ -338,12 +407,23 @@ fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
+    cached_dxil_variant(container, quad, false)
+}
+
+/// Variant-aware persistence probe (promoted vs unpromoted fallback).
+pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Vec<u8>> {
+    let variant = match (quad, unpromoted) {
+        (false, false) => Variant::Base,
+        (true, false) => Variant::Quad,
+        (false, true) => Variant::BaseUnpromoted,
+        (true, true) => Variant::QuadUnpromoted,
+    };
+    CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
 }
 
 fn translation(
     container: &[u8],
-    quad: bool,
+    variant: Variant,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -352,11 +432,11 @@ fn translation(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || translation_key(container, quad, strips),
+        || translation_key(container, variant, strips),
         translate,
     );
     if strips.any() {
-        stripped(container, variant_id(quad), strips, &out);
+        stripped(container, variant_id(variant), strips, &out);
     }
     out
 }
@@ -585,7 +665,10 @@ impl ShaderCache {
     }
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+/// The cache file format's name. `VSH5`: adds promoted root/table bindings,
+/// `raw_uav_shift_base`, and `packed_shifts` (with VODKA's BLAKE3 entry digest);
+/// older formats are ignored and translated again.
+const MAGIC: &[u8; 4] = b"VSH5";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -705,6 +788,43 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for &(b_reg, slot, entry) in &s.promoted_cbvs {
+        word(&mut out, u32::from(b_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for &(t_reg, slot, entry, max_bytes) in &s.promoted_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, max_bytes);
+    }
+    word(&mut out, s.promoted_table_srvs.len() as u32);
+    for &(t_reg, slot, entry, shape) in &s.promoted_table_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.promoted_bundle));
+    word(&mut out, s.promoted_samplers.len() as u32);
+    for &(s_reg, slot, first, count) in &s.promoted_samplers {
+        word(&mut out, u32::from(s_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, first);
+        word(&mut out, u32::from(count));
+    }
+    word(&mut out, s.promoted_table_uavs.len() as u32);
+    for &(u_reg, slot, entry, shape) in &s.promoted_table_uavs {
+        word(&mut out, u32::from(u_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.packed_shifts));
+    word(&mut out, u32::from(s.raw_uav_shift_base));
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
     out
@@ -794,6 +914,58 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_cbvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let promoted_bundle = u8::try_from(r.word()?).ok()?;
+    let n = r.word()? as usize;
+    let mut promoted_samplers = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_samplers.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_uavs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let packed_shifts = r.word()? != 0;
+    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -809,12 +981,36 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_table_srvs,
+        promoted_bundle,
+        promoted_samplers,
+        promoted_table_uavs,
+        raw_uav_shift_base,
+        packed_shifts,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_and_live_translation_choose_the_same_binding_abi() {
+        for actual in ["vertex", "pixel", "compute", "mesh"] {
+            for replacement in [None, Some(actual), Some("compute")] {
+                for stripped in [false, true] {
+                    let has = |stage: &str| replacement == Some(stage);
+                    let live = use_replacement_abi(Some(actual), has, || unreachable!(), || stripped);
+                    let offline = use_replacement_abi(None, has, || Some(actual), || stripped);
+                    assert_eq!(live, replacement == Some(actual) && !stripped);
+                    assert_eq!(offline, live);
+                }
+            }
+        }
+        assert!(!use_replacement_abi(None, |_| false, || unreachable!(), || unreachable!()));
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -840,7 +1036,7 @@ mod tests {
         }
 
         fn key() -> CacheKey {
-            cache_key(variant_id(false), &[3; 32], true, false, &[7; 32], b"container")
+            cache_key(variant_id(Variant::Base), &[3; 32], true, false, &[7; 32], b"container")
         }
 
         fn failures(&self) -> u64 {
@@ -880,6 +1076,14 @@ mod tests {
             lds_meetings: [3, 1],
             constant_reads: vec![(1, 2, 3, 4)],
             slot_views: vec![(2, 1)],
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         }
     }
 
@@ -908,8 +1112,8 @@ mod tests {
         assert!(!fixture.path.exists());
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
-        let normal = variant_id(false);
-        let quad = variant_id(true);
+        let normal = variant_id(Variant::Base);
+        let quad = variant_id(Variant::Quad);
         let stripped = postfx_key([7; 32], Strips { dof: true, ..Strips::default() });
         for (id, wave, diagnostics, rules) in [
             (quad, true, false, [7; 32]),
@@ -952,7 +1156,7 @@ mod tests {
         let cache = &fixture.cache;
         // A loop barrier can require pairing even when no rule by hash applies.
         let key = |build, wave32| {
-            cache_key(variant_id(false), &[build; 32], wave32, false, &[0; 32], b"container")
+            cache_key(variant_id(Variant::Base), &[build; 32], wave32, false, &[0; 32], b"container")
         };
         let previous = || key(1, true);
         let wave64 = || key(2, false);
@@ -976,7 +1180,7 @@ mod tests {
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         let clean = std::fs::read(&fixture.path).unwrap();
         let (body, digest) = clean.split_last_chunk::<{ blake3::OUT_LEN }>().unwrap();
-        assert!(body.starts_with(b"VSH2"));
+        assert!(body.starts_with(b"VSH5"));
         let expected = blake3::hash(&[&key.as_bytes()[..], body].concat());
         assert_eq!(digest, expected.as_bytes());
 
@@ -1005,7 +1209,7 @@ mod tests {
         let fixture = Fixture::new("swapped");
         let cache = &fixture.cache;
         let disk = cache.disk.get().unwrap();
-        let quad = || cache_key(variant_id(true), &[3; 32], true, false, &[7; 32], b"container");
+        let quad = || cache_key(variant_id(Variant::Quad), &[3; 32], true, false, &[7; 32], b"container");
         let mut masked = shader();
         masked.dxil[0] ^= 1;
         let base_bytes = encode(&Fixture::key(), &shader());
@@ -1147,5 +1351,40 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn a_shader_with_promoted_bindings_round_trips() {
+        let mut s = shader();
+        s.promoted_cbvs = vec![(128, 0, 2), (129, 1, 5)];
+        s.promoted_srvs = vec![(160, 0, 3, 256)];
+        s.promoted_table_srvs = vec![(0, 0, 1, 2), (1, 0, 2, 11), (2, 1, 0, 2), (3, 1, 1, 7), (5, 1, 4, 2)];
+        s.promoted_bundle = 3;
+        s.promoted_samplers = vec![(0, 2, 1, 4), (4, 2, 8, 2)];
+        s.promoted_table_uavs = vec![(0, 1, 10, 11), (1, 1, 11, 2)];
+        s.raw_uav_shift_base = 1;
+        s.packed_shifts = true;
+
+        let key = Fixture::key();
+        let bytes = encode(&key, &s);
+        assert_eq!(&bytes[..4], b"VSH5");
+        assert_eq!(decode(&key, &bytes).as_ref(), Some(&s));
+        assert_eq!(s.table_srv_split().0.len(), 2);
+        assert_eq!(s.bundle_range(), Some((2, 4)));
+        assert_eq!(larp_shader::emit::promoted_tables_of(5, 3, 2, 2), 6);
+
+        let plain = HostShader {
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+            ..s
+        };
+        assert_eq!(decode(&key, &encode(&key, &plain)).as_ref(), Some(&plain));
+        assert!(!plain.has_promotions());
     }
 }

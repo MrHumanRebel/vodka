@@ -101,24 +101,34 @@ fn prepare(caller: Caller) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let Some(order) = candidates(&MIPS, &sparse, caller) else {
+    let Some(order) = candidates(&MIPS, &sparse.ids, caller) else {
         return;
     };
     #[cfg(feature = "replay")]
     let allocating = start.map(|_| std::time::Instant::now());
-    let placed = place(order, |source| {
+    // Neither the handles lock nor the ready batch is held during driver
+    // calls. A racing submit can leave the next pass to the active caller.
+    static HISTORY: OnceLock<Mutex<Refusals>> = OnceLock::new();
+    let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
+    let placed = history.place(order, &sparse, crate::frame::current(), |source| {
         let Some(old) = source.made() else {
-            return Attempt::Skip;
+            return Ok(Attempt::Skip);
         };
         let Some(count) = single_plane_subresources(source.desc()) else {
-            return Attempt::Skip;
+            return Ok(Attempt::Skip);
         };
         let Some((texture, bytes)) = crate::texheap::relocate(host, old) else {
             COMPACTED[3].fetch_add(1, Relaxed);
-            return Attempt::Refused;
+            // SAFETY: synchronous result of this thread's relocation.
+            return Err(match unsafe { larp_d3d12ma_last_refusal() } {
+                1 => Refusal::NoFit,
+                2 => Refusal::Rejected,
+                _ => Refusal::Driver,
+            });
         };
-        Attempt::Placed(source.moved(texture, bytes), count, bytes)
+        Ok(Attempt::Placed(source.moved(texture, bytes), count, bytes))
     });
+    drop(history);
     #[cfg(feature = "replay")]
     if let (Some(start), Some(allocating)) = (start, allocating) {
         let end = std::time::Instant::now();
@@ -220,7 +230,9 @@ fn candidates(lock: &Mutex<Option<Mips>>, sparse: &[u64], caller: Caller) -> Opt
         .map(|(_, group)| group)
         .collect();
     drop(guard);
-    order.sort_by_key(|group| group.rank);
+    // Keep the continuation after a full refusal budget stable even
+    // though the map groups aliases in arbitrary iteration order.
+    order.sort_unstable_by_key(|group| (group.rank, group.handles[0].handle));
     Some(order)
 }
 
@@ -230,7 +242,88 @@ enum Attempt {
     Placed(Arc<Hosted>, u32, u64),
 }
 
-fn place(order: Vec<Group>, mut relocate: impl FnMut(&Hosted) -> Attempt) -> Vec<Placement> {
+// HailLucifer666 #1678 and hodenbaer #1580: skip individual refusals,
+// never the whole pass. No entry holds a GPU resource alive.
+#[derive(Clone, Copy)]
+enum Refusal {
+    NoFit,
+    Rejected,
+    Driver,
+}
+
+impl Refusal {
+    fn retry_after(self) -> u64 {
+        match self {
+            Self::NoFit => 16,
+            Self::Rejected => 8,
+            Self::Driver => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Refusals {
+    pressure: Pressure,
+    // (heap, hosted identity) -> (pool revision, retry frame). At most
+    // four additions per frame, retained for at most sixteen frames.
+    seen: HashMap<(u64, usize), (u64, u64)>,
+    // A visit to another allocator page must not erase the continuation
+    // for this one. Each cursor holds only numeric identities.
+    resume_after: Vec<Option<(u64, usize)>>,
+}
+
+impl Refusals {
+    fn place(
+        &mut self,
+        mut order: Vec<Group>,
+        sparse: &SparseHeaps,
+        frame: u64,
+        mut relocate: impl FnMut(&Hosted) -> Result<Attempt, Refusal>,
+    ) -> Vec<Placement> {
+        if self.pressure != sparse.pressure {
+            self.seen.clear();
+            self.resume_after.clear();
+            self.pressure = sparse.pressure;
+        }
+        self.seen.retain(|_, &mut (_, retry)| retry > frame);
+        let identity = |group: &Group| (group.hosted.heap(), Arc::as_ptr(&group.hosted) as usize);
+        // If the prefix is larger than the retry window (or mutates
+        // every frame), expiring the oldest refusals could starve the tail.
+        if self.resume_after.len() <= sparse.page {
+            self.resume_after.resize(sparse.page + 1, None);
+        }
+        let cursor = &mut self.resume_after[sparse.page];
+        if let Some(last) = cursor.take()
+            && let Some(i) = order.iter().position(|group| identity(group) == last)
+        {
+            order.rotate_left(i + 1);
+        }
+        let mut failures = 0;
+        place(order, |group| {
+            let key = identity(group);
+            let revision = sparse.revisions[group.rank];
+            if self.seen.get(&key).is_some_and(|&(old, _)| old == revision) {
+                return Attempt::Skip;
+            }
+            match relocate(&group.hosted) {
+                Ok(attempt) => attempt,
+                Err(reason) => {
+                    failures += 1;
+                    if failures == COMPACT_MOST_REFUSED {
+                        *cursor = Some(key);
+                    }
+                    let delay = reason.retry_after();
+                    if delay != 0 {
+                        self.seen.insert(key, (revision, frame.saturating_add(delay)));
+                    }
+                    Attempt::Refused
+                }
+            }
+        })
+    }
+}
+
+fn place(order: Vec<Group>, mut relocate: impl FnMut(&Group) -> Attempt) -> Vec<Placement> {
     let mut placed = Vec::new();
     let (mut total, mut refused) = (0, 0);
     for source in order {
@@ -244,7 +337,7 @@ fn place(order: Vec<Group>, mut relocate: impl FnMut(&Hosted) -> Attempt) -> Vec
         if source.hosted.bytes().is_some_and(|bytes| bytes > remaining) {
             continue;
         }
-        match relocate(&source.hosted) {
+        match relocate(&source) {
             Attempt::Skip => continue,
             Attempt::Refused => refused += 1,
             Attempt::Placed(destination, count, bytes) => {
@@ -358,6 +451,143 @@ fn publish(
             .get_mut(&name)
             .expect("validated compaction entry")
             .hosted = new.clone();
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn snapshot(ids: &[u64]) -> SparseHeaps {
+        SparseHeaps {
+            ids: ids.to_vec(),
+            page: 0,
+            revisions: [1; COMPACT_HEAPS],
+            pressure: Pressure::default(),
+        }
+    }
+
+    fn groups(sources: &[Arc<Hosted>]) -> Vec<Group> {
+        sources.iter().enumerate().map(|(rank, hosted)| Group {
+            rank,
+            hosted: hosted.clone(),
+            name: None,
+            handles: Vec::new(),
+        }).collect()
+    }
+
+    #[test]
+    fn four_stuck_heaps_do_not_hide_the_next_texture() {
+        let mut history = Refusals::default();
+        let sparse = snapshot(&[1, 2, 3, 4, 5]);
+        let sources = sparse.ids.iter().copied().map(Hosted::for_compaction_test).collect::<Vec<_>>();
+        let attempt = |h: &Hosted| match h.heap() {
+            5 => Ok(Attempt::Placed(Hosted::for_compaction_test(6), 1, 4096)),
+            4 => Err(Refusal::Rejected),
+            _ => Err(Refusal::NoFit),
+        };
+        assert!(history.place(groups(&sources), &sparse, 1, attempt).is_empty());
+        assert_eq!(history.seen.len(), COMPACT_MOST_REFUSED as usize);
+        let placed = history.place(groups(&sources), &sparse, 2, attempt);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].source.hosted.heap(), 5);
+    }
+
+    #[test]
+    fn allocator_pages_reach_the_only_movable_heap_after_a_blocked_prefix() {
+        // Two full pages, then a single candidate. Exercise both empty
+        // handle lists and perpetual driver refusals on the earlier pages.
+        let ids: Vec<_> = (1..=2 * COMPACT_HEAPS as u64 + 1).collect();
+        let sources = ids.iter().copied().map(Hosted::for_compaction_test).collect::<Vec<_>>();
+        for missing in [true, false] {
+            let mut history = Refusals::default();
+            let mut tried = Vec::new();
+            let mut moved = Vec::new();
+            for scan in 0..4 {
+                // SAFETY: the allocator's page selector takes only scalar values.
+                let page = unsafe { larp_d3d12ma_sparse_page(scan, ids.len() as u64, COMPACT_HEAPS as u64) } as usize;
+                let start = page * COMPACT_HEAPS;
+                let end = (start + COMPACT_HEAPS).min(ids.len());
+                let mut sparse = snapshot(&ids[start..end]);
+                sparse.page = page;
+                let order = if missing && page < 2 { Vec::new() } else { groups(&sources[start..end]) };
+                moved.extend(history.place(order, &sparse, scan, |h| {
+                    tried.push(h.heap());
+                    if h.heap() == *ids.last().unwrap() {
+                        Ok(Attempt::Placed(Hosted::for_compaction_test(200), 1, 4096))
+                    } else {
+                        Err(Refusal::Driver)
+                    }
+                }));
+            }
+            assert_eq!(moved.len(), 1);
+            assert_eq!(moved[0].source.hosted.heap(), *ids.last().unwrap());
+            if !missing {
+                assert_eq!(&tried[tried.len() - 4..], &[5, 6, 7, 8]);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_heads_cannot_starve_a_tail_longer_than_the_retry_window() {
+        let mut history = Refusals::default();
+        let sparse = snapshot(&(1..=41).collect::<Vec<_>>());
+        let sources = sparse.ids.iter().copied().map(Hosted::for_compaction_test).collect::<Vec<_>>();
+        let mut tried = Vec::new();
+        for frame in 0..=10 {
+            history.place(groups(&sources), &sparse, frame, |h| {
+                tried.push(h.heap());
+                Err(Refusal::Rejected)
+            });
+        }
+        assert_eq!(&tried[..41], sparse.ids);
+    }
+
+    #[test]
+    fn refusal_expiry_is_per_texture_and_driver_errors_are_never_cached() {
+        let mut history = Refusals::default();
+        let sparse = snapshot(&[1, 2, 3]);
+        let sources = sparse.ids.iter().copied().map(Hosted::for_compaction_test).collect::<Vec<_>>();
+        let mut visits = [Vec::new(), Vec::new(), Vec::new()];
+        for frame in 0..=16 {
+            history.place(groups(&sources), &sparse, frame, |h| {
+                let i = h.heap() as usize - 1;
+                visits[i].push(frame);
+                Err([Refusal::NoFit, Refusal::Rejected, Refusal::Driver][i])
+            });
+        }
+        assert_eq!(visits[0], [0, 16]);
+        assert_eq!(visits[1], [0, 8, 16]);
+        assert_eq!(visits[2].len(), 17);
+    }
+
+    #[test]
+    fn pool_mutations_invalidate_only_affected_refusals_and_pressure_reopens_all() {
+        let mut history = Refusals::default();
+        let mut sparse = snapshot(&[1, 2]);
+        let sources = [Hosted::for_compaction_test(1), Hosted::for_compaction_test(2)];
+        let mut probe = |sparse: &SparseHeaps, frame| {
+            let mut tried = Vec::new();
+            history.place(groups(&sources), sparse, frame, |h| {
+                tried.push(h.heap());
+                Err(Refusal::NoFit)
+            });
+            tried
+        };
+        assert_eq!(probe(&sparse, 0), [1, 2]);
+        assert!(probe(&sparse, 1).is_empty());
+        // Allocation, placement of a move and release all advance the
+        // affected pool's revision, even if total bytes stay the same.
+        for frame in 2..=4 {
+            sparse.revisions[0] += 1;
+            assert_eq!(probe(&sparse, frame), [1]);
+        }
+        sparse.pressure.level += 1;
+        assert_eq!(probe(&sparse, 5), [1, 2]);
+        sparse.pressure.over_target = true;
+        assert_eq!(probe(&sparse, 6), [1, 2]);
+        sparse.pressure.at_budget = true;
+        assert_eq!(probe(&sparse, 7), [1, 2]);
     }
 }
 

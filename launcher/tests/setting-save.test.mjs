@@ -1,25 +1,25 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 import { segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
-// Evaluate the real handlers from main.ts without booting Tauri (same pattern as rollback.test.mjs).
-const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
+// Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu',
-  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
+  'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
 ]
-const variables = ['TITLE_CASE', 'hardwarePending']
-const parts = src.statements.filter(node =>
+const variables = ['TITLE_CASE']
+const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
+const pending = launcherState.members.find(member => member.name.text === 'hardwarePending')
+assert.equal(pending.initializer.kind, ts.SyntaxKind.TrueKeyword)
+const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
-  (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText(src))))
+  (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
 assert.equal(parts.length, names.length + variables.length)
-const script = new Script(ts.transpileModule(parts.map(node => node.getText(src)).join('\n'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:settings' })
+const script = new Script(launcherScript(parts.map(node => node.getText()).join('\n')), { filename: 'launcher:settings' })
 
 function launcher(hardware, saved) {
   const state = {
@@ -29,7 +29,7 @@ function launcher(hardware, saved) {
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
     segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
-    vendor, hardware,
+    vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
       state.batch = { ...state.pendingSettingWrites }
@@ -59,8 +59,8 @@ function detecting(tab, saved) {
       return key === 'frame_generator' ? (disabled ? 'generator-disabled' : 'generator-enabled') : ''
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
-    displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
-    renderXessBannerOnPlay: () => '', renderMfgBannerOnPlay: () => '',
+    percentageKeys: new Set(), displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
+    renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()
@@ -71,11 +71,11 @@ function detecting(tab, saved) {
 test('Play and Settings wait for GPU detection before accepting Auto or reset, then save once', async () => {
   for (const [tab, gpu, amount] of [['Play', amd, '3x'], ['Settings', intel, '4x']]) {
     const app = detecting(tab, { frame_generator: 'xess', frame_generation: amount })
-    assert.match(app.html, /generator-disabled/)
+    assert.match(app.html, tab === 'Play' ? /<select [^>]*data-setting="frame_generator" disabled>/ : /generator-disabled/)
     if (tab === 'Settings') assert.match(app.html, /data-revert-key="frame_generator"[^>]* disabled>/)
     app.probe.resolve(gpu)
     await app.done
-    assert.match(app.html, /generator-enabled/)
+    assert.match(app.html, tab === 'Play' ? /<select [^>]*data-setting="frame_generator">/ : /generator-enabled/)
     assert.doesNotMatch(app.html, /data-revert-key="frame_generator"[^>]* disabled>/)
     assert.equal(app.settingValue('frame_generation'), amount)
     assert.equal(app.flashes.length, 0)
@@ -96,7 +96,7 @@ test('NVIDIA, unknown and failed probes unlock Auto without rewriting high multi
       await assert.rejects(app.done, /GPU unavailable/)
       assert.equal(app.compactGpuName(undefined), 'No GPU reported')
     }
-    assert.match(app.html, /generator-enabled/)
+    assert.match(app.html, /<select [^>]*data-setting="frame_generator">/)
     assert.equal(app.flashes.length, 0)
     app.saveTitleSetting('frame_generator', 'default')
     assert.deepEqual(app.batch, { frame_generator: 'default' })
@@ -117,7 +117,7 @@ test('probe completion cannot edit an Auto profile loaded during startup or undo
   off.saveTitleSetting('frame_generation', 'default')
   off.probe.resolve(intel)
   await off.done
-  assert.match(off.html, /generator-disabled/)
+  assert.match(off.html, /<select [^>]*data-setting="frame_generator" disabled>/)
   assert.deepEqual(off.batch, { frame_generation: 'default' })
   assert.equal(off.flashes.length, 1)
 })
@@ -192,4 +192,44 @@ test('save feedback follows non-default option labels and retains ordinary Auto 
     app.saveTitleSetting(key, value)
     assert.deepEqual(app.flashes, [key + ': ' + label])
   }
+})
+
+test('the save flash uses the short label and keeps the full detail in the tooltip', () => {
+  const pill = { classList: { add() {}, remove() {}, toggle() {} } }
+  const state = {
+    el: () => pill, tab: 'Settings', savingCount: 0, tx: String, t: String,
+    saveFlashText: 'Saved · Frame generation: 3×',
+  }
+  const update = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'updateSyncPill')
+  new Script(launcherScript(update.getText())).runInNewContext(state)
+  state.updateSyncPill()
+  assert.match(pill.innerHTML, /<span>Saved<\/span>/)
+  assert.doesNotMatch(pill.innerHTML, /Frame generation/)
+  assert.equal(pill.title, state.saveFlashText)
+  state.saveFlashText = ''
+  state.updateSyncPill()
+  assert.equal(pill.title, 'Changes save automatically')
+})
+
+test('Neural Rendering is opt-in on RTX 50 with an upscaler and stale preferences can be disabled', () => {
+  const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
+  const dim = (gpu, saved = {}, runnerChoices = []) => {
+    const app = launcher(gpu, saved)
+    app.config = { launch: {} }
+    app.boot = { platform: { runnerChoices } }
+    app.friendlyDescriptions = { neural_rendering: 'Experimental DLSS 5' }
+    return key => app.getFieldDimState(key).disabled
+  }
+  for (const gpu of [amd, intel, { ...nvidia, gpu: 'NVIDIA GeForce RTX 4090' }, undefined]) {
+    assert.equal(dim(gpu)('neural_rendering'), true)
+    assert.equal(dim(gpu, { neural_rendering: 'on' })('neural_rendering'), false)
+  }
+  assert.equal(dim(rtx)('neural_rendering'), false)
+  assert.equal(dim(rtx, {}, ['proton', 'wine'])('neural_rendering'), true)
+  assert.equal(dim(rtx, { neural_rendering: 'on' }, ['proton', 'wine'])('neural_rendering'), false)
+  assert.equal(dim(rtx)('neural_rendering_scale'), true)
+  assert.equal(dim(rtx, { upscaler: 'off' })('neural_rendering'), true)
+  assert.equal(dim(rtx, { neural_rendering: 'on', upscaler: 'fsr' })('neural_rendering_scale'), false)
+  assert.equal(titleSwitchOff.neural_rendering, 'off')
+  assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%'])
 })

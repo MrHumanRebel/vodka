@@ -1,27 +1,15 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual bindings handlers against a simulated read-only game folder.
-const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings']
-const handlers = src.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings', 'showProcessResult', 'handleProcessStatus']
+const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-let statusHandler
-function findStatus(node) {
-  if (ts.isCallExpression(node) && node.expression.getText(src) === 'listen' && node.arguments[0]?.text === 'process-status') {
-    statusHandler = node.arguments[1].getText(src)
-  }
-  ts.forEachChild(node, findStatus)
-}
-findStatus(src)
-assert.ok(statusHandler)
-const script = new Script(ts.transpileModule(handlers.map(node => node.getText(src)).join('\n') + '\nvar onStatus = ' + statusHandler, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:bindings' })
+const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:bindings' })
 
 function fixture() {
   const paths = { gameDir: 'game', dataDir: 'data', bindings: '' }
@@ -33,7 +21,7 @@ function fixture() {
     tab: 'Settings', settingsTab: 'keybinds', savingCount: 0, structuredClone, t: String,
     process: { active: true }, stopping: false, telemetry: {}, setNotice() {}, updateChrome() {}, refreshSettings() {},
     el: id => id === 'kb-toolbar-path' ? toolbar : null,
-    window: { clearTimeout() {} }, updateSyncPill() {}, flashSaved() {}, drawSettingsTabContent() {},
+    window: { clearTimeout() {} }, updateSyncPill() {}, flashSaved() {}, drawSettingsTabContent() {}, syncSettingsCounts() {},
     saveConfig() { saved.push(paths.bindings) }, reportSaveFailure(error) { state.failure = error },
     invoke(command, { bindingsPath, gameDir, dataDir, expected }) {
       calls.push([command, bindingsPath, gameDir, dataDir, structuredClone(expected)])
@@ -99,7 +87,7 @@ test('Play ending reloads the F10 mapping before an unrelated edit', async () =>
     calls.push([command, structuredClone(args)])
     return { source: { path: 'data/bindings.ini', digest: 'f10' }, bindings: { keys: { A: ['X'] } }, error: null }
   }
-  state.onStatus({ payload: { kind: 'play', active: false } })
+  state.handleProcessStatus({ kind: 'play', active: false })
   await tick()
   state.bindingsState.keys.B = ['C']
   await state.persistBindings()

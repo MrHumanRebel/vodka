@@ -14,13 +14,29 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::config::Config;
 
 mod history;
 mod install;
 pub use history::previous_releases;
 
 pub const REPO: &str = "skuza-oss/vodka";
+
+/// Read the release stamp without executing the configured runtime.
+pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_RELEASE_MEMBER {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RELEASE_MEMBER + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    let stamp = history::build_stamp(&bytes).ok()?;
+    Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
+}
 
 /// Where releases are published. GitHub is asked first; the mirror on
 /// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
@@ -516,6 +532,10 @@ impl CloseGate {
 
 static CLOSE_GATE: CloseGate = CloseGate(std::sync::Mutex::new(false));
 
+pub(crate) fn begin_file_transaction() -> Result<std::sync::MutexGuard<'static, bool>> {
+    CLOSE_GATE.begin_install()
+}
+
 pub fn begin_close() -> bool {
     CLOSE_GATE.begin_close()
 }
@@ -565,6 +585,9 @@ impl UpdateTarget<'_> {
             self.root()? == original_root,
             "Could not determine VODKA install directory"
         );
+        // A different user's portable launcher can share either directory.
+        // Hold both locks through replacement, restart and any rollback.
+        let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
         install::apply(package, original_root, Some(self.current), |_| {
             // The journal replaces this exact executable too. Relaunch it so
             // portable paths and renamed launchers retain their .old cleanup.
@@ -621,7 +644,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         Err(error) => return Err(error),
     };
 
-    let transaction = CLOSE_GATE.begin_install()?;
+    let transaction = begin_file_transaction()?;
     emit_progress(
         app,
         "installing",
@@ -629,6 +652,8 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         0,
         None,
     );
+    crate::save_import::before_update(base, &info.latest_version)
+        .context("Backing up saves before installing the update")?;
     target.apply(&install_dir, package, |exe| {
         emit_progress(
             app,
@@ -637,10 +662,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
             0,
             None,
         );
-        process::command(exe)
-            .spawn()
-            .with_context(|| format!("Relaunching {}", exe.display()))?;
-        Ok(())
+        crate::instance::restart(app, exe)
     })?;
     drop(transaction);
     app.exit(0);
@@ -774,6 +796,33 @@ mod tests {
         assert!(target.root().is_err());
         assert_eq!(fs::read(&current).unwrap(), b"launcher");
         assert!(!base.join("vodka-launcher.exe").exists());
+    }
+
+    #[test]
+    fn shared_install_cannot_be_replaced_while_either_directory_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("launcher.exe");
+        let runtime = base.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let core = runtime.join("vodka.exe");
+        fs::write(&current, b"launcher").unwrap();
+        fs::write(&core, b"core").unwrap();
+        let target = UpdateTarget { base, current: &current, selected: &core, rollback: false };
+        let root = target.root().unwrap();
+        for busy in [base, runtime.as_path()] {
+            let _playing = crate::instance::lock_install(busy).unwrap();
+            let error = target.apply(&root, update_package(), |_| panic!("restarted")).unwrap_err();
+            assert!(error.to_string().contains("already in use"));
+            assert_eq!(fs::read(&current).unwrap(), b"launcher");
+            assert_eq!(fs::read(&core).unwrap(), b"core");
+        }
+        target.apply(&root, update_package(), |_| {
+            assert!(crate::instance::lock_install(base).is_err());
+            assert!(crate::instance::lock_install(&runtime).is_err());
+            Ok(())
+        }).unwrap();
+        assert!(crate::instance::lock_install(&runtime).is_ok());
     }
 
     #[test]
@@ -993,6 +1042,49 @@ mod tests {
         let (launcher, migrated) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
         assert!(launcher.is_none() && !migrated);
         assert_eq!(fs::read(dir.path().join("larp.exe")).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn promoted_sidecars_install_restore_on_failure_and_retire_on_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stem = "shader-replace/2dc364df5d3278b8.compute";
+        let sidecars = ["cbvs", "srvs", "tsrvs", "tuavs"].map(|ext| format!("{stem}.{ext}"));
+        let package = |promoted: bool| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            let mut add = |name: &str| {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(name.as_bytes()).unwrap();
+            };
+            add("vodka.exe");
+            add("vodka-launcher.exe");
+            add(&format!("{stem}.dxil"));
+            if promoted {
+                for name in &sidecars {
+                    assert!(allowed_release_entry(name).is_some());
+                    assert!(allowed_release_entry(&format!("{name}.bak")).is_none());
+                    add(name);
+                }
+            }
+            install::unpack(zip.finish().unwrap(), None).unwrap()
+        };
+        install::apply(package(true), root, None, |_| Ok(())).unwrap();
+        for name in &sidecars {
+            assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
+        }
+        let current = root.join("vodka-launcher.exe");
+        fs::write(&current, b"running launcher").unwrap();
+        let failed = install::apply(package(false), root, Some(&current), |_| {
+            assert!(sidecars.iter().all(|name| !root.join(name).exists()));
+            anyhow::bail!("restart failed")
+        });
+        assert!(failed.unwrap_err().to_string().contains("restart failed"));
+        for name in &sidecars {
+            assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
+        }
+        install::apply(package(false), root, None, |_| Ok(())).unwrap();
+        assert!(sidecars.iter().all(|name| !root.join(name).exists()));
+        assert!(root.join(format!("{stem}.dxil")).is_file());
     }
 
     #[test]

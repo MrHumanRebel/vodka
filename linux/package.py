@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ REQUIRED = (
     "linux/common.sh", "linux/run.sh", "linux/setup.sh",
     "linux/README.md",
 )
-SHADER = re.compile(r"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)")
+SHADER = re.compile(r"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")
 SHADOW = "191ecaed66eea3b1.compute.dxil"
 ENTRY = b"""#!/bin/sh
 set -eu
@@ -41,6 +42,32 @@ def checked(path: Path, *, directory: bool = False) -> Path:
     elif not stat.S_ISREG(info.st_mode) or not info.st_size:
         raise ValueError(f"Expected a nonempty regular file: {path}")
     return path
+
+
+NATIVE = "vodka-launcher-native"
+BUILD = re.compile(rb"VODKA-BUILD-ID:([^;\x00]{1,96});")
+SOURCE = re.compile(rb"VODKA-SOURCE:([^;\x00]{1,128});")
+
+
+def check_identity(blob: bytes, build_id: str) -> None:
+    if set(BUILD.findall(blob)) != {build_id.encode("ascii")}:
+        raise ValueError("Missing or mismatched VODKA build ID")
+
+
+def native_digest(blob: bytes, sha256: str, commit: str, version: str, build_id: str) -> None:
+    if not re.fullmatch("[a-f0-9]{40}", commit) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Invalid source revision or version")
+    if not re.fullmatch(commit[:12] + "-[0-9]{14}", build_id):
+        raise ValueError("Invalid build ID for the selected commit")
+    if (len(blob) < 64 or blob[:7] != b"\x7fELF\x02\x01\x01"
+            or blob[16:18] not in (b"\x02\x00", b"\x03\x00") or blob[18:20] != b"\x3e\x00"):
+        raise ValueError("Expected an ELF64 little-endian x86-64 Linux executable")
+    check_identity(blob, build_id)
+    expected = f"{commit}:{version}".encode("ascii")
+    if set(SOURCE.findall(blob)) != {expected}:
+        raise ValueError("Linux launcher source commit or version mismatch")
+    if hashlib.sha256(blob).hexdigest() != sha256.lower():
+        raise ValueError("Linux launcher SHA-256 mismatch")
 
 
 def payload(root: Path) -> dict[str, Path]:
@@ -81,12 +108,21 @@ def write_archive(archive: tarfile.TarFile, files: dict[str, Path]) -> None:
         else:
             with files[name].open("rb") as stream:
                 item.size = os.fstat(stream.fileno()).st_size
-                item.mode = 0o644
+                item.mode = 0o755 if name == NATIVE else 0o644
                 archive.addfile(item, stream)
 
 
-def package(root: Path, output: Path) -> None:
+def package(root: Path, output: Path, native: Path | None = None, sha256: str = "",
+            commit: str = "", version: str = "", build_id: str = "") -> None:
     files = payload(root)
+    if native is not None:
+        native_digest(checked(native).read_bytes(), sha256, commit, version, build_id)
+        check_identity(files["vodka.exe"].read_bytes(), build_id)
+        if native.resolve() == output.resolve():
+            raise ValueError("Choose a separate output for the Linux archive")
+        files[NATIVE] = native
+    elif any((sha256, commit, version, build_id)):
+        raise ValueError("The native launcher artifact is required with release metadata")
     if root.resolve() in output.resolve().parents:
         raise ValueError("Choose an archive path outside the portable directory")
     staging = tempfile.NamedTemporaryFile(dir=output.parent, delete=False)
@@ -99,6 +135,18 @@ def package(root: Path, output: Path) -> None:
             fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
         ) as archive:
             write_archive(archive, files)
+        if native is not None:
+            # Verify the bytes that will ship, including a change during staging.
+            with tarfile.open(temp, mode="r:gz") as archive:
+                for name in ("vodka.exe", NATIVE):
+                    item = archive.getmember(f"vodka/{name}")
+                    if not item.isfile() or item.mode != (0o755 if name == NATIVE else 0o644):
+                        raise ValueError(f"Invalid archived mode for {name}")
+                    blob = archive.extractfile(item).read()
+                    if name == NATIVE:
+                        native_digest(blob, sha256, commit, version, build_id)
+                    else:
+                        check_identity(blob, build_id)
         temp.replace(output)
     finally:
         temp.unlink(missing_ok=True)
@@ -108,8 +156,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("portable", type=Path, help="extracted vodka-win64.zip directory")
     parser.add_argument("output", type=Path, help="destination .tar.gz file")
+    parser.add_argument("--native", type=Path, help="opt-in native launcher from the matching clean build")
+    parser.add_argument("--sha256", default="")
+    parser.add_argument("--commit", default="")
+    parser.add_argument("--version", default="")
+    parser.add_argument("--build-id", default="")
     args = parser.parse_args()
     try:
-        package(args.portable, args.output)
+        package(args.portable, args.output, args.native, args.sha256, args.commit, args.version, args.build_id)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))

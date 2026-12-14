@@ -153,7 +153,7 @@ fn check_dir(dir: &Path) -> Result<bool> {
 
 fn runner(config: &Config) -> Result<&Path> {
     let exe = &config.paths.larp_exe;
-    let dir = exe.parent().context("Select vodka.exe first")?;
+    let dir = exe.parent().context("Choose the VODKA core in Settings → Folders first.")?;
     ensure!(
         check_dir(dir)?
             && exe
