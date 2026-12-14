@@ -1730,7 +1730,13 @@ fn listed(drawn_only: bool) {
         // Before any listed pipeline is queued: those it names with a blob on
         // disk are passed over undescribed (`Pending::make`).
         if !drawn_only {
-            super::manifest::load();
+            // The manifest (which hashes the executable) loads while the
+            // blob folder's index is scanned (larpcity/larp#2843).
+            std::thread::scope(|s| {
+                let index = s.spawn(super::blobs::prime_on_disk_index);
+                super::manifest::load();
+                let _ = index.join();
+            });
         }
         let mut list = super::created::list();
         let with_variant = prior_quads();
