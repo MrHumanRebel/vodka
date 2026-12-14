@@ -1798,8 +1798,11 @@ fn under_world_load_cap(marked: u64, cap: usize) -> bool {
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
 /// load: on unless an off word (`0`, `off`, `false`, `no`).
+// Opt-in: kept pipelines raised the process's RAM on a 23 GB PC (up to
+// 1024 world-load pipelines held, more remade). Upstream measured no fps
+// gain (27.75 vs 27.58).
 fn parse_keep_world_load(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn keep_world_load() -> bool {
@@ -2650,12 +2653,9 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// cached blob loads and translations use all of them. On low-RAM or
 /// unknown-RAM hosts the `memory_cap` worker limit stays.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let target = if ram_gib.is_none_or(|gb| gb <= 12) {
-        logical.clamp(2, 24).min(memory_cap(ram_gib))
-    } else {
-        logical.clamp(2, 24)
-    };
-    target.max(default_workers_for(logical, ram_gib))
+    // Capped by RAM again: each worker holds a translation and a driver
+    // compile (`PHYS_PER_WORKER`), so 16 at once raised the RAM held.
+    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
 // AMD's driver compiler can crash with more than eight jobs in flight
@@ -3141,7 +3141,7 @@ mod tests {
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 8));
+        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
         assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
     }
 
@@ -3451,10 +3451,10 @@ mod tests {
     fn worker_counts_scale_with_cpu_and_ram() {
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
         assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 16);
+        assert_eq!(hold_workers_for(16, Some(15)), 4);
         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
         assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
+        assert_eq!(hold_workers_for(12, Some(31)), 8);
         // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
         assert_eq!(default_workers_for(16, Some(63)), 12);
         assert_eq!(hold_workers_for(16, Some(63)), 16);
