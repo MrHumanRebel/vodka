@@ -1394,6 +1394,11 @@ impl State {
     }
 }
 
+/// A table slot index. `tablefill::INDEX` is the complete index field in
+/// an entry, so the byte-slot lists need no wider integer.
+type TableSlot = u16;
+const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
+
 /// A view table's list of host view slots ([`State::table_lists`]): a word
 /// per slot of the table, the slot its entry's record names
 /// ([`State::list_entry`]) for an entry its layout names and the null slot
@@ -1491,7 +1496,7 @@ struct Built {
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
-    bytes: Vec<u32>,
+    bytes: Vec<TableSlot>,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -1507,7 +1512,7 @@ struct Built {
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
-    before_bytes: Vec<u32>,
+    before_bytes: Vec<TableSlot>,
     /// During the bind that built the list from the list before: the
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
@@ -1555,7 +1560,7 @@ impl Reads<'_> {
     }
 
     #[inline(always)]
-    fn needs_byte_views(&self, bytes: &[u32]) -> bool {
+    fn needs_byte_views(&self, bytes: &[TableSlot]) -> bool {
         if bytes.is_empty() {
             return false;
         }
@@ -1564,6 +1569,7 @@ impl Reads<'_> {
             return false;
         }
         bytes.iter().any(|&k| {
+            let k = u32::from(k);
             let idx = k as usize / 64;
             let bit = 1u64 << (k % 64);
             slot_bits.get(idx).is_some_and(|w| w & bit != 0)
@@ -7009,6 +7015,7 @@ impl State {
             };
             if takes_slots && cached_own.is_none() {
                 viewed.extend(built.bytes.iter().filter_map(|&k| {
+                    let k = u32::from(k);
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     if !(table_plan.every_slot || slot) || !reads.has(k) {
                         return None;
@@ -7335,7 +7342,7 @@ impl State {
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
                 let before = (from_before && built.records[i] == record && record != [0; 4]).then(|| built.before[i]);
-                let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
+                let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&(k as TableSlot));
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place.
@@ -7353,7 +7360,7 @@ impl State {
                         }
                         built.carry_entry(i, k, old, dirty_mask, &mut lasts_mask);
                         if was_bytes {
-                            built.bytes.push(k);
+                            built.bytes.push(k as TableSlot);
                         }
                         carried += 1;
                         continue;
@@ -7374,7 +7381,7 @@ impl State {
                 };
                 let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
                     Some(word) => {
-                        built.bytes.push(k);
+                        built.bytes.push(k as TableSlot);
                         // A rebuilt bytes entry may have a different 32-byte
                         // record (format/stride) at the same fed-heap span;
                         // force a fresh placement so `own_table_cache` stays
@@ -7422,7 +7429,7 @@ impl State {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run; their
                 // slots are stored in `entries` order.)
-                if built.bytes.get(next_bytes) == Some(&k) {
+                if built.bytes.get(next_bytes) == Some(&(k as TableSlot)) {
                     next_bytes += 1;
                     lasts_mask |= 1u8 << (Lasts::of(*e) as u8);
                     if *e & OWED != 0 {
