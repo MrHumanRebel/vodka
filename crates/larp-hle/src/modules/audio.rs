@@ -564,11 +564,14 @@ fn lock_for_command<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 mod count {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+    use super::Context;
+
     pub(super) static ENABLES: AtomicU64 = AtomicU64::new(0);
     pub(super) static DISABLES: AtomicU64 = AtomicU64::new(0);
-    pub(super) static READS: AtomicU64 = AtomicU64::new(0);
-    /// Read commands that left a ring empty while its context had input.
-    pub(super) static DRAINED: AtomicU64 = AtomicU64::new(0);
+    static ZERO_ADVANCE: AtomicU64 = AtomicU64::new(0);
+    static OTHER_ADVANCES: AtomicU64 = AtomicU64::new(0);
+    /// Positive advances leaving an empty ring, indexed by invalid flag and valid slot mask.
+    static DRAINED: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
     /// The longest wait of a command for a context's lock.
     pub(super) static WAIT_US: AtomicU64 = AtomicU64::new(0);
     /// The decoder's longest pass, and its longest rest between two passes
@@ -579,22 +582,113 @@ mod count {
     pub(super) static ACTIVE: [AtomicU64; super::XMA_WORKERS] =
         [const { AtomicU64::new(0) }; super::XMA_WORKERS];
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReadOutcome {
+        ZeroAdvance,
+        OtherAdvance,
+        Drained { valid: u32, invalid: bool },
+    }
+
+    // Sample size, write cursor and slot mask from the same word after any refill.
+    // The decoder can change the slots and invalid flag separately under the voice
+    // lock. Neither field establishes whether more PCM is waiting to be published.
+    fn read_outcome(context: Context, blocks: u32, read: u32) -> ReadOutcome {
+        if blocks == 0 {
+            return ReadOutcome::ZeroAdvance;
+        }
+        let word = context.get(0);
+        let size = (word >> 22) & 31;
+        if size == 0 || context.field(1, 31, 1) == 0 || (word >> 27) % size != read {
+            return ReadOutcome::OtherAdvance;
+        }
+        ReadOutcome::Drained {
+            valid: (word >> 20) & 3,
+            invalid: context.field(2, 31, 1) != 0,
+        }
+    }
+
+    pub(super) fn record_read(context: Context, blocks: u32, read: u32) {
+        let counter = match read_outcome(context, blocks, read) {
+            ReadOutcome::ZeroAdvance => &ZERO_ADVANCE,
+            ReadOutcome::OtherAdvance => &OTHER_ADVANCES,
+            ReadOutcome::Drained { valid, invalid } => &DRAINED[invalid as usize][valid as usize],
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+
     /// The report's line (`larp_gpu::on_report`); none while no context is
     /// enabled and no command came.
     pub(super) fn report() {
-        let [enables, disables, reads, drained, wait, pass, rest] =
-            [&ENABLES, &DISABLES, &READS, &DRAINED, &WAIT_US, &PASS_US, &REST_US].map(|n| n.swap(0, Relaxed));
+        let [enables, disables, zero, other, wait, pass, rest] =
+            [&ENABLES, &DISABLES, &ZERO_ADVANCE, &OTHER_ADVANCES, &WAIT_US, &PASS_US, &REST_US]
+                .map(|n| n.swap(0, Relaxed));
+        let [clear, set] = DRAINED
+            .each_ref()
+            .map(|row| row.each_ref().map(|n| n.swap(0, Relaxed)));
+        let drained = clear.iter().chain(&set).sum::<u64>();
+        let advanced = other + drained;
+        let reads = zero + advanced;
         let active: u64 = ACTIVE.iter().map(|slots| slots.load(Relaxed)).sum();
         if active + enables + disables + reads == 0 {
             return;
         }
         tracing::debug!(
             "XMA since the last line: {active} contexts enabled at the decoder's last pass; the title's commands: \
-             {enables} enables, {disables} disables, {reads} reads, the longest wait of one for a context's lock \
-             {wait} us; {drained} reads left a ring empty whose context had input (the title took all that was \
-             decoded); the decoder's longest pass {pass} us, its longest rest between passes with contexts enabled \
+             {enables} enables, {disables} disables, {reads} reads ({advanced} positive, {zero} zero advance), \
+             the longest wait of one for a context's lock {wait} us; {drained} positive advances left an empty \
+             ring after any refill (valid slot masks 0/1/2/3, invalid flag clear {clear:?}, set {set:?}); \
+             the decoder's longest pass {pass} us, its longest rest between passes with contexts enabled \
              {rest} us (2000 asked)"
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Context, ReadOutcome::*, read_outcome};
+        use crate::modules::audio::{INPUT_INVALID, advance_block, publish};
+
+        #[test]
+        fn drained_ring_preserves_slot_mask_and_invalid_flag_independently() {
+            let mut words = [0; 16];
+            let context = Context(words.as_mut_ptr());
+            context.set_field(0, 22, 5, 2);
+            context.set_field(0, 27, 5, 1);
+            context.set_field(1, 31, 1, 1);
+            // Keep the adjacent error code fixed while toggling bit 31.
+            context.set_field(2, 26, 5, INPUT_INVALID);
+            let read = advance_block(0, 1, 2);
+            for valid in 0..=3 {
+                for invalid in [false, true] {
+                    context.set_field(0, 20, 2, valid);
+                    context.set_field(2, 31, 1, u32::from(invalid));
+                    assert_eq!(read_outcome(context, 1, read), Drained { valid, invalid });
+                }
+            }
+        }
+
+        #[test]
+        fn drained_ring_requires_consumption_and_post_refill_emptiness() {
+            let mut words = [0; 16];
+            let context = Context(words.as_mut_ptr());
+            context.set_field(0, 22, 5, 2);
+            context.set_field(0, 20, 2, 1);
+            context.set_field(1, 31, 1, 1);
+            assert_eq!(read_outcome(context, 0, 0), ZeroAdvance);
+            // Consuming a full ring can return to the same read cursor.
+            assert_eq!(
+                read_outcome(context, 2, advance_block(0, 2, 2)),
+                Drained { valid: 1, invalid: false }
+            );
+            let read = advance_block(0, 1, 2);
+            context.set_field(9, 0, 5, read);
+            publish(context, 0);
+            assert_eq!(read_outcome(context, 1, read), OtherAdvance);
+            publish(context, read);
+            assert_eq!(read_outcome(context, 1, read), OtherAdvance);
+            context.set_field(0, 22, 5, 0);
+            context.set_field(1, 31, 1, 1);
+            assert_eq!(read_outcome(context, 1, 0), OtherAdvance);
+        }
     }
 }
 
@@ -746,13 +840,7 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         #[cfg(feature = "diagnostics")]
-        {
-            count::READS.fetch_add(1, Ordering::Relaxed);
-            // Empty (writable, and the write block at the read block) before the input ran out.
-            if context.field(1, 31, 1) == 1 && context.field(0, 27, 5) % size == read && context.field(2, 31, 1) == 0 {
-                count::DRAINED.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        count::record_read(context, blocks, read);
         drop(taken);
         wake_decoder_slot(index);
     }

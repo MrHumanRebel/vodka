@@ -344,11 +344,25 @@ impl KeyCapLayout {
         }
     }
 
+    fn code(self, source: u8) -> usize {
+        (self.0 >> (source * 4)) as usize & 15
+    }
+
     fn marker(self, source: u8) -> usize {
-        match (self.0 >> (source * 4)) as usize & 15 {
-            0 => 1,
-            code => code + 2,
+        let code = self.code(source);
+        if code != 0 {
+            return code + 2;
         }
+        // A partial layout can route X to A with no replacement for X
+        // (#1147, #1171). Don't also show Space on X when that key now
+        // presses A. Keep the title's button picture until a route exists.
+        if self.0 != 0
+            && let Some(i) = FOOT_SOURCES.iter().position(|&from| from == source)
+            && (0..16).any(|to| self.code(to) == FOOT_LOOK + i - 2)
+        {
+            return 0;
+        }
+        1
     }
 
     /// The original on-foot binding shown for this physical button.
@@ -1229,7 +1243,7 @@ mod tests {
             assert_eq!(foot.foot_label(to), Some(from));
             assert_eq!(foot.driving_label(to), (from == 4).then_some(4)); // shared enter/exit
         }
-        assert_eq!(foot.marker(9), 1);
+        assert_eq!(foot.marker(9), 0, "LT's key now presses LB");
         let collision = KeyCapLayout::foot(|_| 6);
         assert_eq!(collision.marker(6), 1);
         let last = KeyCapLayout::driving(|from| (from == 4).then_some(15));
@@ -1255,6 +1269,21 @@ mod tests {
         let ambiguous = KeyCapLayout::driving_with_literals(|_| Some(7), &[7]);
         assert_eq!(ambiguous.marker(7), 1);
         assert_eq!(key_label(0x62), Some("Num2"));
+    }
+
+    #[test]
+    fn a_partial_layout_does_not_show_the_jump_key_for_two_buttons() {
+        use super::KeyCapLayout;
+        let layout = |reload| KeyCapLayout::foot(|from| match from {
+            6 => 10, 7 => 6, 10 => 5, 5 => reload,
+            other => other,
+        });
+        let partial = layout(5);
+        assert_eq!(partial.foot_label(6), Some(7)); // A gets Space
+        assert_eq!(partial.marker(7), 0); // X has no keyboard route
+        assert_eq!(partial.marker(5), 1); // B still works despite the collision
+        assert_eq!(layout(7).foot_label(7), Some(5)); // R once the cycle is complete
+        assert_eq!(KeyCapLayout::default().marker(7), 1); // menu X stays literal
     }
 
     #[test]
@@ -1767,6 +1796,11 @@ mod tests {
         );
         let land = KeyCapLayout::driving_with_literals(Some, &[6, 7]);
         let normal = KeyCapLayout::default();
+        let partial = KeyCapLayout::foot(|from| match from {
+            6 => 10, 7 => 6, 10 => 5, other => other,
+        });
+        assert_eq!(selected(partial, 30), selected(normal, 32));
+        assert_eq!(selected(partial, 32).0, super::icon_class(super::alternate_platform(None), 32));
         let (literal, enter) = selected(moved, 30);
         assert_eq!(literal, super::icon_class(super::DRIVE_PLATFORM, 33));
         // The title draws its hold indicator separately. The same X icon

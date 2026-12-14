@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Automatic controller layout": "컨트롤러 레이아웃 자동 적용",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "도보 이동 시 키보드 조작을 게임 내 컨트롤러 레이아웃에 맞춥니다. 끄면 지정한 키를 그대로 사용합니다.",
+  "Bindings changed on disk. Your edit was not saved. Reload and try again.": "디스크의 키 설정이 변경되어 수정 사항을 저장하지 못했습니다. 키 설정을 다시 불러온 후 다시 시도하세요.",
   "Aircraft Pitch Forward": "기수 내리기",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "기수를 내립니다. 두 피치 방향에 모두 키를 지정하면 전진과 후진 키로 추력을 조절합니다.",
   "Aircraft Pitch Back": "기수 올리기",
@@ -291,6 +294,9 @@ export default {
   "Detecting…": "감지 중…",
   "Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.": "개발자/벤치마크 전용 옵션입니다. 일반 플레이 시 2–8초 단일 스레드 프리징을 방지하려면 끄기를 유지하세요.",
   "Direct3D 12 failed to start (0x887E0003). Check the Agility SDK and install or repair it if needed.": "Direct3D 12를 시작할 수 없습니다(0x887E0003). Agility SDK를 확인하고 필요하면 설치하거나 복구하세요.",
+  "VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.": "VODKA에서 Direct3D 12를 초기화하지 못했습니다({0}). 자세한 내용은 launcher.log를 확인하세요.",
+  "VODKA could not resolve the import {0} (0xC0000409). See launcher.log for details.": "VODKA에서 가져올 함수 {0}을(를) 찾지 못했습니다(0xC0000409). 자세한 내용은 launcher.log를 확인하세요.",
+  "VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).": "VODKA에 필요한 Direct3D 12 향상된 배리어 기능을 선택한 GPU에서 사용할 수 없습니다(0x887A0004).",
   "DirectStorage Cache Cap": "DirectStorage 캐시 상한",
   "Disk space for recently loaded game data.": "최근에 불러온 게임 데이터를 저장할 디스크 공간입니다.",
   "Dismiss": "닫기",
@@ -956,6 +962,8 @@ export default {
   "Only used with an extra sprint key.": "전력 질주 키를 추가한 경우에만 사용합니다.",
   "Could not load previous versions. Check your connection and try again.": "이전 버전 목록을 불러올 수 없습니다. 연결을 확인하고 다시 시도하세요.",
   "Shader preparation": "셰이더 준비",
+  "Windows is near its commit limit. Worker limit reduced to {0}.": "Windows 메모리 커밋 한도에 가까워져 동시 작업 수를 최대 {0}개로 제한했습니다.",
+  "Available RAM is low. Worker limit reduced to {0}.": "사용 가능한 RAM이 부족해 동시 작업 수를 최대 {0}개로 제한했습니다.",
   "Shader preparation finished": "셰이더 준비 완료",
   "Shader preparation incomplete": "셰이더 준비 미완료",
   "Shader preparation progress": "셰이더 준비 진행률",
@@ -1083,6 +1091,7 @@ export default {
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "vodka.exe의 드라이버 셰이더 힙이 상향되어 있습니다 (0x887A0005 장치 재설정 감소).",
   "The files the game checks at start are there.": "게임 시작 시 확인하는 필수 파일이 모두 존재합니다.",
   "The game could not read packs.rpf. Verify your game files and try again.": "게임에서 packs.rpf 파일을 읽지 못했습니다. 게임 파일의 무결성을 확인한 후 다시 시도하세요.",
+  "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "게임에서 아카이브의 압축된 항목을 두 번 읽었지만 두 번 모두 0만 반환되었습니다. 게임 파일의 무결성을 확인하고 저장 장치를 점검하세요.",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "화면 감마 밝기입니다 (게임 기본값 15 = 감마 2.4, 공식: 값 × 0.0533 + 1.6).",
   "The shader-replace folder has no VODKA shader files. Re-extract shader-replace from vodka-win64.zip.": "shader-replace 폴더에 VODKA 셰이더 파일이 없습니다. vodka-win64.zip에서 shader-replace 폴더의 압축을 다시 푸세요.",
   "The title's graphics preset number; no reader of it was found.": "게임 내부 그래픽 프리셋 번호입니다 (현재 읽는 코드는 미확인).",

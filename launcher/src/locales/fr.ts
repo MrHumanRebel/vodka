@@ -1,6 +1,9 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Automatic controller layout": "Configuration automatique de la manette",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Adapte les touches du clavier à pied à la configuration de la manette dans le jeu. Désactivez cette option pour utiliser directement vos raccourcis.",
+  "Bindings changed on disk. Your edit was not saved. Reload and try again.": "Les commandes ont été modifiées sur le disque. Votre modification n’a pas été enregistrée. Rechargez les commandes et réessayez.",
   "Aircraft Pitch Forward": "Piquer",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baisse le nez de l’appareil. Assignez les deux sens du tangage pour régler la poussée avec les touches avancer et reculer.",
   "Aircraft Pitch Back": "Cabrer",
@@ -330,6 +333,9 @@ export default {
   "Detecting…": "Détection…",
   "Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.": "Raccourci développeur/benchmark — laissez désactivé en jeu normal pour éviter des gels de 2–8 s dus à la compilation mono-thread.",
   "Direct3D 12 failed to start (0x887E0003). Check the Agility SDK and install or repair it if needed.": "Échec du démarrage de Direct3D 12 (0x887E0003). Vérifiez le SDK Agility et installez-le ou réparez-le si nécessaire.",
+  "VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.": "VODKA n’a pas pu initialiser Direct3D 12 ({0}). Consultez launcher.log pour plus de détails.",
+  "VODKA could not resolve the import {0} (0xC0000409). See launcher.log for details.": "VODKA n’a pas pu résoudre l’import de {0} (0xC0000409). Consultez launcher.log pour plus de détails.",
+  "VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).": "VODKA nécessite les barrières améliorées de Direct3D 12, qui ne sont pas disponibles sur le GPU sélectionné (0x887A0004).",
   "DirectStorage Cache Cap": "Limite du cache DirectStorage",
   "Disk space for recently loaded game data.": "Espace disque réservé aux données du jeu chargées récemment.",
   "Dismiss notice": "Fermer la notification",
@@ -978,6 +984,8 @@ export default {
   "Only used with an extra sprint key.": "Uniquement avec une touche de sprint supplémentaire.",
   "Could not load previous versions. Check your connection and try again.": "Impossible de charger les versions précédentes. Vérifiez votre connexion et réessayez.",
   "Shader preparation": "Préparation des shaders",
+  "Windows is near its commit limit. Worker limit reduced to {0}.": "Windows approche de sa limite de mémoire engagée. Le nombre de tâches simultanées est limité à {0}.",
+  "Available RAM is low. Worker limit reduced to {0}.": "Peu de RAM disponible. Le nombre de tâches simultanées est limité à {0}.",
   "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.": "La préparation des shaders a planté (0xC0000005). Cliquez à nouveau sur « Préparer les shaders » : les shaders terminés sont conservés et l’opération reprend là où elle s’est arrêtée. Si le plantage se reproduit, mettez à jour le pilote graphique, réglez le fichier de pagination Windows sur « Géré par le système » et fermez les autres applications gourmandes.",
   "Shader preparation finished": "Préparation des shaders terminée",
   "Shader preparation incomplete": "Préparation des shaders incomplète",
@@ -1106,6 +1114,7 @@ export default {
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "Le tas de shaders du pilote est augmenté pour vodka.exe (moins de réinitialisations de périphérique 0x887A0005).",
   "The files the game checks at start are there.": "Les fichiers que le jeu vérifie au démarrage sont présents.",
   "The game could not read packs.rpf. Verify your game files and try again.": "Le jeu n’a pas pu lire packs.rpf. Vérifiez les fichiers du jeu et réessayez.",
+  "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "Le jeu a lu deux fois une entrée compressée d’une archive et n’a obtenu que des zéros à chaque fois. Vérifiez les fichiers du jeu et contrôlez le disque de stockage.",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "Le gamma de l’image, 2,4 au défaut du jeu de 15 (gamma × 0,0533 + 1,6).",
   "The shader-replace folder has no VODKA shader files. Re-extract shader-replace from vodka-win64.zip.": "Le dossier shader-replace ne contient aucun shader de VODKA. Extrayez à nouveau ce dossier depuis vodka-win64.zip.",
   "The title's graphics preset number; no reader of it was found.": "Le numéro de préréglage graphique du jeu ; aucun lecteur n’a été trouvé.",

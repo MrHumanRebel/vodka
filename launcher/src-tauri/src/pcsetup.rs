@@ -408,7 +408,7 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
 }
 
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
-    if facts.vendor != 0x10de || !exe.is_file() {
+    if facts.vendor != 0x10de {
         return None;
     }
     let title = "NVIDIA shader cache profile";
@@ -514,7 +514,7 @@ fn set_gpu_pref_high(_exe: &Path) -> Result<()> {
 }
 
 fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
-    if facts.adapters < 2 || !exe.is_file() {
+    if facts.adapters < 2 {
         return None;
     }
     Some(gpu_pref_check(gpu_pref_value(exe).as_deref().ok()))
@@ -839,21 +839,29 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+// Setup can fall back to the launcher directory for unrelated checks. Having
+// a root directory therefore says nothing about whether the runner is valid.
+fn setup_runner(exe: &Path) -> Result<&Path> {
+    crate::config::validate_path("larpExe", exe)?;
+    Ok(exe)
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
-    let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
-    if let Some(reason) = crate::cpu::incompatibility(exe) {
-        checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
-    } else {
-        checks.extend(check_nvprofile(&facts, exe, root));
+    if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
+        if let Some(reason) = crate::cpu::incompatibility(exe) {
+            checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
+        } else {
+            checks.extend(check_nvprofile(&facts, exe, root));
+        }
+        checks.extend(check_gpu_preference(&facts, exe));
     }
-    checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
@@ -863,24 +871,43 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks
 }
 
+enum SetupFix<'a> {
+    Pagefile,
+    Hags,
+    NvProfile(&'a Path),
+    GpuPref(&'a Path),
+    Shaders,
+}
+
+// An explicit fix can arrive independently of the last automatic check.
+fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
+    match id {
+        "pagefile" => Ok(SetupFix::Pagefile),
+        "hags" => Ok(SetupFix::Hags),
+        "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
+        "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
+        "shaders" => Ok(SetupFix::Shaders),
+        other => bail!("Nothing to apply for {other}"),
+    }
+}
+
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
-    let exe = &config.paths.larp_exe;
-    match id {
-        "pagefile" => {
+    match setup_fix(id, &config.paths.larp_exe)? {
+        SetupFix::Pagefile => {
             let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
             elevated_powershell(&format!(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
             ))?;
             Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
         }
-        "hags" => {
+        SetupFix::Hags => {
             elevated_powershell(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -Type DWord -Value 2",
             )?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
-        "nvprofile" => {
+        SetupFix::NvProfile(exe) => {
             if let Some(reason) = crate::cpu::incompatibility(exe) {
                 bail!(reason);
             }
@@ -890,11 +917,11 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }
         }
-        "gpupref" => {
+        SetupFix::GpuPref(exe) => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
             Ok("vodka.exe now runs on the High performance GPU.".into())
         }
-        "shaders" => {
+        SetupFix::Shaders => {
             let dir = resolve_shader_replace_dir(config, root)
                 .context("Could not find the shader-replace folder to clean.")?;
             let audit = audit_shader_replace(&dir);
@@ -912,7 +939,6 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 ))
             }
         }
-        other => bail!("Nothing to apply for {other}"),
     }
 }
 
@@ -1027,6 +1053,38 @@ fn collect_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_runner_rejects_invalid_checks_and_fixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let title = temp.path().join(crate::config::GAME_EXE);
+        let launcher = temp.path().join("VODKA-Launcher.exe");
+        let missing = temp.path().join("missing.exe");
+        fs::write(&title, b"fixture").unwrap();
+        fs::write(&launcher, b"fixture").unwrap();
+
+        for exe in [title.as_path(), launcher.as_path(), missing.as_path(), Path::new("relative.exe")] {
+            assert!(setup_runner(exe).is_err(), "{}", exe.display());
+            for id in ["nvprofile", "gpupref"] {
+                assert!(setup_fix(id, exe).is_err(), "{id}: {}", exe.display());
+            }
+        }
+        assert!(matches!(setup_fix("pagefile", &title), Ok(SetupFix::Pagefile)));
+        assert!(matches!(setup_fix("hags", &title), Ok(SetupFix::Hags)));
+        assert!(matches!(setup_fix("shaders", &title), Ok(SetupFix::Shaders)));
+    }
+
+    #[test]
+    fn setup_runner_allows_a_renamed_runner_beside_the_title() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(crate::config::GAME_EXE), b"fixture").unwrap();
+        let runner = temp.path().join("portable.EXE");
+        fs::write(&runner, b"fixture").unwrap();
+        let exe = runner.as_path();
+        assert_eq!(setup_runner(exe).unwrap(), exe);
+        assert!(matches!(setup_fix("nvprofile", exe), Ok(SetupFix::NvProfile(p)) if p == exe));
+        assert!(matches!(setup_fix("gpupref", exe), Ok(SetupFix::GpuPref(p)) if p == exe));
+    }
 
     #[test]
     fn presets_follow_vram() {

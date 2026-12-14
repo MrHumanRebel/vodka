@@ -9,7 +9,7 @@ import ts from 'typescript'
 // opening native dialogs, or starting a process. Replace only their host APIs.
 const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
 const names = ['showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
-  'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites']
+  'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
 const handlers = src.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
 const script = new Script(ts.transpileModule(handlers.map(node => node.getText(src)).join('\n'), {
@@ -31,6 +31,7 @@ function fixture() {
     updateChrome() {}, drawUpdateUi() {}, colorSaveTimer: undefined, bindingsSaveTimer: undefined,
     settingFlushTimer: undefined, configQueue: Promise.resolve(), settingsQueue: Promise.resolve(),
     bindingsQueue: Promise.resolve(), lastSaveFailure: null, flushSettingWrites() {},
+    structuredClone, savingCount: 0, updateSyncPill() {},
     invoke(command, args) {
       const request = Promise.withResolvers()
       requests.push({ command, args, ...request })
@@ -190,6 +191,30 @@ test('user close stays available until files are being installed and returns on 
   }
   s.updateInstalling = false
   assert.equal(s.updateLocksClose(), false)
+})
+
+test('a failed runner save cannot redirect a later update or unrelated write', async () => {
+  const s = fixture()
+  const other = 'F:/other/vodka.exe'
+  const editing = s.changePath('larpExe', other)
+  s.requests[0].resolve()
+  await tick()
+  assert.equal(s.requests[1].command, 'save_config')
+  assert.equal(s.requests[1].args.config.paths.larpExe, other)
+  assert.equal(s.config.paths.larpExe, core)
+  const unrelated = s.saveConfig()
+  s.requests[1].reject('fixture write failure')
+  assert.equal(await editing, false)
+  await tick()
+  assert.equal(s.requests[2].args.config.paths.larpExe, core)
+  s.requests[2].resolve()
+  await unrelated
+  const update = s.installUpdate()
+  await tick()
+  assert.equal(s.requests[3].command, 'install_update')
+  assert.equal(s.requests[3].args.larpExe, core)
+  s.requests[3].resolve({})
+  await update
 })
 
 test('rollback drains nested writes and ignores late path validation and stale picker replies', async () => {

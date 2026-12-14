@@ -1,9 +1,9 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`.
+//! gives the buttons held at each of its polls). The menu takes the input
+//! while open and through release of the closing press. Other held inputs
+//! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
 
 mod fov;
 
@@ -29,11 +29,25 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Keep each host slot and the selected HID input distinct from Escape
+/// until we compute navigation edges. Only the closing sources get a hold.
+pub(crate) const PAD_BACK: u32 = 0x400;
+pub(crate) const BACK_PADS: usize = 5;
+pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
+const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BackPads {
+    pub held: u32,
+    pub ids: [u64; BACK_PADS],
+}
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Bound the wait for neutral input after closing (#1078, @oVolkra's #1118).
+const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
 const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
@@ -67,6 +81,7 @@ enum ControlRow {
     VehicleAutoCenter,
     NativeActions,
     WheelWeaponSwitch,
+    AutoPadLayout,
     PromptStyle,
     Bind(usize),
     ResetDefaults,
@@ -82,6 +97,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::VehicleAutoCenter,
         ControlRow::NativeActions,
         ControlRow::WheelWeaponSwitch,
+        ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
     ];
     for i in 0..mnk::CONTROLS.len() {
@@ -99,11 +115,27 @@ fn nearest_idx(steps: &[f32], cur: f32) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Rebind {
     control_idx: usize,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
+    /// A key already down when capture starts is not the player's next press.
+    ignored: Vec<u8>,
+}
+
+impl Rebind {
+    fn next_key(&mut self, raw_vks: &[u8]) -> Option<u8> {
+        self.ignored.retain(|key| raw_vks.contains(key));
+        let mut fresh = raw_vks.iter().copied().filter(|vk| *vk != 0 && !self.ignored.contains(vk));
+        fresh.clone().find(|&vk| !matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)).or_else(|| fresh.next())
+    }
+}
+
+struct CloseHold {
+    /// Only closing buttons held continuously since close can outlast the deadline.
+    sources: u32,
+    deadline: Instant,
 }
 
 #[derive(Default)]
@@ -120,14 +152,12 @@ pub(super) struct Menu {
     slider: Option<fov::Slider>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
     rebind: Option<Rebind>,
-    /// Swallow keys until all keys are released after a rebind finishes.
-    rebind_swallow: bool,
     /// What was held at the last poll.
     held: u32,
+    back_ids: [u64; BACK_PADS],
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    swallow: Option<CloseHold>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
 }
@@ -178,40 +208,80 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS])
+}
+
+pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    poll_with_pad_ids(s, held, anything, raw_vks, ids)
+}
+
+fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
+    // Retire a replaced connection permanently, even if it returns during grace.
+    // Leave the navigation mask alone so uninterrupted B is still one Back edge.
+    if let Some(hold) = &mut s.menu.swallow {
+        for (slot, (&old, &new)) in s.menu.back_ids.iter().zip(&ids).enumerate() {
+            if old != new {
+                hold.sources &= !(PAD_BACK << slot);
+            }
+        }
+    }
+    s.menu.back_ids = ids;
+    poll(s, held, anything, raw_vks)
+}
+
+fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    // Switching between Escape and B without releasing both is still one
+    // Back action, but a different button must not prolong the closing press.
+    let escape_pressed = held & BACK != 0 && s.menu.held & BACK == 0;
+    let mut pressed = held & !s.menu.held & !BACK_SOURCES;
+    if held & BACK_SOURCES != 0 && s.menu.held & BACK_SOURCES == 0 {
+        pressed |= BACK;
+    }
+    s.menu.held = held;
+
+    // F10 is reserved even while waiting for Enter/A to go up or capturing
+    // a new binding. Neither a stuck key nor a simultaneous click can trap it.
+    if pressed & TOGGLE != 0 {
+        if s.menu.open {
+            close_with(s, TOGGLE);
+        } else {
+            s.menu.open = true;
+            s.menu.swallow = None;
+            show(s);
+        }
+        return true;
+    }
 
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
-        && let Some(mut rb) = s.menu.rebind
+        && let Some(rb) = &mut s.menu.rebind
     {
-        if rb.wait_release {
+        // A fresh Escape cancels even on the exact poll that releases
+        // Enter/A. Otherwise it becomes an ignored key and a later click
+        // or keystroke can silently save a binding.
+        if rb.wait_release && !escape_pressed {
             mnk::set_capturing_rebind(false);
             let _ = mnk::take_rebind_mouse_vk();
-            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+            if held & CONFIRM == 0 {
                 rb.wait_release = false;
-                s.menu.rebind = Some(rb);
+                rb.ignored.extend_from_slice(raw_vks);
                 mnk::set_capturing_rebind(true);
             }
-            s.menu.held = held;
             return true;
         }
-        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
-        let key_vk = mnk::take_rebind_mouse_vk()
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0 && !is_modifier(vk)))
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0));
+        let mouse = mnk::take_rebind_mouse_vk();
+        let key_vk = if escape_pressed { Some(0x1b) } else { mouse.or_else(|| rb.next_key(raw_vks)) };
         if let Some(vk) = key_vk {
             mnk::set_capturing_rebind(false);
-            if vk == 0x79 /* VK_F10 */ {
-                close(s);
-                s.menu.held = held;
-                return true;
-            }
-            s.menu.rebind = None;
-            s.menu.rebind_swallow = true;
             let meta = mnk::CONTROLS[rb.control_idx];
+            // The next poll uses rising edges against this poll's held mask.
+            // The captured key cannot navigate or repeat until pressed again.
+            s.menu.rebind = None;
+            s.menu.repeat = None;
             if vk == 0x1B /* Esc */ {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x2E /* Delete */ {
@@ -236,21 +306,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             }
             show(s);
         }
-        s.menu.held = held;
         return true;
     }
 
-    if s.menu.open && s.menu.rebind_swallow {
-        let _ = mnk::take_rebind_mouse_vk();
-        if raw_vks.is_empty() && held == 0 {
-            s.menu.rebind_swallow = false;
-        }
-        s.menu.held = held;
-        return true;
-    }
-
-    let pressed = held & !s.menu.held;
-    s.menu.held = held;
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -259,21 +317,18 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
-            s.menu.open = true;
-            s.menu.swallow = false;
-            show(s);
-        }
-        return true;
-    }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(hold) = &mut s.menu.swallow {
+            hold.sources &= held;
+            if hold.sources != 0 || (anything && Instant::now() < hold.deadline) {
+                return true;
+            }
+            if anything {
+                tracing::warn!(keyboard_keys = raw_vks.len(), actions = held,
+                    "settings menu: input still held after closing, given back to the title");
+            }
+            s.menu.swallow = None;
         }
-        s.menu.swallow = false;
         return false;
     }
     let now = Instant::now();
@@ -302,16 +357,22 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 }
 
 fn close(s: &mut State) {
+    close_with(s, BACK_SOURCES);
+}
+
+fn close_with(s: &mut State, sources: u32) {
     fov::cancel(s);
     s.menu.slider = None;
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.edit = None;
     s.menu.rebind = None;
-    s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(CloseHold {
+        sources: s.menu.held & sources,
+        deadline: Instant::now() + SWALLOW_MAX,
+    });
     overlay::hide();
 }
 
@@ -322,6 +383,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
+        | ControlRow::AutoPadLayout
         | ControlRow::WheelWeaponSwitch => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
@@ -347,6 +409,7 @@ fn control_current_idx(row: ControlRow) -> usize {
         },
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
+        ControlRow::AutoPadLayout => usize::from(mnk::auto_pad_layout_enabled()),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
             .iter()
             .position(|&m| m == mnk::prompt_mode())
@@ -366,6 +429,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
+        | ControlRow::AutoPadLayout
         | ControlRow::WheelWeaponSwitch => {
             if idx != 0 { "on" } else { "off" }.to_owned()
         }
@@ -449,6 +513,12 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 )
             })
         }
+        ControlRow::AutoPadLayout => {
+            let on = idx != 0;
+            mnk::set_auto_pad_layout(on).map(|p| {
+                format!("AutoPadLayout -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
         ControlRow::PromptStyle => {
             let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
             mnk::set_prompt_mode(mode).map(|p| {
@@ -499,7 +569,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         }
         match row {
             ControlRow::Bind(i) => {
-                s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true });
+                s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ignored: Vec::new() });
                 return;
             }
             ControlRow::ResetDefaults => {
@@ -743,13 +813,19 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "Native PC actions",
             if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
             "now",
-            "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+            "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",
             if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
             "now",
             "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+        ),
+        ControlRow::AutoPadLayout => (
+            "Automatic controller layout",
+            if mnk::auto_pad_layout_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped.",
         ),
         ControlRow::PromptStyle => (
             "Button prompts",
@@ -1009,6 +1085,308 @@ fn show(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_menu() -> State {
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu { open: true, ..Menu::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn automatic_pad_layout_is_one_switch_outside_the_action_list() {
+        let rows = control_rows();
+        assert_eq!(rows.iter().filter(|r| matches!(r, ControlRow::AutoPadLayout)).count(), 1);
+        assert_eq!(control_choice_count(ControlRow::AutoPadLayout), 2);
+        assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 0), "off");
+        assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 1), "on");
+        assert!(!mnk::CONTROLS.iter().any(|m| m.key == "AutoPadLayout"));
+    }
+
+    #[test]
+    fn close_waits_for_the_original_press_even_past_the_deadline() {
+        for (action, keys) in [(TOGGLE, &[0x79][..]), (BACK, &[0x1b][..]), (PAD_BACK, &[][..])] {
+            let mut s = open_menu();
+            // Controls accepts Back without a settings file or picture rows.
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll(&mut s, action, true, keys));
+            assert!(!s.menu.open);
+            assert!(poll(&mut s, action, true, keys));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll(&mut s, action, true, keys));
+            assert!(!poll(&mut s, 0, false, &[]));
+            assert!(!poll(&mut s, BACK, true, &[0x1b]));
+        }
+    }
+
+    #[test]
+    fn closing_back_follows_only_continuous_visible_connections() {
+        use crate::modules::gameinput::back_sample;
+        let sample = |reports: &[(u64, bool)]| back_sample(true, Some((1, true)), true, reports);
+        let hid = sample(&[(8, true)]);
+        let replaced = sample(&[(7, true), (8, false)]);
+        let disconnected = sample(&[(7, true)]);
+        let overlap = back_sample(false, Some((1, true)), false, &[(8, true)]);
+        let host = back_sample(false, Some((1, true)), false, &[]);
+        let script = back_sample(false, None, true, &[]);
+        let script_on_idle_pad = back_sample(false, Some((1, false)), true, &[]);
+        assert_eq!(script_on_idle_pad.held, SCRIPT_BACK);
+        let both = back_sample(false, Some((1, true)), true, &[]);
+        assert_eq!(hid.held, PAD_BACK << 4);
+        assert_eq!(sample(&[(7, false), (8, true)]).held, 0);
+        assert_eq!(both.held, PAD_BACK | SCRIPT_BACK);
+        assert_eq!(overlap.held, PAD_BACK | (PAD_BACK << 4));
+        let read = |s: &mut State, b: BackPads| poll_with_pad_ids(s, b.held, b.held != 0, &[], b.ids);
+        for (first, next, last, taken) in [
+            (hid, hid, hid, true),
+            (hid, replaced, replaced, false),
+            (hid, replaced, hid, false),
+            (hid, disconnected, disconnected, false),
+            (overlap, host, host, true),
+            (overlap, hid, hid, true),
+            (host, both, script, false),
+            (script, both, host, false),
+            (script_on_idle_pad, both, host, false),
+            (both, script, script, true),
+            (host, host, back_sample(false, Some((2, true)), false, &[]), false),
+            (both, hid, hid, false),
+        ] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(read(&mut s, first));
+            assert!(!s.menu.open);
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3600);
+            assert!(read(&mut s, next));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert_eq!(read(&mut s, last), taken, "{first:?} -> {next:?} -> {last:?}");
+        }
+    }
+
+    fn poll_back(s: &mut State, sources: u32) -> bool {
+        let keys: &[u8] = if sources & BACK != 0 { &[0x1b] } else { &[] };
+        poll(s, sources, sources != 0, keys)
+    }
+
+    #[test]
+    fn back_handoff_without_a_neutral_poll_keeps_only_the_grace_period() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first));
+            assert!(!s.menu.open);
+            assert!(poll_back(&mut s, second));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll_back(&mut s, second));
+            assert!(s.menu.swallow.is_none());
+        }
+    }
+
+    #[test]
+    fn back_handoff_during_overlap_waits_only_for_continuous_closing_presses() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK << 4, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll_back(&mut s, first | second));
+            assert!(!poll_back(&mut s, second));
+
+            // Both closed together. Once released, the first button cannot
+            // take over again when the second is finally released.
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first | second));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll_back(&mut s, second));
+            assert!(poll_back(&mut s, first | second));
+            assert!(!poll_back(&mut s, first));
+        }
+    }
+
+    #[test]
+    fn back_handoff_does_not_turn_edit_cancel_into_a_second_navigation_press() {
+        let mut s = open_menu();
+        // Redraw an in-memory settings row without loading live bindings.
+        s.opts = crate::settings::options(&s.path, &s.file);
+        s.opts.retain(|o| o.def.key == "reflection_quality");
+        s.menu.page = 1;
+        s.menu.edit = Some(0);
+        assert!(poll_back(&mut s, PAD_BACK));
+        assert!(s.menu.open && s.menu.edit.is_none());
+        let mut ids = [0; BACK_PADS];
+        ids[0] = 7;
+        assert!(poll_with_pad_ids(&mut s, PAD_BACK, true, &[], ids));
+        assert!(s.menu.open);
+        assert!(poll_back(&mut s, PAD_BACK | BACK));
+        assert!(poll_back(&mut s, BACK));
+        assert!(s.menu.open);
+        assert!(poll_back(&mut s, 0));
+        assert!(poll_back(&mut s, BACK));
+        assert!(!s.menu.open);
+    }
+
+    #[test]
+    fn a_neutral_poll_releases_immediately_but_drift_and_unrelated_holds_are_bounded() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(!poll(&mut s, 0, false, &[]));
+        assert!(!poll(&mut s, 0, true, b"W"));
+
+        // A trigger or mild drift contributes only to "anything". Larger
+        // left-stick drift also contributes a menu direction.
+        for (held, keys) in [(0, &[][..]), (UP, &[][..]), (0, &b"W"[..]), (BACK, &[0x1b][..])] {
+            let mut s = open_menu();
+            assert!(poll(&mut s, TOGGLE | held, true, &[0x79]));
+            assert!(poll(&mut s, held, true, keys));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll(&mut s, held, true, keys));
+            assert!(s.menu.swallow.is_none());
+            assert!(!poll(&mut s, held, true, keys));
+        }
+    }
+
+    #[test]
+    fn reopening_cancels_the_previous_hold_and_a_new_back_press_is_not_the_old_one() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(poll(&mut s, 0, true, &[]));
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(s.menu.open && s.menu.swallow.is_none());
+        assert!(poll(&mut s, 0, false, &[]));
+        s.menu.page = CONTROLS_PAGE;
+        assert!(poll(&mut s, PAD_BACK, true, &[]));
+        assert!(poll(&mut s, 0, true, &[]));
+        s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+        assert!(!poll(&mut s, PAD_BACK, true, &[]));
+    }
+
+    #[test]
+    fn escape_cancels_even_when_confirm_releases_in_the_same_poll() {
+        for confirm in [0, CONFIRM] {
+            let mut s = open_menu();
+            s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+            assert!(poll(&mut s, CONFIRM, true, &[0x0d]));
+            assert!(poll(&mut s, confirm | BACK, true, &[0x1b]));
+            assert!(s.menu.open && s.menu.rebind.is_none());
+            assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
+            assert!(poll(&mut s, BACK, true, &[0x1b, b'K']));
+            assert!(s.menu.open && s.menu.rebind.is_none());
+        }
+    }
+
+    #[test]
+    fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
+
+        // The bindings store and mouse queue are process-wide. An empty file
+        // loads built-in defaults. Block the atomic writer even on regression.
+        const CHILD: &str = "LARP_TEST_REBIND_ESCAPE";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let root = std::env::temp_dir().join(format!("larp-rebind-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("bindings.ini");
+            std::fs::File::create_new(&path).unwrap();
+            let blocker = path.with_extension("ini.new");
+            std::fs::create_dir(&blocker).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, &root)
+                .env("LARP_MNK", "1")
+                .env("LARP_MNK_BINDINGS", &path)
+                .env("LARP_DATA_DIR", &path)
+                .output();
+            std::fs::remove_dir(blocker).unwrap();
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(root).unwrap();
+            let output = output.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let path = root.join("bindings.ini");
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(std::env::var_os("LARP_MNK_BINDINGS").as_deref(), Some(path.as_os_str()));
+        assert!(path.is_file() && path.with_extension("ini.new").is_dir());
+        assert_eq!(mnk::bindings_path(), Some(path));
+
+        for (capturing, click) in [(false, false), (true, false), (true, true)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            s.menu.cursor[CONTROLS_PAGE] = control_rows()
+                .iter()
+                .position(|r| matches!(r, ControlRow::Bind(0)))
+                .unwrap();
+            assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W']));
+            assert!(s.menu.rebind.as_ref().unwrap().wait_release);
+            if capturing {
+                assert!(poll(&mut s, 0, true, b"W"));
+                assert!(!s.menu.rebind.as_ref().unwrap().wait_release);
+            }
+            if click {
+                assert_eq!(mnk::window_message(std::ptr::null_mut(), WM_LBUTTONDOWN, 0, 0), Some(0));
+            }
+            // K precedes Escape so ordinary first-key selection would try to save.
+            assert!(poll(&mut s, BACK, true, &[b'W', b'K', 0x1b]));
+            assert!(s.menu.open && s.menu.rebind.is_none());
+            // A save attempt, including a failed one, reports a different note.
+            assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
+            assert_eq!(mnk::take_rebind_mouse_vk(), None);
+            assert!(poll(&mut s, BACK, true, &[b'W', b'K', 0x1b]));
+            assert!(s.menu.open);
+
+            // Start another edit without releasing W or K. Neither key nor
+            // the cancelled click may complete it, even after both keys lift.
+            assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W', b'K']));
+            assert!(poll(&mut s, 0, true, b"WK"));
+            assert!(poll(&mut s, 0, true, b"WK"));
+            assert!(poll(&mut s, 0, false, &[]));
+            let rb = s.menu.rebind.as_mut().unwrap();
+            assert!(!rb.wait_release);
+            assert_eq!(rb.next_key(b"K"), Some(b'K'));
+            assert!(poll(&mut s, BACK, true, &[0x1b]));
+            assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
+        }
+    }
+
+    #[test]
+    fn rebind_ignores_preexisting_keys_and_f10_can_always_close() {
+        let mut s = open_menu();
+        s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+        assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W']));
+        assert!(poll(&mut s, 0, true, b"W"));
+        let rb = s.menu.rebind.as_mut().unwrap();
+        assert!(!rb.wait_release);
+        assert_eq!(rb.next_key(b"W"), None);
+        assert_eq!(rb.next_key(&[b'W', 0x10, b'K']), Some(b'K'));
+        assert_eq!(rb.next_key(&[]), None);
+        assert_eq!(rb.next_key(b"W"), Some(b'W'));
+        // Escape cancels the rebind. A held Escape must not close the menu too.
+        assert!(poll(&mut s, BACK, true, &[0x1b]));
+        assert!(s.menu.open && s.menu.rebind.is_none());
+        assert!(poll(&mut s, BACK, true, &[0x1b]));
+        assert!(s.menu.open);
+        assert!(poll(&mut s, BACK | TOGGLE, true, &[0x1b, 0x79]));
+        assert!(!s.menu.open);
+        for wait_release in [false, true] {
+            let mut s = open_menu();
+            s.menu.rebind = Some(Rebind { control_idx: 0, wait_release, ignored: Vec::new() });
+            assert!(poll(&mut s, CONFIRM | TOGGLE, true, &[0x0d, 0x79]));
+            assert!(!s.menu.open && s.menu.rebind.is_none());
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+            assert!(!poll(&mut s, CONFIRM, true, &[0x0d]));
+        }
+    }
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {

@@ -33,6 +33,9 @@ pub enum UiMode {
 
 /// Drag past this (squared pixels) before the map pans.
 const DRAG_THRESHOLD_SQ: i32 = 16;
+// WM_MOUSEMOVE carries the button state at the time of the move.
+const MK_LBUTTON: usize = 0x0001;
+const MK_MBUTTON: usize = 0x0010;
 /// Client-pixel motion squared required on the open map before mouse takes over the map cursor
 /// (ignores stationary/synthetic `WM_MOUSEMOVE` messages when a gamepad user opens the map).
 const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
@@ -99,6 +102,11 @@ fn clear_map_inputs() {
     *lock(&DRAG) = None;
 }
 
+/// Discard any gesture interrupted by focus loss or the F10 overlay.
+pub(super) fn cancel() {
+    lock(&UI).sync(UiMode::None);
+}
+
 /// Real host gamepad input arrived: yield the map cursor back to the controller
 /// immediately so a resting Windows cursor never blocks gamepad map navigation.
 pub(crate) fn on_pad_activity() {
@@ -124,6 +132,11 @@ struct Held {
 }
 
 impl Held {
+    fn release(&mut self) -> bool {
+        let was = std::mem::take(self);
+        was.down && !was.dragged
+    }
+
     fn press(&mut self, at: (i32, i32), norm: [f32; 2]) {
         *self = Held { down: true, origin: at, last: at, origin_norm: norm, last_norm: norm, dragged: false };
     }
@@ -182,6 +195,36 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
 });
 
 impl Ui {
+    fn poll_buttons(&mut self, buttons_held: u32) {
+        let held = |vk: u32| buttons_held & (1 << vk) != 0;
+        // A map click is emitted on button-up. The physical poll can see
+        // a release before the window receives that message (#218,
+        // @hodenbaer in #1201). Use the message order for map gestures.
+        if self.mode != UiMode::Map && !held(1) {
+            self.lmb = Held::default();
+        }
+        if !held(2) {
+            self.rmb = false;
+        }
+        if !held(5) {
+            self.xb1 = false;
+        }
+        if !held(6) {
+            self.xb2 = false;
+        }
+    }
+
+    fn map_move_buttons(&mut self, wparam: usize) {
+        // If a release was lost outside the client area, the next move
+        // must not drag the map or finish the old click.
+        if wparam & MK_LBUTTON == 0 {
+            self.lmb = Held::default();
+        }
+        if wparam & MK_MBUTTON == 0 {
+            self.mmb = Held::default();
+        }
+    }
+
     fn note_move_xy(&mut self, x: i32, y: i32) -> bool {
         match self.last_xy {
             None => {
@@ -268,6 +311,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     match message {
         wm::WM_MOUSEMOVE => {
             if map {
+                ui.map_move_buttons(wparam);
                 let already_active = map_cursor_active();
                 let moved_enough = ui.note_move_xy(at.0, at.1);
                 if !already_active && !moved_enough && !ui.lmb.down && !ui.mmb.down {
@@ -304,8 +348,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             }
         }
         wm::WM_LBUTTONUP => {
-            let was = std::mem::take(&mut ui.lmb);
-            if map && was.down && !was.dragged {
+            if ui.lmb.release() && map {
                 ui.pulse(A);
             }
         }
@@ -316,8 +359,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             ui.mmb.press(at, norm);
         }
         wm::WM_MBUTTONUP if map => {
-            let was = std::mem::take(&mut ui.mmb);
-            if was.down && !was.dragged {
+            if ui.mmb.release() {
                 ui.pulse(X);
             }
         }
@@ -365,22 +407,7 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     if mode == UiMode::None {
         return PadState::default();
     }
-    let held = |vk: u32| buttons_held & (1 << vk) != 0;
-    if !held(1) {
-        ui.lmb = Held::default();
-    }
-    if !held(2) {
-        ui.rmb = false;
-    }
-    if !held(4) {
-        ui.mmb = Held::default();
-    }
-    if !held(5) {
-        ui.xb1 = false;
-    }
-    if !held(6) {
-        ui.xb2 = false;
-    }
+    ui.poll_buttons(buttons_held);
     let now = Instant::now();
     ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE);
     let mut buttons = ui.pulses.iter().fold(0, |v, (b, _)| v | b);
@@ -428,6 +455,45 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poll_before_the_map_receives_button_up_must_not_lose_the_click() {
+        let mut ui = Ui { mode: UiMode::Map, ..Default::default() };
+        ui.lmb.press((100, 100), [0.5; 2]);
+        ui.mmb.press((100, 100), [0.5; 2]);
+        // The poll sees the physical release before Windows dispatches either up message.
+        ui.poll_buttons(0);
+        assert!(ui.lmb.release());
+        assert!(ui.mmb.release());
+        assert!(!ui.lmb.release());
+        assert!(!ui.mmb.release());
+    }
+
+    #[test]
+    fn queued_drag_and_missed_release_do_not_set_waypoints() {
+        let mut ui = Ui { mode: UiMode::Map, ..Default::default() };
+        ui.lmb.press((100, 100), [0.5; 2]);
+        ui.poll_buttons(0);
+        ui.map_move_buttons(MK_LBUTTON);
+        assert!(ui.lmb.moved((120, 120), [0.6; 2]).is_some());
+        assert!(!ui.lmb.release());
+
+        ui.lmb.press((100, 100), [0.5; 2]);
+        ui.mmb.press((100, 100), [0.5; 2]);
+        ui.map_move_buttons(0);
+        assert!(ui.lmb.moved((120, 120), [0.6; 2]).is_none());
+        assert!(ui.mmb.moved((120, 120), [0.6; 2]).is_none());
+        assert!(!ui.lmb.release());
+        assert!(!ui.mmb.release());
+    }
+
+    #[test]
+    fn menu_hold_still_ends_even_when_button_up_is_lost() {
+        let mut ui = Ui { mode: UiMode::Menu, ..Default::default() };
+        ui.lmb.press((100, 100), [0.5; 2]);
+        ui.poll_buttons(0);
+        assert!(!ui.lmb.down);
+    }
 
     #[test]
     fn presses_and_the_wheel_wait_out_the_pipeline_hold_but_releases_do_not() {

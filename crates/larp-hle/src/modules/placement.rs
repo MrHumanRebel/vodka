@@ -692,6 +692,66 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
+fn recording_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|s| {
+        let s = s.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Opt-in pending timing on this runtime. Adapted from ka1qux/clancy-larp
+/// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
+/// so the runner scopes the boost to the title's actual render phases.
+pub fn recording_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| recording_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+}
+
+/// Preserve the title's priority cap and any priority change during a phase.
+/// In particular, a serial phase can run on a thread with other duties.
+pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    if !recording_priority_enabled() {
+        return record();
+    }
+    // SAFETY: the pseudo-handle is used synchronously on the calling thread.
+    let thread = unsafe { GetCurrentThread() };
+    record_at_priority(
+        title_priority_max(),
+        || unsafe { GetThreadPriority(thread) },
+        |priority| unsafe { SetThreadPriority(thread, priority) != 0 },
+        record,
+    )
+}
+
+fn record_at_priority<T>(
+    cap: Option<i32>,
+    get: impl Fn() -> i32,
+    set: impl Fn(i32) -> bool,
+    record: impl FnOnce() -> T,
+) -> T {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    let target = cap.map_or(THREAD_PRIORITY_HIGHEST, |max| max.min(THREAD_PRIORITY_HIGHEST));
+    let before = get();
+    // GetThreadPriority returns i32::MAX on failure, which also skips the raise.
+    if before >= target || !set(target) {
+        return record();
+    }
+    struct Restore<F: Fn()>(F);
+    impl<F: Fn()> Drop for Restore<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _restore = Restore(|| {
+        if get() == target && !set(before) {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| tracing::warn!("thread placement: could not restore priority after recording"));
+        }
+    });
+    record()
+}
+
 /// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
 /// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
 /// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
@@ -745,6 +805,79 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[test]
+    fn recording_priority_requires_explicit_opt_in() {
+        for value in [None, Some("0"), Some("off"), Some("false"), Some("other")] {
+            assert!(!super::recording_opt_in(value));
+        }
+        for value in [" 1 ", "ON", "true"] {
+            assert!(super::recording_opt_in(Some(value)));
+        }
+    }
+
+    #[test]
+    fn recording_priority_respects_title_cap_and_restores_after_nested_phases() {
+        use std::cell::Cell;
+        for (cap, expected) in [(None, 2), (Some(15), 2), (Some(1), 1), (Some(0), 0), (Some(-2), -2)] {
+            let priority = Cell::new(-2);
+            let writes = Cell::new(0);
+            let get = || priority.get();
+            let set = |p| {
+                priority.set(p);
+                writes.set(writes.get() + 1);
+                true
+            };
+            let result = super::record_at_priority(cap, get, set, || {
+                assert_eq!(get(), expected);
+                let nested = super::record_at_priority(cap, get, set, get);
+                assert_eq!(get(), expected);
+                nested
+            });
+            assert_eq!(result, expected);
+            assert_eq!(get(), -2);
+            assert_eq!(writes.get(), if expected == -2 { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn recording_priority_leaves_higher_priorities_and_failed_calls_alone() {
+        for existing in [2, 15, i32::MAX] {
+            let result = super::record_at_priority(None, || existing, |_| panic!("unexpected write"), || 42);
+            assert_eq!(result, 42);
+        }
+        let result = super::record_at_priority(
+            None,
+            || 0,
+            |p| {
+                assert_eq!(p, 2);
+                false
+            },
+            || 42,
+        );
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn recording_priority_preserves_a_change_during_the_phase() {
+        use std::cell::Cell;
+        for changed in [-1, 1, 15, i32::MAX] {
+            let priority = Cell::new(0);
+            super::record_at_priority(
+                None,
+                || priority.get(),
+                |p| {
+                    priority.set(p);
+                    true
+                },
+                || {
+                    assert_eq!(priority.get(), 2);
+                    priority.set(changed);
+                },
+            );
+            assert_eq!(priority.get(), changed);
+        }
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {

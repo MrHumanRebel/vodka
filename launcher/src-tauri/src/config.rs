@@ -464,21 +464,35 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn is_launcher_exe(path: &Path) -> bool {
-    let by_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| {
-            n.eq_ignore_ascii_case("vodka-launcher.exe")
-                || n.eq_ignore_ascii_case("larp-launcher.exe")
-        });
-    if by_name {
-        return true;
+/// A custom runner may have any name, including in the title directory.
+/// Check both the saved name and the file it points at before launching (#1456).
+pub fn validate_runner_target(path: &Path) -> Result<()> {
+    let resolved = path.canonicalize().ok();
+    check_runner_names(path, resolved.as_deref())
+}
+
+fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
+    const LAUNCHER: &str =
+        "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead.";
+    for candidate in std::iter::once(path).chain(resolved) {
+        if let Some(name) = candidate.file_name() {
+            ensure!(
+                !name.eq_ignore_ascii_case(GAME_EXE),
+                "Select the VODKA executable (vodka.exe)"
+            );
+            ensure!(
+                !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                    && !name.eq_ignore_ascii_case("larp-launcher.exe"),
+                LAUNCHER
+            );
+        }
     }
-    if let (Ok(given), Ok(current)) = (path.canonicalize(), std::env::current_exe().and_then(|p| p.canonicalize())) {
-        return given == current;
+    if let Some(given) = resolved
+        && let Ok(current) = env::current_exe().and_then(|p| p.canonicalize())
+    {
+        ensure!(given != current, LAUNCHER);
     }
-    false
+    Ok(())
 }
 
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
@@ -497,10 +511,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
                 "Select the VODKA executable (vodka.exe)"
             );
-            ensure!(
-                !is_launcher_exe(path),
-                "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead."
-            );
+            validate_runner_target(path)?;
         }
         "dataDir" => {
             data_dir(path)?;
@@ -566,6 +577,18 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_check_uses_both_selected_and_resolved_names() {
+        let alias = Path::new("custom-runner.exe");
+        let game = Path::new(GAME_EXE);
+        let launcher = Path::new("VODKA-Launcher.exe");
+        assert!(check_runner_names(alias, Some(game)).is_err());
+        assert!(check_runner_names(game, Some(alias)).is_err());
+        assert!(check_runner_names(alias, Some(launcher)).is_err());
+        assert!(check_runner_names(launcher, None).is_err());
+        assert!(check_runner_names(alias, Some(Path::new("vodka.exe"))).is_ok());
+    }
 
     #[test]
     fn playstation_input_migrates_the_checkbox_and_round_trips_one_choice() {

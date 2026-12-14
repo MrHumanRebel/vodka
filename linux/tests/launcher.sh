@@ -14,7 +14,10 @@ printf shader > "$package/shader-replace/0123456789abcdef.pixel.dxil"
 run=$package/linux/run.sh
 setup=$package/linux/setup.sh
 
-# Replace only the pins in the test copy. Exercise both real checksum gates.
+# Isolate system-wide Proton discovery as well as HOME in the test copy.
+sed -i "s|/usr/share/steam|\$HOME/system/steam|g" "$package/linux/common.sh"
+grep -Fq '/system/steam' "$package/linux/common.sh"
+# Replace the pins in the test copy. Exercise both real checksum gates.
 cab_hash=$(printf cabinet | sha256sum)
 dll_hash=$(printf compiler | sha256sum)
 sed -i -E "s/^    compiler_sha=.*/    compiler_sha=${dll_hash%% *}/" "$package/linux/common.sh"
@@ -38,7 +41,7 @@ cat > "$scratch/bin/umu-run" <<'STUB'
 set -eu
 printf '%s\0' "$@" > "$RECORD"
 printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
-    "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" > "$RECORD.env"
+    "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
 printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
 exit "${STATUS:-0}"
 STUB
@@ -83,14 +86,57 @@ if compgen -G "$package/.vodka-compiler.*" >/dev/null; then exit 1; fi
 
 bash "$setup" --check
 steam=$HOME/.local/share/Steam
-mkdir -p "$steam"/compatibilitytools.d/{GE-Proton11-9,GE-Proton11-17} "$steam/steamapps/common/Proton - Experimental"
-for path in "$steam"/compatibilitytools.d/* "$steam/steamapps/common/Proton - Experimental"; do
-    cp "$PROTONPATH/proton" "$path/proton"
-done
-env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered"
-grep -Fxq "PROTONPATH=$steam/compatibilitytools.d/GE-Proton11-17" "$scratch/discovered"
+flatpak=$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam
+system=$HOME/system/steam/compatibilitytools.d
+install_fake_proton() {
+    mkdir -p "$1"
+    cp "$PROTONPATH/proton" "$1/proton"
+}
+expect_proton() {
+    env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered" 2> "$scratch/advisory"
+    grep -Fxq "PROTONPATH=$1" "$scratch/discovered"
+    if [[ ${2:-} == warn ]]; then
+        grep -Fq 'GE-Proton 11-16' "$scratch/advisory"
+    else
+        [[ ! -s $scratch/advisory ]]
+    fi
+}
+reject 'Install GE-Proton' env -u PROTONPATH bash "$run" --print-env --config
+install_fake_proton "$steam/compatibilitytools.d/GE-Proton-custom"
+expect_proton "$steam/compatibilitytools.d/GE-Proton-custom" warn
+install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-9"
+install_fake_proton "$system/GE-Proton11-15"
+expect_proton "$system/GE-Proton11-15" warn
+install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
+expect_proton "$flatpak/steamapps/common/Proton - Experimental"
+install_fake_proton "$system/GE-Proton11-16"
+expect_proton "$system/GE-Proton11-16"
+install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
+install_fake_proton "$steam/compatibilitytools.d/GE-Proton12-1"
+chmod -x "$steam/compatibilitytools.d/GE-Proton12-1/proton"
+expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
+chmod +x "$steam/compatibilitytools.d/GE-Proton12-1/proton"
+expect_proton "$steam/compatibilitytools.d/GE-Proton12-1"
+install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
+expect_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
+PROTONPATH="$system/GE-Proton11-15" bash "$run" --print-env --config > "$scratch/discovered"
+grep -Fxq "PROTONPATH=$system/GE-Proton11-15" "$scratch/discovered"
 bash "$run" --print-env "$game" > "$scratch/env"
 grep -Fq 'LARP_SHADER_REPLACE=Z:' "$scratch/env"
+bash "$run" --print-env --prepare full 'Title %1' > "$scratch/preview"
+grep -Fq 'prepare-shaders ' "$scratch/preview"
+grep -Fq -- '--prepare-mode full' "$scratch/preview"
+reject 'requires full, balanced or fast' bash "$run" --prepare
+reject 'requires full, balanced or fast' bash "$run" --prepare invalid "$game"
+reject 'Choose only one' bash "$run" --config --prepare fast
+reject 'Choose only one' bash "$run" --prepare full --dry-run "$game"
+reject 'Choose only one' bash "$run" --prepare full --prepare fast "$game"
+reject 'no additional arguments' bash "$run" --prepare balanced "$game" -- --execute
+reject 'Pass one game path' bash "$run" --prepare fast "$game" "$game"
+reject 'Pass the game' bash "$run" --prepare full
+reject 'missing or unreadable' bash "$run" --prepare full "$scratch/absent"
+touch "$scratch/readme.txt"
+reject 'Choose the game executable' bash "$run" --print-env "$scratch/readme.txt"
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --console series-s --execute
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --execute=true
 reject 'missing or unreadable' bash "$run" "$scratch/absent"
@@ -115,6 +161,34 @@ STATUS=17 LARP_GAME_EXE="$game" bash "$run" || rc=$?
 [[ $rc == 17 ]]
 mapfile -d '' -t args < "$RECORD"
 [[ ${#args[@]} == 4 && ${args[3]} == --execute ]]
+
+# Every mode scans the executable's own directory and shares Play's cache,
+# prefix, working directory, shader pack, mounts and DLL overrides.
+cp "$RECORD.env" "$scratch/play.env"
+check_prepare() {
+    local bin_dir=$1 title_dir=$2 mode=$3
+    local -a recorded
+    mapfile -d '' -t recorded < "$RECORD"
+    [[ ${#recorded[@]} == 5 && ${recorded[0]} == "Z:${bin_dir//\//\\}\\vodka.exe" ]]
+    [[ ${recorded[1]} == prepare-shaders && ${recorded[2]} == "Z:${title_dir//\//\\}" ]]
+    [[ ${recorded[3]} == --prepare-mode && ${recorded[4]} == "$mode" ]]
+}
+game_dir=$(dirname -- "$game")
+for mode in full balanced fast; do
+    bash "$run" --prepare "$mode" 'Title %1'
+    check_prepare "$package" "$game_dir" "$mode"
+    cmp "$scratch/play.env" "$RECORD.env"
+done
+rc=0
+STATUS=23 LARP_GAME_EXE="$game" bash "$run" --prepare balanced || rc=$?
+[[ $rc == 23 ]]
+check_prepare "$package" "$game_dir" balanced
+literal="$scratch/Game \$(touch injected) & [1]"
+mkdir -p "$literal"
+touch "$literal/game_scarlett_master.exe"
+bash "$run" --prepare full "$literal"
+check_prepare "$package" "$literal" full
+[[ ! -e $scratch/injected && ! -e $LARP_LINUX_DATA/injected ]]
 
 # Absolute Linux overrides pass through the same Z: mapping as the game.
 # The paths need not exist for --print-env. No access to /run/media is needed.
@@ -155,6 +229,11 @@ reject 'Missing native d3d12.dll' bash "$setup"
 for dll in d3d12 d3d12core dxgi; do fake_pe '' '\x64\x86' > "$bin/$dll.dll"; done
 bash "$run" --config
 grep -Fxq 'test=n;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n' "$RECORD.env"
+bash "$run" "$game"
+cp "$RECORD.env" "$scratch/wine-play.env"
+bash "$run" --prepare fast "$game"
+check_prepare "$bin" "$game_dir" fast
+cmp "$scratch/wine-play.env" "$RECORD.env"
 
 # The source helper must check prerequisites without installing a toolchain
 # or invoking Cargo. A real build must pass an absolute compiler path.

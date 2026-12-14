@@ -96,6 +96,15 @@ pub fn apply_live_fps(fps: Option<u32>) {
     set_clock_interval(interval);
 }
 
+/// The `frame_rate` read from the settings file at load. The fork applies
+/// it through the title's own `SetFrameIntervalX`; kept for the HLE's call.
+pub fn configure_fps(_fps: Option<u32>) {}
+
+/// Back to the title's own `frame_rate` after a live cap is cleared.
+pub fn restore_title_fps(fps: Option<u32>) {
+    apply_live_fps(fps);
+}
+
 fn set_clock_interval(interval: Duration) {
     // A new interval starts from now, after the last tick handed out.
     let first = LAST

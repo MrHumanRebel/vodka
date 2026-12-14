@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Automatic controller layout": "自動套用控制器配置",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "讓步行時的鍵盤操作符合遊戲中的控制器配置。關閉後將直接使用你設定的按鍵綁定。",
+  "Bindings changed on disk. Your edit was not saved. Reload and try again.": "磁碟上的按鍵綁定已變更。你的修改尚未儲存。請重新載入後再試。",
   "Aircraft Pitch Forward": "機頭下俯",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "壓低機頭。為兩個俯仰方向都綁定按鍵後，即可用前進和後退鍵控制油門。",
   "Aircraft Pitch Back": "機頭上仰",
@@ -297,6 +300,9 @@ export default {
   "Detecting…": "正在檢測…",
   "Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.": "僅用於開發或跑分。正常遊玩時請關閉，以免單執行緒編譯導致 2–8 秒卡頓。",
   "Direct3D 12 failed to start (0x887E0003). Check the Agility SDK and install or repair it if needed.": "Direct3D 12 啟動失敗 (0x887E0003)。請檢查 Agility SDK，必要時安裝或修復。",
+  "VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.": "VODKA 無法初始化 Direct3D 12 ({0})。詳情請查看 launcher.log。",
+  "VODKA could not resolve the import {0} (0xC0000409). See launcher.log for details.": "VODKA 無法解析匯入的函式 {0} (0xC0000409)。詳情請查看 launcher.log。",
+  "VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).": "VODKA 需要 Direct3D 12 增強型屏障功能，所選 GPU 無法使用此功能 (0x887A0004)。",
   "DirectStorage Cache Cap": "DirectStorage 快取上限",
   "Disk space for recently loaded game data.": "用來快取最近載入的遊戲資料的磁碟空間。",
   "Dismiss": "關閉",
@@ -970,6 +976,8 @@ export default {
   "Only used with an extra sprint key.": "僅在設定額外衝刺鍵後生效。",
   "Could not load previous versions. Check your connection and try again.": "無法載入歷史版本。請檢查網路連線後再試一次。",
   "Shader preparation": "著色器準備",
+  "Windows is near its commit limit. Worker limit reduced to {0}.": "Windows 即將達到記憶體認可上限。平行工作數上限已降至 {0}。",
+  "Available RAM is low. Worker limit reduced to {0}.": "可用記憶體不足。平行工作數上限已降至 {0}。",
   "Shader preparation finished": "著色器準備完成",
   "Shader preparation incomplete": "著色器準備尚未完成",
   "Shader preparation progress": "著色器準備進度",
@@ -1099,6 +1107,7 @@ export default {
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "已提高 vodka.exe 的驅動著色器堆上限，可減少 0x887A0005 裝置重置。",
   "The files the game checks at start are there.": "遊戲啟動時所需檢查的檔案均已找到。",
   "The game could not read packs.rpf. Verify your game files and try again.": "遊戲無法讀取 packs.rpf。請驗證遊戲檔案的完整性後再試一次。",
+  "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "遊戲兩次讀取封存檔中的同一個壓縮項目時，讀到的資料都只有零。請驗證遊戲檔案的完整性並檢查儲存裝置。",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "調整畫面的伽馬。遊戲預設設定為 15，對應伽馬 2.4（設定值 × 0.0533 + 1.6）。",
   "The shader-replace folder has no VODKA shader files. Re-extract shader-replace from vodka-win64.zip.": "shader-replace 中沒有 VODKA 著色器檔案。請從 vodka-win64.zip 重新解壓縮該資料夾。",
   "The title's graphics preset number; no reader of it was found.": "遊戲的圖形預設編號，尚未發現讀取此值的程式碼。",

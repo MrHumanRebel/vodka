@@ -15,7 +15,10 @@ The launcher is built into <TargetDir>\launcher.
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
 .PARAMETER SkipInstaller
-Builds only the portable package and removes any previous installer from dist.
+Builds only portable packages and removes any previous installer from dist.
+.PARAMETER WithLinux
+Also package vodka-linux-x86_64.tar.gz for Wine or Proton using Python 3.10+ on PATH.
+Omitting this switch removes any previous Linux archive from dist.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .PARAMETER PgoStage
@@ -34,6 +37,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
+    [switch]$WithLinux,
     [switch]$AllowDirty,
     [ValidateSet('None', 'Generate', 'Use')]
     [string]$PgoStage = 'None',
@@ -208,6 +212,17 @@ if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
 # Resolve the installer tool before the long build: a missing NSIS should fail now,
 # not after the fat-LTO link and shader pass (the pnpm check below does the same).
 $makensis = if (-not $SkipInstaller -and -not $VodkaOnly -and $PgoStage -ne 'Generate') { Find-Makensis } else { $null }
+$makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
+if ($WithLinux) {
+    $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $python) { throw 'Packaging with -WithLinux requires Python 3.10+ on PATH.' }
+    & $python.Source -B -c 'import sys; sys.exit(sys.version_info < (3, 10))'
+    if ($LASTEXITCODE -ne 0) { throw 'Packaging with -WithLinux requires Python 3.10+ on PATH.' }
+    $linuxPackager = Join-Path $repo 'linux\package.py'
+    foreach ($path in $linuxPackager, (Join-Path $repo 'linux\launcher.py')) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Linux packaging input '$path'." }
+    }
+}
 
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
@@ -421,6 +436,7 @@ foreach ($source in $sources) {
 $package = 'vodka-win64'
 $zipName = "$package.zip"
 $setupName = 'VODKA-Setup.exe'
+$linuxName = 'vodka-linux-x86_64.tar.gz'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
@@ -563,6 +579,17 @@ try {
         $sumLines.Add("$setupHash  $setupName")
     }
 
+    if ($WithLinux) {
+        $linuxArchive = Join-Path $stage $linuxName
+        Invoke-Build $repo @{} {
+            & $python.Source -B $linuxPackager $payload $linuxArchive
+        }
+        if (-not (Test-Path -LiteralPath $linuxArchive -PathType Leaf) -or (Get-Item -LiteralPath $linuxArchive).Length -eq 0) {
+            throw "Linux archive '$linuxArchive' is missing or empty."
+        }
+        $linuxHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $linuxArchive).Hash.ToLowerInvariant()
+        $sumLines.Add("$linuxHash  $linuxName")
+    }
     $sums = Join-Path $stage 'SHA256SUMS.txt'
     Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
@@ -571,6 +598,7 @@ try {
         # A locked old installer must stop a portable-only release before the new
         # folder or zip appears. File.Delete is a no-op when no installer exists.
         if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
+        if (-not $WithLinux) { [IO.File]::Delete((Join-Path $dist $linuxName)) }
         [IO.Directory]::Move($payload, $release)
     } catch {
         if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
@@ -579,6 +607,9 @@ try {
     Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
     if ($setup) {
         Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
+    }
+    if ($WithLinux) {
+        Move-Item -LiteralPath $linuxArchive -Destination (Join-Path $dist $linuxName) -Force
     }
     Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
 } finally {
@@ -594,4 +625,5 @@ try {
 }
 
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+$linuxNote = if ($WithLinux) { ", $(Join-Path $dist $linuxName)" } else { '' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."

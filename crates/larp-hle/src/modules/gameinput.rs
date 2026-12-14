@@ -303,14 +303,16 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// The host's input.
 trait Source: Send {
-    /// The pad in host slot `slot`, `None` when the slot is empty.
-    fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// State and connection ID from the same sample. XInput only identifies the slot.
+    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)>;
     /// Whether the pad in host slot `slot` is a PlayStation controller.
     fn pad_is_playstation(&self, _slot: usize) -> bool {
         false
     }
-    /// Add scripted input only after sampling real host activity.
-    fn apply_script(&mut self, _slot_zero: &mut Option<PadState>) {}
+    /// Overlay the script after sampling host activity. Report its own B even during overlap.
+    fn apply_script(&mut self, _slot_zero: &mut Option<PadState>) -> bool {
+        false
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -418,10 +420,8 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads (joined) and keyboard. While the menu takes the
-/// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+/// Menu inputs held on the host's pads (joined) and keyboard.
+fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -437,13 +437,12 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
     ];
-    const BUTTONS: [(u32, u32); 8] = [
+    const BUTTONS: [(u32, u32); 7] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
         (RIGHT, menu::RIGHT),
         (A, menu::CONFIRM),
-        (B, menu::BACK),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
@@ -458,9 +457,98 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
             held |= action;
         }
     }
+    held | back
+}
+
+fn menu_back_buttons(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> u32 {
+    const { assert!(PADS + 1 == crate::settings::BACK_PADS) }
+    pads.iter().chain([&hid]).enumerate().fold(0, |bits, (slot, pad)| {
+        if pad.is_some_and(|p| p.buttons & B != 0) {
+            bits | (crate::settings::PAD_BACK << slot)
+        } else {
+            bits
+        }
+    })
+}
+
+/// Use only sources visible after routing. The script shares slot zero for gameplay.
+fn menu_back(
+    pads: &[Option<PadState>; PADS],
+    host_ids: [u32; PADS],
+    hid: Option<(u64, PadState)>,
+    physical_zero: Option<PadState>,
+    script_b: bool,
+) -> crate::settings::BackPads {
+    use crate::settings as menu;
+    let mut back = menu::BackPads {
+        held: menu_back_buttons(pads, hid.map(|(_, pad)| pad)),
+        ..Default::default()
+    };
+    if script_b && pads[0].is_some() {
+        back.held |= menu::SCRIPT_BACK;
+        if physical_zero.is_none_or(|pad| pad.buttons & B == 0) {
+            back.held &= !menu::PAD_BACK;
+        }
+    }
+    back.ids[..PADS].copy_from_slice(&host_ids.map(u64::from));
+    back.ids[PADS] = hid.map_or(0, |(id, _)| id);
+    back
+}
+
+#[cfg(test)]
+pub(crate) fn back_sample(
+    native: bool,
+    host: Option<(u32, bool)>,
+    script_b: bool,
+    reports: &[(u64, bool)],
+) -> crate::settings::BackPads {
+    use playstation::Mode;
+    let mode = if native { Mode::Native } else { Mode::Both };
+    let pad = |down| PadState { buttons: if down { B } else { 0 }, ..Default::default() };
+    let mut pads = [None; PADS];
+    let mut ids = [0; PADS];
+    ids[0] = host.map_or(0, |(id, _)| id);
+    let physical_zero = host.map(|(_, down)| pad(down));
+    pads[0] = physical_zero;
+    let ps_slots = [false; PADS];
+    let sampled = AutoHid::default().sample(mode, &pads, &ps_slots, |out| {
+        out.extend(reports.iter().map(|&(id, down)| (id, pad(down))));
+    });
+    let hid = sampled.first().copied();
+    let state = hid.map(|(_, pad)| pad);
+    let activity = host_activity(&pads, &ps_slots);
+    if script_b {
+        pads[0] = Some(pad(true));
+    }
+    let _ = select_host_pads(mode, &mut pads, activity, state);
+    let joined = joined_input(mode, &pads, state);
+    let back = menu_back(&pads, ids, hid, physical_zero, script_b);
+    assert_eq!(back.held != 0, joined.buttons & B != 0);
+    back
+}
+
+#[test]
+fn menu_back_sources_remain_distinct() {
+    use crate::settings as menu;
+    let esc = [KeyState { virtual_key: 0x1B, ..KeyState::default() }];
+    let pad = PadState { buttons: B, ..PadState::default() };
+    let mut pads = [None; PADS];
+    assert_eq!(menu_held(&PadState::default(), &esc, menu_back_buttons(&pads, None)), menu::BACK);
+    pads[0] = Some(pad);
+    assert_eq!(menu_held(&pad, &[], menu_back_buttons(&pads, None)), menu::PAD_BACK);
+    assert_eq!(menu_held(&pad, &esc, menu_back_buttons(&pads, None)), menu::BACK | menu::PAD_BACK);
+    pads[2] = Some(pad);
+    assert_eq!(menu_back_buttons(&pads, Some(pad)), menu::PAD_BACK * 0b10101);
+    pads[0] = None;
+    assert_eq!(menu_back_buttons(&pads, None), menu::PAD_BACK << 2);
+}
+
+/// While the settings menu takes the input the title gets a pad at rest and no keys.
+fn menu_input(pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads) -> (PadState, Vec<KeyState>) {
+    let held = menu_held(&pad, &keys, back.held);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let taken = menu::input_with_keys(held, anything, &raw_vks);
+    let taken = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
     keys.retain(|key| key.virtual_key != 0x76);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
@@ -1576,18 +1664,20 @@ impl Hub {
     fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
         stats::poll_begins();
         let mode = playstation::mode();
-        let (mut pads, ps_slots, keys, scripted) = {
+        let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let samples: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let pads = samples.map(|sample| sample.map(|(pad, _)| pad));
+            let host_ids = samples.map(|sample| sample.map_or(0, |(_, id)| id));
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let mut scripted = pads[0];
-            source.apply_script(&mut scripted);
+            let script_b = source.apply_script(&mut scripted);
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, ps_slots, keys, scripted)
+            (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
         {
@@ -1602,8 +1692,10 @@ impl Hub {
             auto.motor_targets(mode, &pads, reports, &mut targets);
         }
         let activity = host_activity(&pads, &ps_slots);
+        let physical_zero = pads[0];
         pads[0] = scripted;
-        let hid_ps_pad = reports.first().map(|&(_, pad)| pad);
+        let hid = reports.first().copied();
+        let hid_ps_pad = hid.map(|(_, pad)| pad);
         let activity = select_host_pads(mode, &mut pads, activity, hid_ps_pad);
         if let Some(input) = activity {
             note_input(input);
@@ -1617,7 +1709,12 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
-        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let back = if host_pad.buttons & B != 0 {
+            menu_back(&pads, host_ids, hid, physical_zero, script_b)
+        } else {
+            Default::default()
+        };
+        let (pad, keys) = menu_input(host_pad, perf_key(keys), back);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -1673,7 +1770,7 @@ impl State {
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
-        let (typed, retain_taps) = match mnk::sample(&keys) {
+        let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
             _ if holding => (PadState::default(), false),
             Some(sample) => (sample.pad, sample.retain_taps),
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
@@ -2453,7 +2550,7 @@ mod host {
     }
 
     impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+        fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -2485,7 +2582,7 @@ mod host {
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
             let pad = convert(&state.Gamepad);
             self.packets.read(slot, state.dwPacketNumber, down);
-            Some(pad)
+            Some((pad, 0))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {

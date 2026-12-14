@@ -16,6 +16,7 @@ import {
   advancedGroups,
   advancedOverrideFields,
   autoCenterOptions,
+  autoPadLayoutControl,
   automaticSwitchOptions,
   titleSwitchOff,
   friendlyDescriptions,
@@ -139,6 +140,7 @@ let boot: Bootstrap
 let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
+let hardwarePending = true
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -190,8 +192,7 @@ let tokensOpen = false
 let colorSaveTimer: number | undefined
 const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
 let bindingsState: Bindings | undefined
-let bindingsPath = ''
-let bindingsExists = false
+let bindingsSource: BindingsPayload['source'] | undefined
 let bindingsLoading = false
 let bindingsError: string | undefined
 let bindingsSaveTimer: number | undefined
@@ -246,7 +247,7 @@ function formatTimestamp(): string {
 }
 
 function compactGpuName(gpu: string | null | undefined): string {
-  if (!gpu) return hardware ? t('No GPU reported') : t('Detecting…')
+  if (!gpu) return hardwarePending ? t('Detecting…') : t('No GPU reported')
   return gpu
     .replace(/\bNVIDIA\s+GeForce\s+/i, '')
     .replace(/\bAMD\s+Radeon\s+/i, 'Radeon ')
@@ -437,6 +438,8 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
+    // Resolve Auto at click time so the generator and multiplier share one save.
+    if (hardwarePending) return { disabled: true, offHint: t('Detecting…') }
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
@@ -451,7 +454,8 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
 
 function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): void {
   const primary = actions?.[0]?.action
-  const recovery = primary === 'notice-open-runtimes' || primary === 'notice-pick-game'
+  const recovery = primary === 'notice-open-runtimes' || primary === 'notice-pick-game' ||
+    (primary === 'open-logs' && actions?.[0]?.primary)
   // Keep a repeated status from replacing a focused button or scrolling again.
   if (recovery && notice?.actions?.[0]?.action === primary && notice.text === text) return
   notice = text === undefined || text === '' ? undefined : { text: String(text), error, actions }
@@ -459,7 +463,7 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
   if (recovery) el('notice')?.scrollIntoView({ block: 'nearest' })
 }
 
-function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { text: string; actions: NoticeAction[] } {
+function refineFailureNotice({ kind, message: raw, startupError, total }: ProcessStatus): { text: string; actions: NoticeAction[] } {
   // Keep native crash details in the console. Only the current child's diagnosis
   // can offer a startup action, never an HRESULT quoted in another message.
   const logs = { label: 'Open Logs Folder', action: 'open-logs' }
@@ -469,10 +473,31 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
       actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],
     }
   }
+  if (startupError === 'enhancedBarriers') {
+    return {
+      text: 'VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).',
+      actions: [{ ...logs, primary: true }],
+    }
+  }
+  if (startupError && typeof startupError === 'object' && 'd3d12' in startupError) {
+    const code = '0x' + startupError.d3d12.toString(16).toUpperCase().padStart(8, '0')
+    return {
+      text: t('VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.', code),
+      actions: [{ ...logs, primary: true }],
+    }
+  }
   if (startupError === 'gameBuild') {
     return {
       text: 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
       actions: [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs],
+    }
+  }
+  if (kind === 'shaders' && raw === 'Shader preparation incomplete') {
+    // An empty scan can be retried with another game folder. Skipped shaders
+    // or rejected pipelines alone do not implicate the folder.
+    return {
+      text: raw,
+      actions: total === 0 ? [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs] : [logs],
     }
   }
   // Refine the backend's diagnosis, never a code embedded in a panic or quoted game output.
@@ -482,6 +507,19 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
   const isVramOom = /^Out of VRAM\b/i.test(raw)
   if (/internal VODKA error|0xc0000409/i.test(raw) && !isVramOom) {
     return { text: raw, actions: [logs] }
+  }
+  if (gpuCode) {
+    // Only the canonical Play diagnosis carries a separate removal reason.
+    // Neither a hang nor a reset establishes memory pressure.
+    const reason = kind === 'play'
+      ? /^GPU failure \(0x887A0005\)\. (DXGI_ERROR_DEVICE_HUNG \(0x887A0006\)|DXGI_ERROR_DEVICE_RESET \(0x887A0007\))\.$/.exec(raw)?.[1]
+      : undefined
+    const details = kind === 'play' && !config.launch.gpuCrashDiagnostics
+      ? launchFields.find(field => field.key === 'gpuCrashDiagnostics') : undefined
+    let text = t('GPU failure (0x{0})', gpuCode.toUpperCase())
+    if (reason) text += ' · ' + reason
+    if (details) text += '. ' + [t('Settings'), t('Advanced'), t(details.label)].join(' → ') + '. ' + t(details.description)
+    return { text, actions: [{ ...logs, primary: true }] }
   }
   const missingFixes = setupChecks.filter(isBulkSetupFix)
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
@@ -516,8 +554,8 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
     }
   }
 
-  if (gpuCode || isVramOom) {
-    const prefix = gpuCode ? t('GPU failure (0x{0})', gpuCode.toUpperCase()) : t('Out of video memory')
+  if (isVramOom) {
+    const prefix = t('Out of video memory')
 
     if (missingFixes.length > 0) {
       const names = missingFixes.map(c => t(c.title)).join(', ')
@@ -609,16 +647,18 @@ function reportSaveFailure(error: unknown): void {
   setNotice(error, true)
 }
 
-function saveConfig(flashLabel?: string, cacheDir?: string): Promise<void> {
+function saveConfig(flashLabel?: string, path?: { key: 'cacheDir' | 'larpExe', value: string }): Promise<void> {
   const snapshot = structuredClone(config)
   savingCount++
   updateSyncPill()
   const write = configQueue.then(async () => {
-    // A previous cache edit may still be saving when this snapshot is taken.
-    // Keep the shared path at its last successful value across unrelated writes.
-    snapshot.paths.cacheDir = cacheDir ?? config.paths.cacheDir
+    // Resolve these paths when the queued write starts. A failed edit must
+    // never redirect an update or leak into a later, unrelated save.
+    snapshot.paths.cacheDir = config.paths.cacheDir
+    snapshot.paths.larpExe = config.paths.larpExe
+    if (path) snapshot.paths[path.key] = path.value
     await invoke<void>('save_config', { config: snapshot })
-    if (cacheDir !== undefined) config.paths.cacheDir = cacheDir
+    if (path) config.paths[path.key] = path.value
   })
   configQueue = write
     .then(() => {
@@ -675,19 +715,21 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // An unidentified GPU may still support DLSS. Preserve its multiplier on Auto.
+  if (key === 'frame_generator' && (nextValue !== 'default' || vendor(hardware) !== 'unknown')) {
     const fg = settingValue('frame_generation')
-    if (fg === '3x' || fg === '4x') {
+    if (frameGenerationOptions().some(opt => opt.value === fg && opt.disabled)) {
       values.frame_generation = '2x'
       pendingSettingWrites.frame_generation = '2x'
     }
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = key === 'upscaler' && nextValue === 'off' ? t('Game Default (TAAU)')
-    : nextValue === 'default' ? t('Auto') : formatChoiceLabel(nextValue)
-  const flashMsg = `${t(readable)}: ${t(valLabel)}`
+  // A default write can mean Off, Borderless or Full depending on the control.
+  const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
+  const valLabel = option ? t(option.label)
+    : titleSwitchOff[key] === nextValue ? t('Off') : formatChoiceLabel(nextValue)
+  const flashMsg = `${t(readable)}: ${valLabel}`
 
   if (debounceMs > 0) {
     window.clearTimeout(settingFlushTimer)
@@ -725,7 +767,7 @@ function ingestLogMetrics(line: LogLine): void {
     updateHeroLiveReadout()
     updateTopbarLiveChip()
   }
-  if (process?.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
+  if (process?.active && process.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
 
 }
 
@@ -1086,6 +1128,15 @@ function updateShaderDrawer(): void {
   if (!drawer) return
   const show = !!process?.active && process.kind === 'shaders'
   drawer.hidden = !show
+  const limitEl = el('shader-compile-limit')
+  if (limitEl) {
+    const limit = show ? shaderStats.compileLimit : null
+    const notice = !limit ? '' : limit.reason === 'commit'
+      ? t('Windows is near its commit limit. Worker limit reduced to {0}.', limit.workers)
+      : t('Available RAM is low. Worker limit reduced to {0}.', limit.workers)
+    limitEl.hidden = !notice
+    if (limitEl.textContent !== notice) limitEl.textContent = notice
+  }
   if (!show || !process) return
 
   const msgEl = el('shader-msg')
@@ -1275,7 +1326,7 @@ function renderXessBannerOnPlay(): string {
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
-  const fgOff = fg === 'default' || fg === 'off'
+  const generatorDisabled = getFieldDimState('frame_generator').disabled
   const gen = settingValue('frame_generator')
 
   const row = (label: string, hint: string, control: string): string => `
@@ -1308,13 +1359,13 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
+        !generatorDisabled && gen === 'xess' && !isIntelGpu()
           ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
+          : !generatorDisabled && gen === 'fsr'
             ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
             : t('Adds extra frames for smoother motion.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
+          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, generatorDisabled),
       )}
       ${row(
         t('FPS cap'),
@@ -1367,16 +1418,10 @@ function updateFactsBar(): void {
 }
 
 function renderPlay(): string {
-  if (!ready) {
-    return `
-      <div class="play-stack">
-        ${renderFirstRunSetup()}
-        <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
-      </div>`
-  }
-
+  // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
+      ${!ready ? renderFirstRunSetup() : `
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${tx('Frame rate')}</span>
@@ -1390,7 +1435,7 @@ function renderPlay(): string {
           <span class="live-stat-label">${tx('Session')}</span>
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
-      </section>
+      </section>`}
         <div class="callout" id="shader-result" hidden>
           <p class="callout-text" id="shader-result-text" role="status"></p>
           <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
@@ -1410,6 +1455,7 @@ function renderPlay(): string {
           <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${tx('Shader preparation progress')}">
             <div class="progress-fill" id="shader-fill"></div>
           </div>
+          <p class="callout-text" id="shader-compile-limit" role="status" hidden></p>
           <dl class="shader-counters">
             <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
             <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
@@ -1418,7 +1464,7 @@ function renderPlay(): string {
           </dl>
         </div>
 
-      <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
+      ${ready ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
           <h2 class="section-title">${tx('Quick settings')}</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
@@ -1426,7 +1472,7 @@ function renderPlay(): string {
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </section>
+      </section>` : ''}
 
       <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
     </div>`
@@ -1873,30 +1919,37 @@ function mouseButtonToToken(button: number): string | null {
   }
 }
 
+function bindingPaths() {
+  const { bindings, gameDir, dataDir } = config.paths
+  return { bindingsPath: bindings, gameDir, dataDir }
+}
+
 function applyBindings(payload: BindingsPayload): void {
-  bindingsState = payload.bindings
-  bindingsPath = payload.path
-  bindingsExists = payload.exists
-  bindingsError = undefined
+  bindingsState = payload.bindings ?? undefined
+  bindingsSource = payload.source
+  bindingsError = payload.error ?? undefined
 }
 
 async function refreshBindings(notify = false): Promise<void> {
   if (bindingsSaveTimer !== undefined) void persistBindings()
+  const pending = bindingsRevision
+  await bindingsQueue
+  if (pending !== bindingsRevision) return
   const revision = ++bindingsRevision
   bindingsLoading = true
   bindingsError = undefined
   try {
-    await bindingsQueue
-    if (revision !== bindingsRevision) return
-    const payload = await invoke<BindingsPayload>('load_bindings', {
-      bindingsPath: config.paths.bindings,
-      gameDir: config.paths.gameDir,
-    })
+    const payload = await invoke<BindingsPayload>('load_bindings', bindingPaths())
     if (revision !== bindingsRevision) return
     applyBindings(payload)
-    if (notify) setNotice(t('Reloaded bindings.ini from disk.'))
+    if (notify) {
+      if (payload.error) setNotice(payload.error, true)
+      else setNotice(t('Reloaded bindings.ini from disk.'))
+    }
   } catch (error) {
     if (revision !== bindingsRevision) return
+    bindingsState = undefined
+    bindingsSource = undefined
     bindingsError = error instanceof Error ? error.message : String(error)
     if (notify) setNotice(error, true)
   } finally {
@@ -1912,9 +1965,12 @@ async function refreshBindings(notify = false): Promise<void> {
 function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   window.clearTimeout(bindingsSaveTimer)
   bindingsSaveTimer = undefined
-  if (!bindingsState && !reset) return bindingsQueue
+  if (!bindingsSource || (!bindingsState && !reset)) return bindingsQueue
+  // Queued edits from the same load share the last successfully written
+  // revision. A reload starts a new chain and cannot retarget an older edit.
+  const expected = bindingsSource
   const revision = ++bindingsRevision
-  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir }
+  const paths = bindingPaths()
   const snapshot = reset ? undefined : structuredClone(bindingsState)
   bindingsLoading = reset
   if (reset) {
@@ -1926,17 +1982,31 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   updateSyncPill()
   bindingsQueue = bindingsQueue.then(async () => {
     const payload = reset
-      ? await invoke<BindingsPayload>('reset_bindings', paths)
-      : await invoke<BindingsPayload>('save_bindings', { ...paths, bindings: snapshot })
+      ? await invoke<BindingsPayload>('reset_bindings', { ...paths, expected })
+      : await invoke<BindingsPayload>('save_bindings', { ...paths, expected, bindings: snapshot })
+    Object.assign(expected, payload.source)
     if (revision !== bindingsRevision) return
     applyBindings(payload)
-    if (!config.paths.bindings && payload.path) {
-      config.paths.bindings = payload.path
+    // A first save may have fallen back to the data folder. Update the label
+    // without redrawing the active controls while the player is editing.
+    const path = el('kb-toolbar-path')
+    if (path) path.title = path.textContent = payload.source.path
+    if (config.paths.bindings !== payload.source.path) {
+      config.paths.bindings = payload.source.path
       await saveConfig()
     }
     if (revision === bindingsRevision) flashSaved(label)
   }).catch(error => {
     if (revision !== bindingsRevision) return
+    if (error === 'bindings-changed') {
+      bindingsState = undefined
+      bindingsSource = undefined
+      capturingBind = null
+      bindingsError = t('Bindings changed on disk. Your edit was not saved. Reload and try again.')
+      reportSaveFailure(bindingsError)
+      if (!reset && tab === 'Settings' && settingsTab === 'keybinds') drawSettingsTabContent()
+      return
+    }
     bindingsError = error instanceof Error ? error.message : String(error)
     reportSaveFailure(error)
   }).finally(() => {
@@ -2179,7 +2249,7 @@ function renderKeybindsTab(): string {
   return `
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
-        <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : tx(' (will be created on edit)')}</span>
+        <span id="kb-toolbar-path" class="kb-toolbar-path" title="${esc(bindingsSource?.path ?? '')}">${esc(bindingsSource?.path || 'bindings.ini')}${bindingsSource?.digest ? '' : tx(' (will be created on edit)')}</span>
         <span class="kb-toolbar-hint">${tx('Click any binding to rebind with keyboard, mouse buttons (LMB–MB5), or scroll wheel. Esc cancels capture.')}</span>
       </div>
       <button type="button" class="btn sm ghost" data-action="reload-bindings" title="${tx('Reload bindings.ini from disk')}">
@@ -2247,6 +2317,8 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch('nativeActions', 'Native PC Actions',
           'Use the game’s keyboard controls for driving and other actions.')}
 
+        ${renderBindingSwitch(autoPadLayoutControl.key, autoPadLayoutControl.label, autoPadLayoutControl.description)}
+
         ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
           'Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}
 
@@ -2308,6 +2380,7 @@ function drawSettingsTabContent(): void {
   const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
   if (resetBtn) {
     resetBtn.hidden = settingsTab === 'game'
+    resetBtn.disabled = settingsTab === 'keybinds' && (!bindingsSource || bindingsLoading)
   }
 
   if (settingsTab === 'graphics') {
@@ -3162,14 +3235,18 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       syncInput(key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key])
       return false
     }
-    if (key === 'bindings' || key === 'gameDir') {
+    // Without a chosen file, the bindings file follows the game and data folders.
+    const reloadBindings = key === 'bindings' || key === 'gameDir' ||
+      (key === 'dataDir' && config.paths.bindings !== bindingsSource?.path)
+    if (reloadBindings) {
       bindingsRevision++
       bindingsState = undefined
+      bindingsSource = undefined
       bindingsLoading = false
       capturingBind = null
     }
     if (key === 'mfgUnlocker') config.launch.mfgUnlocker = value
-    else if (!edit) config.paths[key] = value
+    else if (!edit && key !== 'larpExe') config.paths[key] = value
     if (key === 'dataDir') {
       saveSourcesRequest++
       saveSources = null
@@ -3182,7 +3259,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     setNotice()
     const label = key === 'mfgUnlocker' ? t('Custom MFG DLL') : pathFields.find(f => f.key === key)?.label
     if (edit) {
-      const done = saveConfig(label, value)
+      const done = saveConfig(label, { key: 'cacheDir', value })
       cacheWrite = { value, done }
       try {
         await done
@@ -3190,6 +3267,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         cacheWrite = undefined
         if (!cacheEdit) syncInput(config.paths.cacheDir)
       }
+    } else if (key === 'larpExe') {
+      await saveConfig(label, { key, value })
     } else await saveConfig(label)
     saved = true
     if (edit && (edit !== cacheEdit || revision !== updateRevision)) return false
@@ -3202,7 +3281,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
       }
     }
-    if (key === 'bindings' || key === 'gameDir') await refreshBindings()
+    if (reloadBindings) await refreshBindings()
     if (key === 'larpExe') {
       packages = []
       runtimesChecked = false
@@ -3243,9 +3322,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
-  resetLiveMetrics(kind)
   updateChrome()
-  setNotice()
 
   try {
     // Blur starts path validation before Play or Prepare gets the click.
@@ -3261,6 +3338,10 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    // A rejected blur can finish before this click. Preserve its error and the
+    // previous run's counters until launch passes validation. The first active
+    // status resets the counters for the new child.
+    setNotice()
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
@@ -4449,6 +4530,7 @@ function wireEvents(): void {
         | 'menuMouse'
         | 'keyboardDriving'
         | 'nativeActions'
+        | 'autoPadLayout'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('Saved'))
@@ -4884,7 +4966,10 @@ async function main(): Promise<void> {
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       if (!process.active) {
         stopping = false
-        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
+        if (process.kind === 'shaders') {
+          shaderStats.compileLimit = null
+          shaderResult = { interrupted: process.cancelled || process.failed }
+        }
         telemetry.startedAt = null
         if (process.failed && process.message) {
           const refined = refineFailureNotice(process)
@@ -4892,7 +4977,10 @@ async function main(): Promise<void> {
         } else {
           setNotice(process.message, process.failed)
         }
-        if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'play') {
+          void refreshSettings()
+          void refreshBindings()
+        }
       }
       updateChrome()
     }),
@@ -4956,20 +5044,24 @@ async function main(): Promise<void> {
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()
 
-  void invoke<Hardware>('hardware_info')
-    .then(result => {
-      hardware = result
-      if (tab === 'Play') {
-        updateFactsBar()
-        updateQuickGraphics()
-      } else if (tab === 'Settings') {
-        drawSettingsTabContent()
-      } else if (tab === 'Runtimes') renderPane()
-      updateChrome()
-      const meta = el('topbar-meta')
-      if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
-    })
-    .catch(error => setNotice(error, true))
+  void detectHardware().catch(error => setNotice(error, true))
+}
+
+async function detectHardware(): Promise<void> {
+  try {
+    hardware = await invoke<Hardware>('hardware_info')
+  } finally {
+    hardwarePending = false
+    if (tab === 'Play') {
+      updateFactsBar()
+      updateQuickGraphics()
+    } else if (tab === 'Settings') {
+      drawSettingsTabContent()
+    } else if (tab === 'Runtimes') renderPane()
+    updateChrome()
+    const meta = el('topbar-meta')
+    if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
+  }
 }
 
 void main().catch(error => {

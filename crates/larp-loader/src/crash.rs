@@ -50,11 +50,10 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     }
 }
 
-/// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// Prints a trapped import or other non-exception failure and appends it to
+/// the crash log even if the launcher closed its stderr pipe.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
+    let text = format!("{text}\n{}", title_output());
     let _ = std::io::stderr().write_all(text.as_bytes());
     append_to_log(&text);
 }
@@ -70,21 +69,21 @@ fn append_to_log(text: &str) {
     }
 }
 
-/// The title's last lines of debug output, kept for crash reports.
+/// The title's last debug messages, kept for crash reports.
 static SAID: std::sync::Mutex<std::collections::VecDeque<String>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
-const SAID_LINES: usize = 8;
+const SAID_MESSAGES: usize = 8;
 
-/// Keeps a line of the title's debug output for the next crash report.
-pub fn note_title_output(line: &str) {
-    if line.is_empty() {
+/// Keeps a debug message (possibly multiline) for the next crash report.
+pub fn note_title_output(message: &str) {
+    if message.is_empty() {
         return;
     }
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.len() == SAID_LINES {
+    if said.len() == SAID_MESSAGES {
         said.pop_front();
     }
-    said.push_back(line.to_owned());
+    said.push_back(message.to_owned());
 }
 
 /// The kept lines, one per report line; nothing if another thread holds
@@ -93,7 +92,19 @@ fn title_output() -> String {
     let Ok(said) = SAID.try_lock() else {
         return String::new();
     };
-    said.iter().map(|l| format!("  title said: {l}\n")).collect()
+    format_title_output(said.iter().map(String::as_str))
+}
+
+// The launcher reads stderr and the crash log one line at a time. A continuation
+// of an OutputDebugString message must never look like a new fault header.
+fn format_title_output<'a>(messages: impl Iterator<Item = &'a str>) -> String {
+    let mut output = String::new();
+    for line in messages.flat_map(str::lines).flat_map(|line| line.split('\r')) {
+        output.push_str("  title said: ");
+        output.push_str(line);
+        output.push('\n');
+    }
+    output
 }
 
 /// Install only the final crash reporter for tools that run the GPU driver
@@ -130,10 +141,9 @@ const FATAL: [i32; 6] = [
     EXCEPTION_BREAKPOINT,
 ];
 
-/// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
-/// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
-/// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
-/// a spin loop around them works with mwaitx as a yield.
+/// Fallback for instructions left by `console_insn::emulate`. Leave `clzero`
+/// to that handler alone: it may have refused an unwritable cache line.
+/// `monitorx`/`mwaitx` are wait hints, so a spin loop works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     // SAFETY: the system passes valid exception pointers. The faulting
     // instruction's first byte was readable when the CPU fetched it, and
@@ -155,7 +165,6 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         let n = room.min(bytes.len());
         std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
         match bytes[..n] {
-            [0x0f, 0x01, 0xfc, ..] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
             [0x0f, 0x01, 0xfa, ..] => {}
             [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
             _ => {
@@ -556,6 +565,43 @@ fn report_line(stderr: &mut impl Write, text: &mut String, line: &str) {
     let _ = writeln!(stderr, "{line}");
 }
 
+/// At a title assertion the texture-request lists can show how wide a
+/// corrupting write was. Both the slot and the block may already be stale.
+fn report_tls(array: usize, index: u32, mut line: impl FnMut(String)) {
+    use std::fmt::Write as _;
+
+    if array == 0 {
+        return;
+    }
+    let Some(block) = array
+        .checked_add(index as usize * size_of::<usize>())
+        .and_then(diagnostic_bytes)
+        .map(usize::from_le_bytes)
+        .filter(|&block| block != 0)
+    else {
+        return;
+    };
+    // Derive the watch evidence from these same checked reads. An
+    // unreadable word neither triggers the watch nor requires a retry.
+    #[cfg(feature = "diagnostics")]
+    let mut small_watched_word = false;
+    let mut words = String::new();
+    for at in (0x180..0x1d0).step_by(8) {
+        let Some(word) = block.checked_add(at).and_then(diagnostic_bytes).map(u64::from_le_bytes) else {
+            words.push_str(" unreadable");
+            continue;
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            small_watched_word |= crate::tls_watch::watched_small_value(at, word);
+        }
+        let _ = write!(words, " {word:#x}");
+    }
+    line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8:{words}"));
+    #[cfg(feature = "diagnostics")]
+    line(crate::tls_watch::at_assertion(small_watched_word));
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -613,27 +659,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
-    // A breakpoint is a title assertion. One of them fires on a pointer
-    // read from the thread's static block (the texture-request job's lists
-    // at +0x188 to +0x1C8): the words
-    // there say how wide the write that spoiled it was.
-    if code as u32 == 0x8000_0003 {
-        if let Some(index) = crate::tls::title_tls_index() {
-            let array: usize;
-            // SAFETY: the thread's TLS array pointer, a plain load.
-            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-            // SAFETY: the array has the title's slot; its block, if the
-            // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
-            if block != 0 {
-                // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
-                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
-                #[cfg(feature = "diagnostics")]
-                line(crate::tls_watch::at_assertion(block));
-            }
-        }
+    if code == EXCEPTION_BREAKPOINT && let Some(index) = crate::tls::title_tls_index() {
+        let array: usize;
+        // SAFETY: the thread's TLS array pointer, a plain load.
+        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+        report_tls(array, index, &mut line);
     }
     if to_file {
         let said = title_output();
@@ -673,16 +703,23 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let Some(rsp_end) = rsp.checked_add(8) else {
+            break;
+        };
+        if rsp < low || rsp_end > high {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
+            // A damaged stack pointer can be unaligned or point into an
+            // uncommitted page even within the recorded stack bounds.
+            let Some(bytes) = diagnostic_bytes(rsp) else {
+                break;
+            };
+            context.Rip = u64::from_le_bytes(bytes);
+            context.Rsp = rsp_end as u64;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
@@ -784,6 +821,41 @@ mod clwb_loop_tests {
 
     #[repr(align(16))]
     struct AlignedContext(CONTEXT);
+
+    #[test]
+    fn clzero_is_left_to_the_checked_emulator() {
+        #[repr(align(64))]
+        struct Line([u8; 64]);
+
+        let mut code = Line([0xcc; 64]);
+        code.0[..3].copy_from_slice(&[0x0f, 0x01, 0xfc]);
+        let rip = code.0.as_ptr() as u64;
+        let mut target = Line([0xa5; 64]);
+        // SAFETY: zero is valid for both plain data structures.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = rip;
+        ctx.0.Rax = 0;
+        // SAFETY: a full readable decode window and a null target to refuse.
+        assert_eq!(unsafe { crate::console_insn::emulate(&mut ctx.0) }, 0);
+        assert_eq!(ctx.0.Rip, rip);
+
+        // Use a writable sentinel so a regression fails an assertion safely.
+        ctx.0.Rax = target.0.as_mut_ptr() as u64;
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+        // SAFETY: both exception pointers and the instruction window are valid.
+        assert!(!unsafe { emulate_amd_only(&mut ptrs) });
+        assert_eq!(ctx.0.Rip, rip);
+        assert_eq!(target.0, [0xa5; 64]);
+        // SAFETY: the target is a full writable, aligned cache line.
+        assert_eq!(unsafe { crate::console_insn::emulate(&mut ctx.0) }, -1);
+        assert_eq!(ctx.0.Rip, rip + 3);
+        assert_eq!(target.0, [0; 64]);
+    }
 
     /// `base` and `limit` through one exception at the loop: the bytes
     /// stepped over and `base` after.
@@ -924,6 +996,72 @@ mod report_tests {
     use super::*;
 
     #[test]
+    fn assertion_tls_checks_the_slot_and_formats_each_word() {
+        let mut block = [0u64; 0x1d0 / 8];
+        block[0x180 / 8] = 0xab;
+        block[0x1c8 / 8] = 0xcd;
+        let address = block.as_ptr() as usize;
+        let slots = [0, address, usize::MAX];
+        let array = slots.as_ptr() as usize;
+        let mut lines = Vec::new();
+        for (base, index) in [(0, 1), (1, 0), (usize::MAX, 1), (array, 0)] {
+            report_tls(base, index, |line| lines.push(line));
+        }
+        assert!(lines.is_empty());
+        report_tls(array, 1, |line| lines.push(line));
+        assert_eq!(
+            lines[0],
+            format!(
+                "  the title's thread-local block at {address:#x}, +0x180 to +0x1c8: \
+                 0xab 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0xcd"
+            )
+        );
+        lines.clear();
+        report_tls(array, 2, |line| lines.push(line));
+        assert!(lines[0].ends_with(&" unreadable".repeat(10)));
+    }
+
+    fn leaf_frames(rsp: usize, low: usize, high: usize) -> Vec<u64> {
+        // SAFETY: zero is a valid CONTEXT. Low PCs have no unwind entry.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = 0x1000;
+        context.Rsp = rsp as u64;
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(context, low, high, &mut frames);
+        frames
+    }
+
+    #[test]
+    fn leaf_unwind_keeps_the_fault_and_only_complete_return_addresses() {
+        let stack = [0x2000u64, 0x3000];
+        let base = stack.as_ptr() as usize;
+        assert_eq!(leaf_frames(base, base, base + 16), [0x1000, 0x2000, 0x3000]);
+        assert_eq!(leaf_frames(base, base, base + 15), [0x1000, 0x2000]);
+        assert_eq!(leaf_frames(base, base + 1, base + 16), [0x1000]);
+        assert_eq!(leaf_frames(usize::MAX - 3, 0, usize::MAX), [0x1000]);
+        assert_eq!(leaf_frames(base + 1, base, base + 9), [0x1000, 0x20]);
+    }
+
+    #[test]
+    fn title_output_quotes_every_line_of_each_message() {
+        let messages = [
+            "loading\r\nlarp: unimplemented import quoted.dll!f called\n\nnext",
+            "unix time 19, process 42\rfinished\r\n",
+        ];
+        assert_eq!(
+            format_title_output(messages.into_iter()),
+            concat!(
+                "  title said: loading\n",
+                "  title said: larp: unimplemented import quoted.dll!f called\n",
+                "  title said: \n",
+                "  title said: next\n",
+                "  title said: unix time 19, process 42\n",
+                "  title said: finished\n",
+            )
+        );
+    }
+
+    #[test]
     fn closed_stderr_pipe_preserves_report_lines() {
         let (reader, mut broken) = std::io::pipe().unwrap();
         drop(reader);
@@ -1062,6 +1200,15 @@ mod report_tests {
         assert_eq!(diagnostic_string(end - 4).as_deref(), Some("x"));
         assert!(diagnostic_string(end - 2).is_none());
         assert!(diagnostic_bytes::<4>(end - 2).is_none());
+
+        // The final word is readable but the next page is only reserved.
+        // SAFETY: the last aligned word of the committed page.
+        unsafe { pages.cast::<u64>().add(4096 / 8 - 1).write(0x2000) };
+        assert_eq!(leaf_frames(end - 8, end - 8, end + 4096), [0x1000, 0x2000]);
+        let slot = end - 0x188;
+        let mut lines = Vec::new();
+        report_tls(&raw const slot as usize, 0, |line| lines.push(line));
+        assert!(lines[0].ends_with(&format!(" 0x2000{}", " unreadable".repeat(9))));
         // SAFETY: release the entire reservation.
         assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
     }

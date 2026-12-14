@@ -62,24 +62,50 @@ matches_hash() {
     [[ ${digest%% *} == "$2" ]]
 }
 
+# HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
+# versions across all Steam installs before choosing a fallback.
 find_proton() {
-    local steam candidate
+    local steam candidate name major minor best_major=-1 best_minor=-1
+    local best='' experimental='' unversioned=''
     if [[ -n ${PROTONPATH:-} ]]; then
         [[ -f $PROTONPATH/proton && -x $PROTONPATH/proton ]] ||
             die "PROTONPATH must name an installed Proton directory containing executable proton: $PROTONPATH"
         linux_path "$PROTONPATH"
         return
     fi
-    for steam in "$HOME/.local/share/Steam" "$HOME/.steam/root" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
-        while IFS= read -r candidate; do
-            if [[ -f $candidate/proton && -x $candidate/proton ]]; then
-                linux_path "$candidate"
-                return
+    for steam in "$HOME/.local/share/Steam" "$HOME/.steam/root" \
+        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam" "/usr/share/steam"; do
+        for candidate in "$steam"/compatibilitytools.d/GE-Proton*; do
+            [[ -f $candidate/proton && -x $candidate/proton ]] || continue
+            name=${candidate##*/}
+            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
+                major=$((10#${BASH_REMATCH[1]}))
+                minor=$((10#${BASH_REMATCH[2]}))
+                if ((major > best_major || (major == best_major && minor > best_minor))); then
+                    best=$candidate
+                    best_major=$major
+                    best_minor=$minor
+                fi
+            elif [[ -z $unversioned ]]; then
+                unversioned=$candidate
             fi
-        done < <(printf '%s\n' "$steam"/compatibilitytools.d/GE-Proton* | sort -Vr
-                 printf '%s\n' "$steam/steamapps/common/Proton - Experimental")
+        done
+        candidate="$steam/steamapps/common/Proton - Experimental"
+        if [[ -z $experimental && -f $candidate/proton && -x $candidate/proton ]]; then
+            experimental=$candidate
+        fi
     done
-    die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
+    if ((best_major > 11 || (best_major == 11 && best_minor >= 16))); then
+        linux_path "$best"
+    elif [[ -n $experimental ]]; then
+        linux_path "$experimental"
+    elif [[ -n $best || -n $unversioned ]]; then
+        candidate=${best:-$unversioned}
+        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
+        linux_path "$candidate"
+    else
+        die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
+    fi
 }
 
 # An x86 DLL in the 64-bit search path can have the expected name. Verify

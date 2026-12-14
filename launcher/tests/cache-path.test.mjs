@@ -290,6 +290,32 @@ test('launch waits for the latest cache folder or cancels if it fails or changes
   }
 })
 
+test('a cache error that arrives before the launch click stays visible and the next launch can retry', async () => {
+  for (const kind of ['play', 'shaders']) {
+    for (const failure of ['validation', 'save']) {
+      const s = fixture()
+      let resets = 0
+      s.resetLiveMetrics = () => { resets++ }
+      s.press('F:/bad')
+      if (failure === 'validation') s.checks[0].reject('invalid folder')
+      else {
+        s.checks[0].resolve()
+        s.write = Promise.reject('cannot save')
+      }
+      await tick()
+      const message = failure === 'validation' ? 'invalid folder' : 'cannot save'
+      assert.equal(s.notice, message)
+      await s.launchProcess(kind)
+      assert.deepEqual(s.started, [])
+      assert.equal(s.notice, message)
+      assert.equal(resets, 0, 'keep the previous result until a process starts')
+      await s.launchProcess(kind)
+      assert.deepEqual(s.started, ['F:/old'])
+      assert.equal(s.notice, undefined)
+    }
+  }
+})
+
 test('Apply NV Profile needs only the executable even after a rejected cache edit', async () => {
   const s = fixture()
   s.press('bad')

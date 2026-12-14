@@ -228,8 +228,16 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
                 );
                 pending.push((entry.path(), target));
             } else {
-                fs::copy(entry.path(), target)
-                    .with_context(|| format!("Copying {}", entry.path().display()))?;
+                // Copy the contents into a fresh writable file. A read-only
+                // backup must not lock the imported saves (pLexiiCoGrapher #1394).
+                let source = entry.path();
+                let mut input = fs::File::open(&source)
+                    .with_context(|| format!("Opening {}", source.display()))?;
+                let mut output = fs::File::create_new(&target)
+                    .with_context(|| format!("Creating {}", target.display()))?;
+                let bytes = io::copy(&mut input, &mut output)
+                    .with_context(|| format!("Copying {}", source.display()))?;
+                ensure!(bytes == metadata.len(), "Save changed while copying {}", source.display());
                 copied += 1;
             }
         }
@@ -645,6 +653,38 @@ mod tests {
         assert_eq!(story_slots(&saves), (0, 0));
         write(&slot.join("v3/1"), b"data");
         assert_eq!(story_slots(&saves).0, 1);
+    }
+
+    #[test]
+    fn read_only_backup_imports_as_a_writable_save() {
+        struct Restore(PathBuf, fs::Permissions);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("backup");
+        let current = temp.path().join("current");
+        let original = source.join(TITLE).join(LEGACY);
+        let title = current.join(TITLE);
+        let installed = title.join(LEGACY);
+        write(&original, b"archive");
+        write(&installed, b"existing");
+        let mut permissions = fs::metadata(&original).unwrap().permissions();
+        let _restore = Restore(original.clone(), permissions.clone());
+        permissions.set_readonly(true);
+        fs::set_permissions(&original, permissions).unwrap();
+
+        import_saves(&source, &current).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"archive");
+        assert!(!fs::metadata(&installed).unwrap().permissions().readonly());
+        fs::write(&installed, b"progress").unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"archive");
+        assert!(fs::metadata(&original).unwrap().permissions().readonly());
+        let previous = fs::read_dir(&title).unwrap()
+            .map(|e| e.unwrap().path()).find(|p| p != &title.join("saves")).unwrap();
+        assert_eq!(fs::read(previous.join("profile/game/SARC0001/save")).unwrap(), b"existing");
     }
 
     #[test]
