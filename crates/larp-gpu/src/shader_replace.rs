@@ -174,6 +174,15 @@ struct File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
+// iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
+// RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
+// null slot and shared constant-buffer view from view_heap_layout.hlsli.
+const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
+
+fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u32) -> bool {
+    amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -285,6 +294,15 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if key == FACE_RIG && !face_rig_supported(
+            larp_shader::emit::host_is_amd(),
+            crate::host::on_wine(),
+            larp_shader::emit::host_max_wave(),
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+        ) {
+            return None;
+        }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
         }
@@ -311,12 +329,20 @@ impl Replacements {
 
     fn identity(&self, use_od: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
-        let mut keys: Vec<_> = self.files.keys().copied().collect();
-        keys.sort_unstable_by_key(|k| (k.0.0, k.1));
-        hash.update(&(keys.len() as u64).to_le_bytes());
-        for key in keys {
+        // A replacement for another adapter must not change even the file
+        // count. A missing required sidecar still needs its refusal marker.
+        let mut selected = Vec::with_capacity(self.files.len());
+        for &key in self.files.keys() {
             let file = self.active(key, use_od);
-            if self.needs_sidecar(key, use_od) {
+            let guarded = self.needs_sidecar(key, use_od);
+            if file.is_some() || guarded {
+                selected.push((key, file, guarded));
+            }
+        }
+        selected.sort_unstable_by_key(|(key, _, _)| (key.0.0, key.1));
+        hash.update(&(selected.len() as u64).to_le_bytes());
+        for (key, file, guarded) in selected {
+            if guarded {
                 hash.update(b"nvidia-od");
                 hash.update(&[u8::from(file.is_some())]);
             }
@@ -1012,6 +1038,23 @@ mod tests {
     use std::sync::OnceLock;
 
     #[test]
+    fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {
+        use super::face_rig_supported;
+        assert!(face_rig_supported(true, true, 64, 999_999, 606_783));
+        for (amd, wine, wave, null, heap_view) in [
+            (false, true, 64, 999_999, 606_783),
+            (true, false, 64, 999_999, 606_783),
+            (true, true, 32, 999_999, 606_783),
+            (true, true, 0, 999_999, 606_783),
+            (true, true, 64, 0, 1),
+            (true, true, 64, 2_097_151, 1_703_935),
+            (true, true, 64, 999_999, 606_782),
+        ] {
+            assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
+        }
+    }
+
+    #[test]
     fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
         let name = "NVIDIA GeForce RTX 5070 Ti";
         let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
@@ -1030,14 +1073,41 @@ mod tests {
         }
     }
 
+    fn packaged_dir() -> std::path::PathBuf {
+        std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
+        })
+    }
+
+    // #1107: verify the actual DXIL and its fixed bindings even on a
+    // build machine where the Radeon/Wine replacement stays inactive.
+    #[test]
+    #[ignore = "requires the unpacked release or LARP_SHADER_REPLACE"]
+    fn packaged_facial_rig_uses_only_user_data_and_the_table_srv() {
+        let replacements = super::read(&packaged_dir()).expect("read packaged shader replacements");
+        let file = replacements.files.get(&super::FACE_RIG).expect("packaged CS_FormulaOperation");
+        let mut bindings: Vec<_> = file.bindings
+            .iter()
+            .map(|b| (b.kind, b.space, b.lower, b.upper, b.structure))
+            .collect();
+        bindings.sort_unstable();
+        let tables = u32::from(super::SLOT_TABLES);
+        assert_eq!(
+            bindings,
+            [
+                (2, super::USER_DATA_SPACE, 0, 0, false),
+                (4, super::ROOT_CBV_SPACE, tables, tables, false),
+            ]
+        );
+        assert!(file.views.is_empty() && !file.heap && file.interface.is_none());
+    }
+
     // Packaging checks file names and digests. Also run both actual files
     // through the runtime parser and selector for the system in #894.
     #[test]
     #[ignore = "requires the unpacked Windows release from scripts/build-release.ps1"]
     fn packaged_shadow_variant_for_blackwell_616_92() {
-        let dir = std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
-        });
+        let dir = packaged_dir();
         let replacements = super::read(&dir).expect("read packaged shader replacements");
         let selected = |revision| {
             let umd = (32u64 << 48) | (16u64 << 16) | revision;
@@ -1116,6 +1186,13 @@ mod tests {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
         };
+        let mut portable = folder(1, None);
+        let without_face = portable.identity(false);
+        portable.files.insert(super::FACE_RIG, file(9));
+        assert_eq!(
+            portable.identity(false) != without_face,
+            portable.active(super::FACE_RIG, false).is_some()
+        );
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);

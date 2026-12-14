@@ -164,12 +164,14 @@ impl Mirror {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
             .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
-            .then(|| {
-                Box::new(Self {
-                    strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
-                    buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-                })
-            })
+            .then(|| Box::new(Self::allocate(words, slots)))
+    }
+
+    pub(crate) fn allocate(words: usize, slots: usize) -> Self {
+        Self {
+            strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
+            buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
     }
 
     /// Only the slot's holder writes its word, both here and in the WC mapping.

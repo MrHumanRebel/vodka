@@ -535,6 +535,87 @@ mod tests {
         assert!(by_range(0x7500_0000_0000, 8 * ALIAS_BLOCK, 64).is_empty());
     }
 
+    #[test]
+    fn cuts_joins_and_address_reuse_match_a_page_grid() {
+        use std::ops::Range;
+
+        const BASE: usize = 0x7700_0000_0000;
+        const BLOCKS: usize = 32;
+        let (a, b) = (0x5ec7_1003, 0x5ec7_1004);
+        let address = |i: usize| BASE + i * ALIAS_BLOCK;
+        let mut mapped: Vec<(Range<usize>, usize, usize)> = Vec::new();
+        let mut step = 0;
+        let mut update = |range: Range<usize>, source: Option<(usize, usize)>| {
+            step += 1;
+            let at = address(range.start);
+            let len = range.len() * ALIAS_BLOCK;
+            if let Some((section, offset)) = source {
+                map(at, len, section, (offset * ALIAS_BLOCK) as u64);
+                mapped.retain(|(r, ..)| r.start != range.start);
+                mapped.push((range, section, offset));
+            } else {
+                views_gone(at, len);
+                // Even a partial cut retires the whole view until xmem
+                // announces the surviving pieces separately.
+                mapped.retain(|(r, ..)| r.end <= range.start || r.start >= range.end);
+            }
+
+            // Rebuild from scratch, without either of the two indexes.
+            let mut pages = [None; BLOCKS];
+            for (r, section, offset) in &mapped {
+                for (delta, i) in r.clone().enumerate() {
+                    assert!(pages[i].replace((*section, *offset + delta)).is_none());
+                }
+            }
+            let mut expected = Vec::new();
+            for (i, &key) in pages.iter().enumerate() {
+                let mut covered = true;
+                for (j, page) in pages.iter().enumerate().skip(i) {
+                    covered &= page.is_some();
+                    assert_eq!(
+                        shown(address(i), address(j + 1) - address(i)),
+                        covered,
+                        "step {step}, blocks {i}..={j}"
+                    );
+                }
+                let aliases: Vec<_> = (0..BLOCKS)
+                    .filter(|&j| j != i && key.is_some() && pages[j] == key)
+                    .map(address)
+                    .collect();
+                assert_eq!(aliases_of_block(address(i)), aliases, "step {step}, block {i}");
+                expected.extend(aliases);
+            }
+            assert_eq!(by_range(BASE, BLOCKS * ALIAS_BLOCK, BLOCKS), expected, "step {step}");
+        };
+
+        // Keep both sources visible so stale reverse entries are observable
+        // even when the middle is empty. Insert enough scattered views to
+        // exercise more than one tree node, then retire them in one sweep.
+        update(0..8, Some((a, 0)));
+        update(24..32, Some((b, 0)));
+        for i in 0..16 {
+            let start = 8 + (i * 5) % 16;
+            update(start..start + 1, Some((if i < 8 { a } else { b }, i % 8)));
+        }
+        update(8..24, None);
+        update(8..16, Some((a, 0)));
+        for source in [(a, 2), (b, 2), (a, 3), (b, 3)] {
+            update(10..13, None);
+            update(8..10, Some((a, 0)));
+            update(13..16, Some((a, 5)));
+            update(10..13, Some(source));
+            update(10..13, None);
+            update(10..13, None);
+            // xmem lifts both neighbours before publishing the joined view.
+            update(8..10, None);
+            update(13..16, None);
+            update(8..16, Some((a, 0)));
+        }
+        // A shorter replacement at the same base must drop the old tail.
+        update(8..11, Some((b, 4)));
+        update(0..BLOCKS, None);
+    }
+
     /// Not a check: how long the views of a frame reset take to look up, by
     /// block and by range (`cargo test --release -p larp-gpu -- --ignored
     /// --nocapture titleviews`). The shape measured in game: about 28,000

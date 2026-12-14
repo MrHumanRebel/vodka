@@ -211,7 +211,6 @@ if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
 
 # Resolve the installer tool before the long build: a missing NSIS should fail now,
 # not after the fat-LTO link and shader pass (the pnpm check below does the same).
-$makensis = if (-not $SkipInstaller -and -not $VodkaOnly -and $PgoStage -ne 'Generate') { Find-Makensis } else { $null }
 $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 if ($WithLinux) {
     $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1

@@ -1,6 +1,7 @@
 //! Trims cold NVIDIA DXCache mappings from the Windows working set.
 
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 
@@ -9,14 +10,76 @@ const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
-/// Seconds between looks and whether views are taken out; `None` off.
-fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
-    match v.trim() {
-        "report" => Some((60, false)),
-        "1" => Some((60, true)),
-        s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),
+// Advisory only. The pipeline queue always has its own deadline and never
+// waits for this idle thread to finish or assumes a trim freed any RAM.
+static PRESSURE_CHECK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pressure_check_pending() -> bool {
+    PRESSURE_CHECK.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Schedule {
+    Automatic,
+    // Trial: a view first observed at a later look can fault back in before
+    // the render-phase fence. Allow one pressure-triggered pass in five looks.
+    Pressure,
+    Report,
+    Seconds(u64),
+}
+
+impl Schedule {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value.unwrap_or("1").trim() {
+            "report" => Some(Self::Report),
+            "pressure" => Some(Self::Pressure),
+            "1" => Some(Self::Automatic),
+            s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(Self::Seconds),
+        }
     }
+
+    fn interval(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Automatic | Self::Pressure | Self::Report => 60,
+            Self::Seconds(n) => n,
+        })
+    }
+
+    fn adaptive(self, nvidia: bool, wine: bool) -> bool {
+        nvidia && !wine && matches!(self, Self::Automatic | Self::Pressure)
+    }
+
+    fn keep_waiting(self, look: u32, accelerated: bool) -> bool {
+        self == Self::Pressure && !accelerated && look < LOOKS
+    }
+}
+
+fn physical_pressure(sample: Option<(u64, u64)>, floor: Option<u64>) -> bool {
+    matches!((sample, floor), (Some((commit, ram)), Some(limit)) if ram < limit && commit >= limit)
+}
+
+// A large mapped DXCache can consume physical RAM before a normal check.
+// Pull one check forward after two consecutive low samples.
+// This idle worker never takes the pipeline queue lock. Commit pressure alone
+// cannot be addressed by trimming file-backed pages.
+fn wait_for_pressure(
+    mut remaining: Duration,
+    step: Duration,
+    mut sleep: impl FnMut(Duration),
+    mut sample: impl FnMut() -> bool,
+) -> bool {
+    let mut low = false;
+    while remaining > step {
+        sleep(step);
+        remaining -= step;
+        let now = sample();
+        if low && now {
+            return true;
+        }
+        low = now;
+    }
+    sleep(remaining);
+    false
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
@@ -25,17 +88,22 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
-/// Called from periodic host maintenance. Scans and trims on its own worker.
+/// Called before pipeline workers start and from periodic host maintenance.
+/// Publish the pending check before an idle worker can be delayed by compilation.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        let Some((every, trim)) = switch() else {
+        let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
+        let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
         };
+        let adaptive = schedule.adaptive(larp_shader::emit::host_nvidia(), crate::host::on_wine());
+        PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
         if let Err(error) = std::thread::Builder::new()
             .name("larp-driver-cache".into())
-            .spawn(move || run(every, trim))
+            .spawn(move || run(schedule, adaptive))
         {
+            PRESSURE_CHECK.store(false, Ordering::Relaxed);
             tracing::warn!(%error, "could not start the driver cache trimmer");
         }
     });
@@ -48,7 +116,7 @@ struct CacheView {
     path: String,
 }
 
-fn run(every: u64, trim: bool) {
+fn run(schedule: Schedule, mut adaptive: bool) {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
     };
@@ -59,11 +127,37 @@ fn run(every: u64, trim: bool) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
     let mut done: Vec<CacheView> = Vec::new();
+    let trim = schedule != Schedule::Report;
+    let every = schedule.interval();
+    let trial = adaptive && schedule == Schedule::Pressure;
+    let step = Duration::from_millis(if trial { 500 } else { 1000 });
     for look in 1..=LOOKS {
-        std::thread::sleep(Duration::from_secs(every));
+        let early = if adaptive {
+            wait_for_pressure(every, step, std::thread::sleep, || {
+                if !crate::pipeline::recovering_preloads() {
+                    return false;
+                }
+                if trial {
+                    physical_pressure(
+                        crate::pipeline::avail_memory_headroom(),
+                        crate::pipeline::drawn_preload_floor(),
+                    )
+                } else {
+                    crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
+                }
+            })
+        } else {
+            std::thread::sleep(every);
+            false
+        };
+        if early {
+            tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
+        }
         let t0 = Instant::now();
         let views = find();
         done.retain(|view| views.contains(view));
+        let headroom = || crate::pipeline::avail_memory_headroom().map(|(c, p)| (c >> 20, p >> 20));
+        let before_trim = (trial && early).then(headroom).flatten();
         let mapped: u64 = views.iter().map(|v| v.len as u64).sum();
         let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
         // `resident()` issues hundreds of `K32QueryWorkingSetEx` syscalls across
@@ -81,7 +175,8 @@ fn run(every: u64, trim: bool) {
             0
         };
         let mut skipped = 0;
-        if trim && !fresh.is_empty() {
+        let earlier = done.len();
+        if trim {
             for &view in &fresh {
                 let missed = take_out(view);
                 skipped += missed;
@@ -90,6 +185,33 @@ fn run(every: u64, trim: bool) {
                 }
             }
         }
+        if trial && early {
+            // Only revisit the same mapping under continued physical pressure.
+            // take_out revalidates each piece, including the mapped file name.
+            let mut retried = 0;
+            for view in &done[..earlier] {
+                if !crate::pipeline::recovering_preloads()
+                    || !physical_pressure(
+                        crate::pipeline::avail_memory_headroom(),
+                        crate::pipeline::drawn_preload_floor(),
+                    )
+                {
+                    break;
+                }
+                retried += 1;
+                skipped += take_out(view);
+            }
+            tracing::info!(
+                look, retried, before_commit_physical_mb = ?before_trim,
+                after_commit_physical_mb = ?headroom(), elapsed_ms = t0.elapsed().as_millis(),
+                "driver shader cache: startup RAM pressure check finished"
+            );
+        }
+        if trial && (early || !fresh.is_empty()) {
+            crate::pipeline::resample_drawn_preloads();
+        }
+        adaptive &= schedule.keep_waiting(look, early);
+        PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
         let mb = |b: u64| b >> 20;
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
@@ -408,6 +530,74 @@ fn take_out(view: &CacheView) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_check_preserves_explicit_schedules_and_non_native_paths() {
+        assert_eq!(Schedule::parse(None), Some(Schedule::Automatic));
+        assert_eq!(Schedule::parse(Some(" 1 ")), Some(Schedule::Automatic));
+        for schedule in [Schedule::Automatic, Schedule::Pressure] {
+            assert!(schedule.adaptive(true, false));
+            assert!(!schedule.adaptive(false, false));
+            assert!(!schedule.adaptive(true, true));
+        }
+        assert!(!Schedule::Automatic.keep_waiting(1, false));
+        for (value, secs) in [("report", 60), ("60", 60), ("8", 8), ("2", 2)] {
+            let schedule = Schedule::parse(Some(value)).unwrap();
+            assert!(!schedule.adaptive(true, false));
+            assert_eq!(schedule.interval(), Duration::from_secs(secs));
+            assert_eq!(schedule == Schedule::Report, value == "report");
+        }
+        for value in ["0", "off", "", "invalid"] {
+            assert_eq!(Schedule::parse(Some(value)), None);
+        }
+    }
+
+    #[test]
+    fn pressure_trial_can_accelerate_the_third_look_once_after_a_late_mapping() {
+        let schedule = Schedule::parse(Some("pressure")).unwrap();
+        assert_eq!(schedule, Schedule::Pressure);
+        assert!(schedule.keep_waiting(1, false)); // No views yet.
+        assert!(schedule.keep_waiting(2, false)); // First sight of the mapping.
+        let floor = Some(2048);
+        let mut elapsed = Duration::ZERO;
+        let mut samples = [(30945, 10069), (33002, 1646), (32897, 1554)].into_iter();
+        assert!(wait_for_pressure(
+            schedule.interval(),
+            Duration::from_millis(500),
+            |dt| elapsed += dt,
+            || physical_pressure(samples.next(), floor),
+        ));
+        assert_eq!(elapsed, Duration::from_millis(1500));
+        assert!(!schedule.keep_waiting(3, true));
+        assert!(!schedule.keep_waiting(LOOKS, false));
+        assert!(!physical_pressure(None, floor));
+        assert!(!physical_pressure(Some((4096, 1024)), None));
+        assert!(!physical_pressure(Some((1024, 4096)), floor));
+        assert!(!physical_pressure(Some((1800, 1500)), floor));
+        assert!(!physical_pressure(Some((2048, 2048)), floor));
+        assert!(physical_pressure(Some((2048, 2047)), floor));
+    }
+
+    #[test]
+    fn first_check_advances_only_on_consecutive_physical_pressure() {
+        use crate::pipeline::MemoryLimit::{Commit, Ram};
+        let run = |samples: &[Option<crate::pipeline::MemoryLimit>]| {
+            let mut samples = samples.iter().copied();
+            let mut elapsed = Duration::ZERO;
+            let early = wait_for_pressure(
+                Schedule::Automatic.interval(),
+                Duration::from_secs(1),
+                |dt| elapsed += dt,
+                || samples.next().flatten() == Some(Ram),
+            );
+            (early, elapsed.as_secs())
+        };
+        assert_eq!(run(&[]), (false, 60));
+        assert_eq!(run(&[Some(Ram), None, Some(Ram)]), (false, 60));
+        assert_eq!(run(&[Some(Commit), Some(Commit), Some(Ram)]), (false, 60));
+        assert_eq!(run(&[None, Some(Ram), Some(Ram)]), (true, 3));
+        assert_eq!(run(&[Some(Ram), Some(Commit), Some(Ram), Some(Ram)]), (true, 4));
+    }
 
     #[test]
     fn skips_a_partly_committed_reservation_without_crossing_its_end() {

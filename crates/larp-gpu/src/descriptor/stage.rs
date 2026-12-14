@@ -1595,6 +1595,8 @@ pub(crate) enum Got {
     Direct(View),
     /// A view the host refused: a null view of its kind at a single slot.
     Refused(View),
+    /// No upload available for this bind. Leave the record uncached for retry.
+    Unavailable,
     /// No view: the null slot.
     Gone,
     /// A view the list makes itself: a constant buffer view (its memory is
@@ -1992,6 +1994,20 @@ fn met_while_made(range: (u64, u64), stamp: u64, mip_stamp: u64) -> bool {
         || (SEQ.load(SeqCst) != stamp && met_since(stamp, range))
 }
 
+/// Return an unpublished slot directly to its owner on upload failure.
+/// The framed path already holds Mine's lock, the kept path reacquires it.
+#[inline]
+fn staged_upload<T>(
+    slot: u32,
+    result: Result<T, crate::shadow::UploadUnavailable>,
+    recycle: impl FnOnce(u32),
+) -> Result<T, Got> {
+    result.map_err(|_| {
+        recycle(slot);
+        Got::Unavailable
+    })
+}
+
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot. The mip
 /// stamp is needed only until publication, so keep it out of Kept.
@@ -2023,7 +2039,8 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts, and for buffer views the already-resolved
     // host copy (avoids a duplicate `shadow::found` table lookup).
-    let (resource, resolved) = match super::host::make_resolved(&view, at, if buffer { range } else { None }) {
+    let made = super::host::make_resolved(&view, at, if buffer { range } else { None });
+    let (resource, resolved) = match staged_upload(slot, made, |slot| with_mine(|m| m.slots.push(slot)))? {
         Some((resource, shift, resolved)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
@@ -2257,7 +2274,8 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift, resolved)) = super::host::make_resolved(&view, cpu(heap, slot), Some(range)) else {
+        let made = super::host::make_resolved(&view, cpu(heap, slot), Some(range));
+        let Some((resource, shift, resolved)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2840,6 +2858,27 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_upload_returns_only_the_unpublished_slot_for_retry() {
+        let mut slots = vec![3, 7];
+        for _ in 0..2 {
+            let slot = slots.pop().unwrap();
+            let failed = Err::<Option<u32>, _>(crate::shadow::UploadUnavailable);
+            let result = staged_upload(slot, failed, |s| slots.push(s));
+            assert!(matches!(result, Err(Got::Unavailable)));
+            assert_eq!(slots, [3, 7]);
+        }
+        let slot = slots.pop().unwrap();
+        let retried = staged_upload(slot, Ok(Some(12)), |s| slots.push(s));
+        assert!(matches!(retried, Ok(Some(12))));
+        assert_eq!(slots, [3]);
+        // The caller still owns the slot for its normal null/refusal path.
+        let slot = slots.pop().unwrap();
+        let refused = staged_upload(slot, Ok(None::<u32>), |s| slots.push(s));
+        assert!(matches!(refused, Ok(None)));
+        assert!(slots.is_empty());
+    }
 
     #[test]
     #[ignore = "requires D3D12 and an isolated staging heap; run with --ignored --exact"]

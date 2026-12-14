@@ -655,6 +655,18 @@ pub(crate) enum Maker {
 }
 
 impl Hosted {
+    #[cfg(test)]
+    pub(crate) fn for_compaction_test(heap: u64) -> Arc<Self> {
+        let h = Self::described(Default::default(), [0; 14], MIP_HANDLE);
+        h.heap.store(heap, Relaxed);
+        Arc::new(h)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_for_test(&self) {
+        assert!(self.made.set(None).is_ok());
+    }
+
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
@@ -4474,7 +4486,7 @@ pub(crate) fn take() -> Option<Drained> {
         if FRAME.swap(frame, Relaxed) != frame {
             settle(frame);
             check(frame);
-            mips::frame();
+            mips::frame(frame);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -5320,7 +5332,7 @@ pub(crate) fn report(frames: f64) {
 /// level count, as the title keeps them (more is finer; 0 none).
 #[cfg(feature = "diagnostics")]
 pub mod mips {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -5419,11 +5431,19 @@ pub mod mips {
         }
     }
 
-    static SLOTS: Mutex<Option<HashMap<u16, Slot>>> = Mutex::new(None);
+    #[derive(Default)]
+    struct Stats {
+        slots: HashMap<u16, Slot>,
+        jobs: JobWindow,
+    }
+
+    fn stats() -> std::sync::MutexGuard<'static, Stats> {
+        static STATS: std::sync::LazyLock<Mutex<Stats>> = std::sync::LazyLock::new(Default::default);
+        STATS.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn with_slot<R>(index: u16, f: impl FnOnce(&mut Slot) -> R) -> R {
-        let mut g = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        f(g.get_or_insert_with(HashMap::new).entry(index).or_default())
+        f(stats().slots.entry(index).or_default())
     }
 
     /// Counts since the last line.
@@ -5439,6 +5459,10 @@ pub mod mips {
         AskRing,
         AskMore,
         AskFewer,
+        /// Add-entry outcomes where the target exceeded both pre-call counts.
+        AddedFiner,
+        AskPagesFiner,
+        AskRingFiner,
         /// `tex_mip_request_eligible_q`: calls; refusals unforced by the
         /// fresh-load limit, the entry limit, the page limit, one job per
         /// texture; refusals with force (one job per texture).
@@ -5448,6 +5472,10 @@ pub mod mips {
         RefusedPages,
         RefusedOneJob,
         RefusedForced,
+        /// Subset of the three job-limit refusals asking for more than
+        /// both queued and resident, split by the layer's pressure level.
+        FinerLimitLevelZero,
+        FinerLimitLevelRaised,
         /// Swap-ins: loads, drops, no change.
         Loads,
         Drops,
@@ -5489,58 +5517,251 @@ pub mod mips {
         C[n as usize].fetch_add(v, Relaxed);
     }
 
+    /// One title frame. The first drain can fall before or after the job
+    /// decisions. A frame without a drain has no stream-memory sample.
+    #[derive(Default)]
+    struct JobFrame {
+        fresh: bool,
+        entries: bool,
+        pages: bool,
+        ask_pages: bool,
+        ring: bool,
+        finer_refused: bool,
+        accepted_change: bool,
+        sampled: bool,
+        starved: bool,
+        pressure: bool,
+    }
+
+    #[derive(Default, Debug, PartialEq)]
+    struct JobFrames {
+        observed: u64,
+        sampled: u64,
+        starved: u64,
+        pressure: u64,
+        fresh: u64,
+        entries: u64,
+        pages: u64,
+        ask_pages: u64,
+        ring: u64,
+        affected: u64,
+        finer_refused: u64,
+        accepted_change: u64,
+        affected_with_change: u64,
+        affected_sampled: u64,
+        affected_starved: u64,
+        affected_pressure: u64,
+        longest_run: u64,
+    }
+
+    /// Decisions and drains can acquire the lock out of frame order. Keep
+    /// their flags by sampled frame until the report closes that frame.
+    #[derive(Default)]
+    struct JobWindow {
+        pending: BTreeMap<u64, JobFrame>,
+        first_unreported: u64,
+    }
+
+    impl JobWindow {
+        fn at(&mut self, frame: u64) -> Option<&mut JobFrame> {
+            if frame < self.first_unreported {
+                return None;
+            }
+            Some(self.pending.entry(frame).or_default())
+        }
+
+        fn ask(
+            &mut self,
+            frame: u64,
+            target: u8,
+            before: Option<(u8, u8)>,
+            outcome: u32,
+        ) -> Option<(N, Option<N>)> {
+            // A late attempt still counts, but cannot reopen a reported frame.
+            self.at(frame).unwrap_or(&mut JobFrame::default()).ask(target, before, outcome)
+        }
+
+        fn sample(&mut self, drain: u64, sampled_at: u64, starved: bool, pressure: bool) {
+            // A drain delayed before reading the globals no longer knows
+            // its frame's values. Waiting for the lock after reading is fine.
+            if drain != sampled_at {
+                return;
+            }
+            if let Some(f) = self.at(drain) {
+                f.sampled = true;
+                f.starved = starved;
+                f.pressure = pressure;
+            }
+        }
+
+        fn report(&mut self, now: u64) -> JobFrames {
+            self.first_unreported = self.first_unreported.max(now);
+            let open = self.pending.split_off(&now);
+            let completed = std::mem::replace(&mut self.pending, open);
+            let mut counts = JobFrames::default();
+            let mut run = 0;
+            let mut previous = None;
+            for (id, f) in completed {
+                if previous != id.checked_sub(1) {
+                    run = 0;
+                }
+                run = if counts.include(f) { run + 1 } else { 0 };
+                counts.longest_run = counts.longest_run.max(run);
+                previous = Some(id);
+            }
+            counts
+        }
+    }
+
+    impl JobFrames {
+        /// Count a completed frame and return whether it extends an affected run.
+        fn include(&mut self, f: JobFrame) -> bool {
+            let affected = f.fresh || f.entries || f.pages || f.ask_pages || f.ring;
+            let c = self;
+            c.observed += 1;
+            c.sampled += u64::from(f.sampled);
+            c.starved += u64::from(f.starved);
+            c.pressure += u64::from(f.pressure);
+            c.fresh += u64::from(f.fresh);
+            c.entries += u64::from(f.entries);
+            c.pages += u64::from(f.pages);
+            c.ask_pages += u64::from(f.ask_pages);
+            c.ring += u64::from(f.ring);
+            c.affected += u64::from(affected);
+            c.finer_refused += u64::from(f.finer_refused);
+            c.accepted_change += u64::from(f.accepted_change);
+            c.affected_with_change += u64::from(affected && f.accepted_change);
+            c.affected_sampled += u64::from(affected && f.sampled);
+            c.affected_starved += u64::from(affected && f.starved);
+            c.affected_pressure += u64::from(affected && f.pressure);
+            affected
+        }
+    }
+
+    fn finer_than_both(target: u8, before: Option<(u8, u8)>) -> bool {
+        before.is_some_and(|(queued, resident)| target > queued && target > resident)
+    }
+
+    impl JobFrame {
+        fn refused(&mut self, why: N, finer: bool) {
+            match why {
+                N::RefusedEntries => self.entries = true,
+                N::RefusedPages => self.pages = true,
+                N::RefusedFresh => self.fresh = true,
+                _ => return,
+            }
+            self.finer_refused |= finer;
+        }
+
+        /// A successful add is a queued change only when the old count is
+        /// known and different. It says nothing about a later swap-in.
+        fn ask(&mut self, target: u8, before: Option<(u8, u8)>, outcome: u32) -> Option<(N, Option<N>)> {
+            let finer = finer_than_both(target, before);
+            let (result, subset) = match outcome {
+                0 => {
+                    self.accepted_change |= before.is_some_and(|(queued, _)| target != queued);
+                    (N::Added, N::AddedFiner)
+                }
+                1 => {
+                    self.ask_pages = true;
+                    self.finer_refused |= finer;
+                    (N::AskPages, N::AskPagesFiner)
+                }
+                2 => {
+                    self.ring = true;
+                    self.finer_refused |= finer;
+                    (N::AskRing, N::AskRingFiner)
+                }
+                _ => return None,
+            };
+            Some((result, finer.then_some(subset)))
+        }
+    }
+
     /// `tex_mip_job_add_entry_q(job, texinfo, target, prio)` returned
-    /// `outcome`; `queued` is the slot's +13 byte before the call.
-    pub fn asked(texinfo: usize, target: u8, queued: u8, outcome: u32) {
+    /// `outcome`; `before` holds the queued and resident counts before the call.
+    pub fn asked(texinfo: usize, target: u8, before: Option<(u8, u8)>, outcome: u32) {
+        let frame = crate::frame::current();
+        // SAFETY: the title's texinfo, alive through its own call.
+        let index = unsafe { read::<u16>(texinfo + 6) };
+        let mut stats = stats();
+        stats.slots.entry(index).or_default().note(frame, '?', target);
         add(N::Asked, 1);
-        add(
-            match outcome {
-                0 => N::Added,
-                1 => N::AskPages,
-                _ => N::AskRing,
-            },
-            1,
-        );
+        if let Some((result, finer)) = stats.jobs.ask(frame, target, before, outcome) {
+            add(result, 1);
+            if let Some(subset) = finer {
+                add(subset, 1);
+            }
+        }
+        let Some((queued, _)) = before else { return };
         if target > queued {
             add(N::AskMore, 1);
         } else if target < queued {
             add(N::AskFewer, 1);
         }
-        // SAFETY: the title's texinfo, alive through its own call.
-        let index = unsafe { read::<u16>(texinfo + 6) };
-        let frame = crate::frame::current();
-        with_slot(index, |s| s.note(frame, '?', target));
     }
 
-    /// The slot's +13 byte (last queued), before `tex_mip_job_add_entry_q`.
-    pub fn queued(texinfo: usize) -> u8 {
-        let Some(at) = AT.get() else { return 0 };
+    /// The slot's +13 and +14 bytes (last queued and resident) before
+    /// `tex_mip_job_add_entry_q`. An unavailable slot has no known direction.
+    pub fn queued(texinfo: usize) -> Option<(u8, u8)> {
+        let at = AT.get()?;
         // SAFETY: the title's texinfo, alive through its own call.
         let index = unsafe { read::<u16>(texinfo + 6) };
-        slot(at, index).map_or(0, |s| s.2)
+        slot(at, index).map(|(_, _, queued, resident)| (queued, resident))
     }
 
     /// `tex_mip_request_eligible_q(class, slot, job, target, force)`
     /// returned `passed`.
     pub fn eligible(class: u32, index: u16, job: usize, target: u8, force: bool, passed: bool) {
-        add(N::Eligible, 1);
         if passed {
+            add(N::Eligible, 1);
             return;
         }
-        if force {
-            add(N::RefusedForced, 1);
+        let frame = crate::frame::current();
+        let (why, finer) = if force {
+            (N::RefusedForced, false)
+        } else if let Some(at) = AT.get() {
+            // SAFETY: the title's job, classes and limits, as the function
+            // read them (`MipCounts::eligible`).
+            let (counts, limits, n) = unsafe {
+                let job = |o: usize| read::<u32>(job + o);
+                let limits = [read::<u32>(at.limits), read::<u32>(at.limits + 4), read::<u32>(at.limits + 8)];
+                let n = (read::<u32>(at.classes + 56 * (class as usize & 0xFFF) + 4) >> 24) & 7;
+                ([job(0x90), job(0x70), job(0x74)], limits, n)
+            };
+            unforced_refusal(target, n, slot(at, index), counts, limits)
+        } else {
+            add(N::Eligible, 1);
             return;
-        }
-        let Some(at) = AT.get() else { return };
-        // SAFETY: the title's job, classes and limits, as the function
-        // read them (`MipCounts::eligible`).
-        let (fresh_n, entries, pages, limits, n) = unsafe {
-            let job = |o: usize| read::<u32>(job + o);
-            let limits = [read::<u32>(at.limits), read::<u32>(at.limits + 4), read::<u32>(at.limits + 8)];
-            let n = (read::<u32>(at.classes + 56 * (class as usize & 0xFFF) + 4) >> 24) & 7;
-            (job(0x90), job(0x70), job(0x74), limits, n)
         };
-        let requested = slot(at, index).map_or(0, |s| s.1);
+        // Sample at rejection, before waiting for the slot statistics.
+        let raised = finer && crate::cardmem::pressure_level() != 0;
+        // The report swaps these counters under the same lock. Keep each
+        // rejected check with its reason even if its frame has closed.
+        let mut stats = stats();
+        add(N::Eligible, 1);
+        add(why, 1);
+        if matches!(why, N::RefusedOneJob | N::RefusedForced) {
+            return;
+        }
+        if let Some(f) = stats.jobs.at(frame) {
+            f.refused(why, finer);
+        }
+        if finer {
+            add(if raised { N::FinerLimitLevelRaised } else { N::FinerLimitLevelZero }, 1);
+        }
+    }
+
+    /// Preserve the title's check order (MipCounts::eligible). Count attempts,
+    /// including retries, not unique textures or time until a visible swap.
+    fn unforced_refusal(
+        target: u8,
+        n: u32,
+        slot: Option<(usize, u8, u8, u8)>,
+        [fresh_n, entries, pages]: [u32; 3],
+        limits: [u32; 3],
+    ) -> (N, bool) {
+        let requested = slot.map_or(0, |s| s.1);
         let why = if (requested == 0 || n >= u32::from(target)) && fresh_n >= limits[0] {
             N::RefusedFresh
         } else if entries >= limits[1] {
@@ -5548,9 +5769,10 @@ pub mod mips {
         } else if pages > limits[2] {
             N::RefusedPages
         } else {
-            N::RefusedOneJob
+            return (N::RefusedOneJob, false);
         };
-        add(why, 1);
+        let finer = finer_than_both(target, slot.map(|(_, _, queued, resident)| (queued, resident)));
+        (why, finer)
     }
 
     /// `tex_mip_swap_in_levels(texinfo, entry)` returned: the slot's
@@ -5640,10 +5862,12 @@ pub mod mips {
 
     /// Once a frame (the frame's first drain of the texture events): the
     /// starved and pressure bytes and the frame step, sampled.
-    pub(crate) fn frame() {
+    pub(crate) fn frame(frame: u64) {
         let Some(at) = AT.get() else { return };
         // SAFETY: the title's globals.
         let (starved, pressure, step) = unsafe { (read::<u8>(at.starved), read::<u8>(at.pressure), read::<u32>(at.step)) };
+        let sampled_at = crate::frame::current();
+        stats().jobs.sample(frame, sampled_at, starved != 0, pressure != 0);
         add(N::Frames, 1);
         add(N::StarvedFrames, u64::from(starved != 0));
         add(N::PressureFrames, u64::from(pressure != 0));
@@ -5659,7 +5883,12 @@ pub mod mips {
     /// The lines, at each report.
     pub(crate) fn report(frames: f64) {
         let Some(at) = AT.get() else { return };
-        let c: [u64; N::Count as usize] = std::array::from_fn(|i| C[i].swap(0, Relaxed));
+        let (frame, jobs, c) = {
+            let mut stats = stats();
+            let frame = crate::frame::current();
+            let c: [u64; N::Count as usize] = std::array::from_fn(|i| C[i].swap(0, Relaxed));
+            (frame, stats.jobs.report(frame), c)
+        };
         let per = |n: N| c[n as usize] as f64 / frames;
         let step = [STEP[0].swap(u64::MAX, Relaxed), STEP[1].swap(0, Relaxed)];
         // SAFETY: the title's globals.
@@ -5675,8 +5904,8 @@ pub mod mips {
         };
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         let (changed, reversing, reversals, mut top) = {
-            let mut g = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-            let slots = g.get_or_insert_with(HashMap::new);
+            let mut stats = stats();
+            let slots = &mut stats.slots;
             let changed = slots.values().filter(|s| s.swaps > 0).count();
             let reversing = slots.values().filter(|s| s.reversals > 0).count();
             let reversals: u64 = slots.values().map(|s| u64::from(s.reversals)).sum();
@@ -5716,6 +5945,46 @@ pub mod mips {
             per(N::RefusedPages),
             per(N::RefusedOneJob),
             per(N::RefusedForced),
+        );
+        tracing::debug!(
+            frame,
+            presents = frames as u64,
+            eligibility_checks = c[N::Eligible as usize],
+            fresh = c[N::RefusedFresh as usize],
+            entries = c[N::RefusedEntries as usize],
+            pages = c[N::RefusedPages as usize],
+            finer_level_zero = c[N::FinerLimitLevelZero as usize],
+            finer_level_raised = c[N::FinerLimitLevelRaised as usize],
+            asked = c[N::Asked as usize],
+            added = c[N::Added as usize],
+            ask_pages = c[N::AskPages as usize],
+            ask_ring = c[N::AskRing as usize],
+            added_finer = c[N::AddedFiner as usize],
+            ask_pages_finer = c[N::AskPagesFiner as usize],
+            ask_ring_finer = c[N::AskRingFiner as usize],
+            "  mip job limits: eligibility refusals and add-entry outcomes since last report, \
+             finer than both queued and resident, eligibility subset by layer pressure level"
+        );
+        tracing::debug!(
+            before_frame = frame,
+            observed = jobs.observed,
+            sampled = jobs.sampled,
+            starved = jobs.starved,
+            pressure = jobs.pressure,
+            fresh = jobs.fresh,
+            entries = jobs.entries,
+            pages = jobs.pages,
+            ask_pages = jobs.ask_pages,
+            ask_ring = jobs.ring,
+            affected = jobs.affected,
+            longest_run = jobs.longest_run,
+            finer_refused = jobs.finer_refused,
+            accepted_change = jobs.accepted_change,
+            affected_with_change = jobs.affected_with_change,
+            affected_sampled = jobs.affected_sampled,
+            affected_starved = jobs.affected_starved,
+            affected_pressure = jobs.affected_pressure,
+            "  mip job frames: completed since last report, affected by any job limit or add-entry refusal"
         );
         // SAFETY: the title's globals.
         let (view, scales, bias) = unsafe {
@@ -5770,6 +6039,129 @@ pub mod mips {
             );
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{JobFrame, JobFrames, JobWindow, N, unforced_refusal};
+
+        #[test]
+        fn job_frames_count_retries_once_and_correlate_only_within_the_frame() {
+            let mut jobs = JobWindow::default();
+            let first = jobs.at(10).unwrap();
+            first.refused(N::RefusedEntries, true);
+            first.refused(N::RefusedEntries, true);
+            first.refused(N::RefusedPages, false);
+            assert!(matches!(first.ask(4, Some((2, 3)), 1), Some((N::AskPages, Some(N::AskPagesFiner)))));
+            assert!(matches!(first.ask(3, Some((4, 4)), 0), Some((N::Added, None))));
+            first.sampled = true;
+            first.starved = true;
+            let next = jobs.at(11).unwrap();
+            next.refused(N::RefusedFresh, false);
+            assert!(matches!(next.ask(4, Some((3, 2)), 2), Some((N::AskRing, Some(N::AskRingFiner)))));
+            next.sampled = true;
+            next.pressure = true;
+            let clear = jobs.at(12).unwrap();
+            clear.refused(N::RefusedOneJob, false);
+            clear.sampled = true;
+            clear.starved = true;
+            assert!(matches!(clear.ask(4, Some((1, 2)), 0), Some((N::Added, Some(N::AddedFiner)))));
+            jobs.at(13).unwrap().refused(N::RefusedEntries, false);
+            let counts = jobs.report(14);
+            assert_eq!(counts, JobFrames {
+                observed: 4, sampled: 3, starved: 2, pressure: 1,
+                fresh: 1, entries: 2, pages: 1, ask_pages: 1, ring: 1,
+                affected: 3, finer_refused: 2, accepted_change: 2,
+                affected_with_change: 1, affected_sampled: 2, affected_starved: 1, affected_pressure: 1, longest_run: 2,
+            });
+        }
+
+        #[test]
+        fn job_frames_keep_the_open_frame_across_reports_and_break_runs_on_gaps() {
+            let mut jobs = JobWindow::default();
+            assert_eq!(jobs.report(0), JobFrames::default());
+            jobs.at(0).unwrap().refused(N::RefusedEntries, false);
+            jobs.at(1).unwrap().refused(N::RefusedPages, false);
+            assert_eq!(jobs.report(1), JobFrames {
+                observed: 1, entries: 1, affected: 1, longest_run: 1, ..Default::default()
+            });
+            assert_eq!(jobs.report(1), JobFrames::default());
+            assert!(matches!(jobs.ask(1, 3, None, 2), Some((N::AskRing, None))));
+            jobs.at(3).unwrap().refused(N::RefusedFresh, false);
+            assert_eq!(jobs.report(4), JobFrames {
+                observed: 2, pages: 1, ring: 1, fresh: 1, affected: 2, longest_run: 1, ..Default::default()
+            });
+            assert_eq!(jobs.report(5), JobFrames::default());
+        }
+
+        #[test]
+        fn job_frames_correlate_out_of_order_decisions_and_drains_by_sampled_frame() {
+            let mut jobs = JobWindow::default();
+            jobs.sample(10, 10, true, false);
+            assert!(matches!(jobs.ask(11, 4, Some((2, 3)), 0), Some((N::Added, Some(N::AddedFiner)))));
+            // Frame 10's refusal waited behind frame 11's successful add.
+            jobs.at(10).unwrap().refused(N::RefusedEntries, true);
+            jobs.at(12).unwrap().refused(N::RefusedPages, false);
+            // A valid sample can wait for the lock too.
+            jobs.sample(11, 11, false, true);
+            // This drain reached the globals only after its frame ended.
+            jobs.sample(12, 13, true, true);
+            assert_eq!(jobs.report(13), JobFrames {
+                observed: 3, sampled: 2, starved: 1, pressure: 1,
+                entries: 1, pages: 1, affected: 2, finer_refused: 1,
+                accepted_change: 1, affected_sampled: 1, affected_starved: 1,
+                longest_run: 1, ..Default::default()
+            });
+        }
+
+        #[test]
+        fn job_frames_never_reopen_reported_frames_or_move_late_events_forward() {
+            let mut jobs = JobWindow::default();
+            jobs.at(8).unwrap().refused(N::RefusedPages, false);
+            assert_eq!(jobs.report(9).affected, 1);
+            assert!(jobs.at(8).is_none());
+            jobs.sample(8, 8, true, true);
+            assert!(matches!(jobs.ask(9, 4, Some((2, 3)), 0), Some((N::Added, Some(N::AddedFiner)))));
+            // Classify the late attempt for the counters without attributing
+            // its refusal to the accepted change in frame 9.
+            assert!(matches!(jobs.ask(8, 4, Some((2, 3)), 2), Some((N::AskRing, Some(N::AskRingFiner)))));
+            assert_eq!(jobs.report(10), JobFrames {
+                observed: 1, accepted_change: 1, ..Default::default()
+            });
+        }
+
+        #[test]
+        fn job_frames_do_not_infer_direction_from_missing_or_unchanged_levels() {
+            let mut f = JobFrame::default();
+            for before in [None, Some((4, 3)), Some((3, 4)), Some((5, 1))] {
+                assert!(matches!(f.ask(4, before, 1), Some((N::AskPages, None))));
+            }
+            assert!(matches!(f.ask(4, None, 0), Some((N::Added, None))));
+            assert!(matches!(f.ask(4, Some((4, 2)), 0), Some((N::Added, None))));
+            assert!(f.ask(4, Some((1, 1)), 3).is_none());
+            assert!(!f.finer_refused && !f.accepted_change && !f.ring);
+        }
+
+        #[test]
+        fn finer_refusals_follow_job_limit_order_and_strict_page_boundary() {
+            let refusal = |requested, n, counts| {
+                unforced_refusal(4, n, Some((0, requested, 2, 3)), counts, [2, 8, 16])
+            };
+            assert!(matches!(refusal(0, 1, [2, 8, 17]), (N::RefusedFresh, true)));
+            assert!(matches!(refusal(3, 4, [2, 8, 17]), (N::RefusedFresh, true)));
+            assert!(matches!(refusal(3, 1, [2, 8, 17]), (N::RefusedEntries, true)));
+            assert!(matches!(refusal(3, 1, [2, 7, 17]), (N::RefusedPages, true)));
+            assert!(matches!(refusal(3, 1, [2, 7, 16]), (N::RefusedOneJob, false)));
+        }
+
+        #[test]
+        fn finer_refusals_require_a_known_slot_below_target_on_both_counts() {
+            let refusal = |slot| unforced_refusal(4, 1, slot, [0, 8, 0], [2, 8, 16]);
+            assert!(matches!(refusal(Some((0, 4, 0, 0))), (N::RefusedEntries, true)));
+            for slot in [None, Some((0, 4, 4, 3)), Some((0, 4, 3, 4)), Some((0, 4, 5, 5))] {
+                assert!(matches!(refusal(slot), (N::RefusedEntries, false)));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5812,6 +6204,64 @@ mod registry_tests {
         assert!(!later.left.load(Relaxed));
         registry.remove_entry(handle);
         assert!(later.left.load(Relaxed));
+    }
+
+    #[test]
+    fn unchanged_view_stays_coarse_until_the_matching_fine_texture_drains() {
+        let mut registry = Registry::default();
+        let handle = crate::mips::HANDLE | (1 << 24) | 18;
+        // Seven linear RGBA8 levels. The same 2D view requests levels 1..7 throughout.
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[0] = 28;
+        desc[1] = 4;
+        desc[4] = 1;
+        desc[5] = 6;
+        desc[10] = handle as u32;
+        desc[11] = (handle >> 32) as u32;
+        let view = View::Placed(false, key, desc);
+        let entry = |first, serial| {
+            let shape = Arc::new(make_shape(&key, first, true).unwrap());
+            let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            hosted.enter();
+            Entry {
+                key, first, serial, kind: LEVELS, shape, hosted, hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }
+        };
+        let visible = |r: &Registry, expected: &Arc<Hosted>, first: u32, count: u32| {
+            let found = find(r, &view);
+            let (texture, words) = found.texture.unwrap();
+            assert!(Arc::ptr_eq(&texture, expected));
+            // Both host textures start at mip zero, but at different title levels.
+            let base = r.entries[&handle].shape.base;
+            assert_eq!((base + crate::resource::first_mip(&words), words[5]), (first, count));
+            assert_eq!(found.clamped, first != desc[4]);
+        };
+
+        let old = entry(3, 1);
+        let coarse = old.hosted.clone();
+        coarse.set_sent(1);
+        registry.entries.insert(handle, old);
+        visible(&registry, &coarse, 3, 4);
+
+        // Seed handle_shows' waiting state without touching the shared registry or watchers.
+        let pending = entry(1, 2);
+        let fine = pending.hosted.clone();
+        registry.waiting.insert(handle, vec![pending]);
+        visible(&registry, &coarse, 3, 4);
+
+        let unrelated = Arc::new(Hosted::described(Default::default(), fine.title, MIP_HANDLE));
+        unrelated.set_sent(2);
+        assert!(!handle_sent_in(&mut registry, handle, &unrelated));
+        visible(&registry, &coarse, 3, 4);
+
+        fine.set_sent(3);
+        visible(&registry, &coarse, 3, 4);
+        assert!(handle_sent_in(&mut registry, handle, &fine));
+        visible(&registry, &fine, 1, 6);
+        registry.remove_entry(handle);
     }
 
     #[test]

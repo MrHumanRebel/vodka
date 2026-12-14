@@ -24,6 +24,27 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+// Adapted from hodenbaer's #1505 (bbc4959765855a2c1938f800e5d4c37eae6aa3af).
+/// Pipeline workers catch translation panics and reuse the thread. Restore
+/// each temporary mode on unwind too, before another shader can inherit it.
+fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
@@ -54,6 +75,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/amd_branches.rs"),
+        // A single-wave compute group with a divergent loop barrier can need
+        // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -74,6 +98,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
+        include_str!("emit/shader/nonuniform.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
@@ -97,13 +122,16 @@ pub fn sources() -> &'static [&'static str] {
 /// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
 /// rows) are not among them: the translator reads none of them, `larp-gpu`'s
 /// `shader_cache` takes them from the settings and keys only the programs they change
-/// ([`emit::with_postfx_strips`]).
+/// ([`emit::with_postfx_strips`]). Both caches include the effective
+/// [`emit::shader_opt`] mask directly, so `LARP_AMD_FAST_FP` changes their
+/// keys only through that mask.
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
     "LARP_F16_NATIVE",
     "LARP_HEAP_FIRST_LANE",
+    "LARP_HEAP_NONUNIFORM",
     "LARP_INTERP_HIGH_HALF",
     "LARP_LOOP_REPORT",
     "LARP_LOOP_SHAPE",

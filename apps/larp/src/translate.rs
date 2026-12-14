@@ -200,15 +200,16 @@ impl VertexStubs {
 
 fn check_pipeline(
     (h, stub_ps): &(Host, emit::HostShader),
+    hash: &str,
     shader: &emit::HostShader,
     stubs: &mut VertexStubs,
 ) -> Result<(), String> {
-    match shader.stage {
+    larp_gpu::pipeline::with_offline_shader(hash, shader.stage, || match shader.stage {
         HwStage::Vs => h.pipeline(shader, stub_ps).map(drop),
         HwStage::Cs => h.compute_pipeline(shader).map(drop),
         HwStage::Ms => h.mesh_pipeline(shader, stub_ps).map(drop),
         _ => h.pipeline(stubs.vertex(shader)?.as_ref(), shader).map(drop),
-    }
+    })
 }
 
 pub fn run(
@@ -635,7 +636,7 @@ fn check(
     if let Some(device) = checks.host
         && !larp_gpu::pipeline::left_out_on_amd(hash)
     {
-        match check_pipeline(device, &shader, &mut checks.stubs) {
+        match check_pipeline(device, hash, &shader, &mut checks.stubs) {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {

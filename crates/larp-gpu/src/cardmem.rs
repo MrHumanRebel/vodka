@@ -130,44 +130,10 @@ impl Figures {
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
-    ///
-    /// On a small card ([`small_card`]) a thirty-second, from
-    /// [`RESERVE_LEAST_SMALL`]: there the sixteenth (326 MB of a 6 GB
-    /// laptop card's 5229 MB) stood free beside a stream pool that stood
-    /// full. (larpcity/larp#3630, measured on an RTX 3060 Laptop 6 GB,
-    /// driver 621.47: about 160 MB more left for the title's streaming.)
     pub(crate) fn reserve(&self) -> u64 {
-        reserve_for(self.budget, small_card())
+        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 }
-
-/// The free space the streamed textures' heaps are held at for a card's
-/// `budget` ([`Figures::reserve`]). The fraction goes by `small`, which
-/// does not move in a session, unlike the budget.
-fn reserve_for(budget: u64, small: bool) -> u64 {
-    if small {
-        (budget / 32).clamp(RESERVE_LEAST_SMALL, RESERVE_MOST)
-    } else {
-        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
-    }
-}
-
-/// Whether the host's card has under [`SMALL_CARD_MEMORY`] of dedicated
-/// memory (6 GB cards and smaller; 0, unknown, is not small), asked once.
-fn small_card() -> bool {
-    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if let Some(&small) = SMALL.get() {
-        return small;
-    }
-    let Some(host) = crate::host::host() else { return false };
-    let physical = host.adapter_memory();
-    *SMALL.get_or_init(|| physical != 0 && physical < SMALL_CARD_MEMORY)
-}
-
-/// The dedicated memory under which a card is a small one ([`small_card`]).
-const SMALL_CARD_MEMORY: u64 = 7 << 30;
-/// The least of [`Figures::reserve`] on a small card.
-const RESERVE_LEAST_SMALL: u64 = 128 << 20;
 
 /// The least margin between the budget and the target. (A sixteenth of the
 /// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
@@ -213,8 +179,6 @@ fn refresh_look(l: &mut Look) {
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    let over = l.figures.is_some_and(|f| f.used >= f.target());
-    crate::texheap::set_over_budget(over);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
@@ -260,189 +224,6 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
-/// The texture detail's size cap (`larp_game` `settings.rs`
-/// `Target::TextureDetail`, its "max N px" choices): the largest width or
-/// height, in texels, of a streamed texture's finest level held on the card;
-/// 0 for none. Where [`ask_texture_drop`] takes levels off every streamed
-/// texture, the cap takes them only off those larger than it, so a texture
-/// at or under it keeps every level the title streams (`crate::mips`
-/// `open_change`).
-static TEXTURE_MAX: AtomicU64 = AtomicU64::new(0);
-
-/// The player's texture size cap: `texels` (0: none). Takes effect at each
-/// streamed texture's next change of its levels.
-pub fn ask_texture_max(texels: u32) {
-    let texels = if texels == 0 { 0 } else { texels.clamp(256, 16384).next_power_of_two() };
-    if TEXTURE_MAX.swap(u64::from(texels), Relaxed) != u64::from(texels) {
-        if texels == 0 {
-            tracing::info!("card memory: streamed textures keep every level the title streams");
-        } else {
-            tracing::info!("card memory: streamed textures held on the card at most {texels} texels wide and high");
-        }
-    }
-}
-
-/// The texture size cap, in texels; 0: none. With the automatic choice,
-/// the cap [`AutoCap`] keeps.
-pub(crate) fn texture_max() -> u32 {
-    if TEXTURE_AUTO.load(Relaxed) {
-        AUTO_CAP.load(Relaxed) as u32
-    } else {
-        TEXTURE_MAX.load(Relaxed) as u32
-    }
-}
-
-/// The texture detail's automatic choice (the default): the size cap
-/// follows the card's memory ([`AutoCap`]) and no level is taken off every
-/// texture.
-static TEXTURE_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The automatic cap now, in texels (0: none); stepped by [`pressure_tick`].
-static AUTO_CAP: AtomicU64 = AtomicU64::new(0);
-
-/// The player's automatic texture detail: on or off.
-pub fn ask_texture_auto(on: bool) {
-    if TEXTURE_AUTO.swap(on, Relaxed) != on && on {
-        tracing::info!("card memory: streamed textures capped by the card's memory (texture detail auto)");
-    }
-}
-
-/// The texture streaming pool's size cap, kept the way an engine keeps its
-/// streaming pool inside a budget: what is dropped first is the finest
-/// levels of the largest textures, every texture at or under the cap keeps
-/// all its levels, and the cap moves with the card.
-///
-/// It starts by the card's budget ([`AutoCap::start_for`]: 2048 texels on a
-/// card of under 7 GiB, 4096 under 11, none above). Over the card's target
-/// for [`AUTO_HOT_FRAMES`] frames in a row it halves, down to
-/// [`AUTO_FLOOR`] (a 6 GB card starts there and stays); it doubles again, up to where it started, after a calm of
-/// [`AUTO_CALM_FRAMES`] frames with [`AUTO_ROOM`] under the target. A
-/// raise undone within [`AUTO_BOUNCE_FRAMES`] frames doubles the calm asked
-/// for next, up to [`AUTO_MOST_BOUNCES`] times, so a card at its edge
-/// settles on the cap it holds instead of swinging. A cap applies to each
-/// texture at its next change of levels (`crate::mips` `open_change`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AutoCap {
-    /// The cap now and where it started (0: none).
-    pub(crate) cap: u32,
-    start: u32,
-    hot: u32,
-    calm: u32,
-    bounces: u32,
-    /// Frames since the last raise; `u32::MAX` long ago.
-    since_raise: u32,
-}
-
-/// The coarsest the automatic cap goes, in texels. Measured on a 6 GB card
-/// (RTX 3060 Laptop, Series S, DLSS Performance at 1080p): capped at 1024
-/// the streamed textures took 6 to 22 MiB less of the card than at 2048,
-/// while the largest ~40 textures in view lost a level; not worth it.
-const AUTO_FLOOR: u32 = 2048;
-/// Frames over the target in a row before the cap halves (about 1 s at 30).
-const AUTO_HOT_FRAMES: u32 = 30;
-/// Frames of calm before it doubles again (about 30 s at 30).
-const AUTO_CALM_FRAMES: u32 = 900;
-/// Free room under the target that counts as calm.
-const AUTO_ROOM: u64 = 768 << 20;
-/// A lowering this soon after a raise is a bounce.
-const AUTO_BOUNCE_FRAMES: u32 = 600;
-const AUTO_MOST_BOUNCES: u32 = 3;
-
-impl AutoCap {
-    /// The cap a card of `budget` bytes starts at.
-    pub(crate) fn start_for(budget: u64) -> u32 {
-        const GIB: u64 = 1 << 30;
-        match budget {
-            b if b < 7 * GIB => 2048,
-            b if b < 11 * GIB => 4096,
-            _ => 0,
-        }
-    }
-
-    pub(crate) fn new(budget: u64) -> Self {
-        let start = Self::start_for(budget);
-        AutoCap { cap: start, start, hot: 0, calm: 0, bounces: 0, since_raise: u32::MAX }
-    }
-
-    /// One frame: `over` the card's target, or with `room` under it. The new
-    /// cap where it moved.
-    pub(crate) fn step(&mut self, over: bool, room: bool) -> Option<u32> {
-        self.since_raise = self.since_raise.saturating_add(1);
-        if over {
-            self.calm = 0;
-            self.hot += 1;
-            if self.hot < AUTO_HOT_FRAMES {
-                return None;
-            }
-            self.hot = 0;
-            let lower = match self.cap {
-                0 => 4096,
-                c => (c / 2).max(AUTO_FLOOR),
-            };
-            if lower == self.cap {
-                return None;
-            }
-            if self.since_raise <= AUTO_BOUNCE_FRAMES {
-                self.bounces = (self.bounces + 1).min(AUTO_MOST_BOUNCES);
-            }
-            self.cap = lower;
-            return Some(lower);
-        }
-        self.hot = 0;
-        if !room || self.cap == self.start {
-            self.calm = 0;
-            return None;
-        }
-        self.calm += 1;
-        if self.calm < AUTO_CALM_FRAMES << self.bounces {
-            return None;
-        }
-        self.calm = 0;
-        self.since_raise = 0;
-        let higher = if self.start != 0 && self.cap * 2 >= self.start { self.start } else { self.cap * 2 };
-        self.cap = if self.start == 0 && higher > 4096 { 0 } else { higher };
-        Some(self.cap)
-    }
-}
-
-/// The automatic cap's state, made at the first frame with the card's
-/// figures.
-static AUTO: Mutex<Option<AutoCap>> = Mutex::new(None);
-
-/// Steps the automatic cap for one frame ([`pressure_tick`]).
-fn auto_cap_tick(f: Option<Figures>) {
-    let Some(f) = f else { return };
-    let Ok(mut g) = AUTO.try_lock() else { return };
-    let auto = g.get_or_insert_with(|| {
-        let a = AutoCap::new(f.budget);
-        AUTO_CAP.store(u64::from(a.cap), Relaxed);
-        tracing::info!(
-            budget_mb = f.budget >> 20,
-            "texture detail auto: streamed textures start capped at {}",
-            match a.cap {
-                0 => "no size".to_owned(),
-                c => format!("{c} texels"),
-            }
-        );
-        a
-    });
-    let over = f.used > f.target();
-    let room = f.used + AUTO_ROOM <= f.target();
-    if let Some(cap) = auto.step(over, room) {
-        AUTO_CAP.store(u64::from(cap), Relaxed);
-        if TEXTURE_AUTO.load(Relaxed) {
-            tracing::info!(
-                used_mb = f.used >> 20,
-                target_mb = f.target() >> 20,
-                "texture detail auto: streamed textures now capped at {}",
-                match cap {
-                    0 => "no size".to_owned(),
-                    c => format!("{c} texels"),
-                }
-            );
-        }
-    }
-}
-
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
@@ -474,12 +255,7 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
 /// | 3     | 2               | 1      | 1             |
-/// | 4     | 2               | 2      | 1             |
-///
-/// The nearest band never loses more than one level: on a 6 GB card the
-/// streamed textures held about 430 MiB of 5.1 GB in use, so a second level
-/// off what is in front of the camera (roads, faces at a quarter of their
-/// size) gave back little memory for detail the player sees at once.
+/// | 4     | 2               | 2      | 2             |
 /// (LarpCity PR #5691.)
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     let far = band <= 1;
@@ -488,7 +264,6 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         1 => u32::from(far),
         2 => u32::from(band <= 2),
         3 => 1 + u32::from(far),
-        _ if band >= 3 => 1,
         _ => MOST_TEXTURE_DROP,
     }
 }
@@ -506,7 +281,7 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals at the pool's budget or the card's use past its target;
+/// with refusals the elastic budget cannot absorb or the card's use past its target;
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
 /// under nine tenths of its budget, the card under its target), the calm
 /// asked for doubling each time a lowering is undone soon after
@@ -523,24 +298,18 @@ pub(crate) struct Pressure {
     bounces: u32,
     /// Frames since the last lowering (saturating).
     since_lower: u32,
-    /// Refusals at the pool's budget raised a level since the pressure was
-    /// last at [`CARD_OVER_MOST`] or under: those levels lower at the slow
-    /// pace, as the title's retries come back with the room.
-    refusal_raised: bool,
 }
 
 /// One frame's figures for [`Pressure::step`].
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Sample {
-    /// Hand-outs refused at the pool's budget or for room since the last step.
+    /// Refusals remaining after accounting for an increase in the pool budget.
     pub(crate) refused: u64,
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
     /// The card's use is past the layer's target.
     pub(crate) card_over: bool,
-    /// The card's use is past the hard VRAM budget (`used > budget`).
-    pub(crate) card_over_budget: bool,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
@@ -548,19 +317,7 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
-/// Frames over the hard budget in a row before the nearest textures are
-/// thinned too (past [`CARD_OVER_MOST`], with no refusals): about 2 s at 30.
-/// Meanwhile the card's empty heaps are let go at once ([`reclaim_now`]),
-/// so the nearest textures yield last, after what nothing shows, as an
-/// engine's streaming pool reclaims its free memory before it drops the
-/// mips of what is in view.
-const NEAR_RAISE_FRAMES: u32 = 60;
 const LOWER_FRAMES: u32 = 450;
-/// The calm that lowers a level past [`CARD_OVER_MOST`] that the card's hard
-/// budget raised (no refusals): those levels thin the nearest textures, and
-/// the title chooses a texture's band again only when it looks at it, so
-/// what was thinned meanwhile comes back late. About 5 s at 30.
-const HIGH_LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 
@@ -572,50 +329,41 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure =
-        Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, refusal_raised: false };
+    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         // The card past its target raises only to CARD_OVER_MOST and holds
-        // there while still under the hard VRAM budget. Once actual VRAM usage
-        // exceeds `budget` (`card_over_budget`), escalate past CARD_OVER_MOST
-        // up to MOST_PRESSURE so near-band textures also yield before WDDM
-        // paging degrades performance.
-        let card_pressed = s.card_over_budget || (s.card_over && self.level < CARD_OVER_MOST);
+        // there: much of its use is no streamed texture's (the runtime's,
+        // the title's targets and geometry), and thinning the near ones for
+        // it would leave them blurred for good. Refusals raise to the top.
+        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
             self.hot += 1;
-            let after = if self.level >= CARD_OVER_MOST && s.refused == 0 { NEAR_RAISE_FRAMES } else { RAISE_FRAMES };
-            if self.hot >= after && self.level < MOST_PRESSURE {
+            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
                 self.level += 1;
-                self.refusal_raised |= s.refused > 0 && self.level > CARD_OVER_MOST;
                 return Some(self.level);
             }
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || s.card_over_budget || (s.card_over && self.level <= CARD_OVER_MOST) {
+        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
             // Full but taking what it asks: hold.
             self.calm = 0;
             return None;
         }
         self.calm += 1;
-        let lower =
-            if self.level > CARD_OVER_MOST && !self.refusal_raised { HIGH_LOWER_FRAMES } else { LOWER_FRAMES };
-        if self.level > 0 && self.calm >= lower << self.bounces {
+        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level <= CARD_OVER_MOST {
-                self.refusal_raised = false;
-            }
             if self.level == 0 {
                 self.bounces = self.bounces.saturating_sub(1);
             }
@@ -629,8 +377,62 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure and the refusal count at its last step.
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+/// The pressure, cumulative refusal counts and observations since the last summary.
+static PRESSURE: Mutex<(Pressure, Refusals, BudgetWindow)> =
+    Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }, BudgetWindow::EMPTY));
+
+/// A brief spike or budget cut can be gone by the next summary (#1236, #1239).
+/// Adapted from hodenbaer's VODKA #1201 (1d8e69f1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BudgetWindow {
+    samples: u64,
+    over_target: u64,
+    at_budget: u64,
+    min_headroom_mb: Option<i64>,
+    refused: u64,
+}
+
+impl BudgetWindow {
+    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, min_headroom_mb: None, refused: 0 };
+
+    fn observe(&mut self, frame: u64, card: Option<Figures>, refused: u64) -> Option<(Figures, Self)> {
+        // Count all pool refusals, including ones the elastic budget can absorb.
+        // Keep the interval if DXGI has no usable budget on the summary frame.
+        self.refused = self.refused.saturating_add(refused);
+        let f = card.filter(|f| f.budget != 0)?;
+        self.samples += 1;
+        self.over_target += u64::from(f.used > f.target());
+        self.at_budget += u64::from(f.used >= f.budget);
+        // Pair usage with this sample's effective budget. Subtract before
+        // rounding down to MiB so even a one-byte overrun stays negative.
+        let room = ((i128::from(f.budget) - i128::from(f.used)) >> 20) as i64;
+        self.min_headroom_mb = Some(self.min_headroom_mb.map_or(room, |min| min.min(room)));
+        frame.is_multiple_of(SUMMARY_FRAMES).then(|| (f, std::mem::replace(self, Self::EMPTY)))
+    }
+}
+
+#[derive(Default)]
+struct Refusals {
+    budget: u64,
+    space: u64,
+}
+
+impl Refusals {
+    // The same budget delta drives the elastic step and its pressure decision.
+    fn sample(&mut self, budget: u64, space: u64) -> Self {
+        let delta = Self { budget: budget.saturating_sub(self.budget), space: space.saturating_sub(self.space) };
+        *self = Self { budget, space };
+        delta
+    }
+}
+
+/// A budget refusal while the pool is growing can be retried with more room.
+/// An allocation that did not fit the arena still needs relief. Use the actual
+/// increase, including the last step to the ceiling (adapted from Ki4o112's
+/// VODKA #1174 and #1199 for #962).
+fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> u64 {
+    if next_budget.is_some_and(|next| next > budget) { space } else { refused }
+}
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -641,72 +443,37 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let card = figures();
+    // Only this function accesses PRESSURE, always by try_lock. Serialize
+    // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
-    let (p, seen) = &mut *g;
-    let refused = refused_total.saturating_sub(*seen);
-    *seen = refused_total;
-    let (card_over, card_over_budget) = figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
-    crate::sparse::set_tight(card_over);
-    auto_cap_tick(figures());
-    if card_over_budget && frame.is_multiple_of(RECLAIM_EVERY) {
-        reclaim_now();
-    }
-    // World geometry pipelines no draw used for a while let go, so the
-    // driver's code heap takes the room of their code for the next ones
-    // (`crate::pipeline::make::evict_idle`): after 3 minutes unused, after 1
-    // near the card's target.
-    if frame.is_multiple_of(EVICT_EVERY) {
-        let near = figures().is_some_and(|f| f.used + EVICT_NEAR > f.target());
-        crate::pipeline::evict_idle(frame, if near { EVICT_IDLE_NEAR } else { EVICT_IDLE });
-    }
+    let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let (p, seen, window) = &mut *g;
+    let delta = seen.sample(budget_total, space_total);
+    let refused = delta.budget.saturating_add(delta.space);
+    let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    let card_over = card.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
-    if frame % SUMMARY_FRAMES == 0 {
-        summary(p.level, used, budget, refused);
-    }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over, card_over_budget }) {
+    let shortage = shortage(refused, delta.space, budget, next_budget);
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
             refused,
+            shortage,
             card_over,
-            card_over_budget,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
     }
-    drop(g);
-    // The pool's budget follows a new scene's demand while the card has room
-    // (`crate::pager` "The elastic budget"), outside the pressure's lock.
-    if let Some(f) = figures() {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+    if let Some((f, interval)) = window.observe(frame, card, refused) {
+        let level = p.level;
+        drop(g);
+        summary(level, used, budget, refused, f, interval);
     }
 }
-
-/// Frames between two [`reclaim_now`] passes while the card is past its
-/// hard budget.
-const RECLAIM_EVERY: u64 = 10;
-
-/// Past the hard budget: lets go at once of the card memory nothing holds,
-/// which the once-a-second sweep lets go only after it has been idle a
-/// while: the card heaps left empty (`crate::heaps::release_empty_card`),
-/// the empty texture blocks and the spare command allocators. Counted, and
-/// said in the card memory summary.
-fn reclaim_now() {
-    let heaps = crate::heaps::release_empty_card();
-    let blocks = crate::texheap::trim_empty_if_over_target();
-    crate::allocators::trim_idle();
-    let freed = heaps + blocks;
-    if freed > 0 {
-        RECLAIMED[0].fetch_add(1, Relaxed);
-        RECLAIMED[1].fetch_add(freed, Relaxed);
-    }
-}
-
-/// Since the start: [`reclaim_now`] passes that freed memory, and the bytes.
-static RECLAIMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Free space in the texture heaps the pool's next textures are placed in,
 /// less one heap (the allocator keeps one empty): room under the card's
@@ -721,22 +488,13 @@ fn texture_heap_room() -> u64 {
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
-/// Frames between two looks for idle world geometry pipelines (10 s at 30).
-const EVICT_EVERY: u64 = 300;
-/// Frames unused before a world geometry pipeline is let go (3 min at 30).
-const EVICT_IDLE: u64 = 5400;
-/// As [`EVICT_IDLE`], with the card within [`EVICT_NEAR`] of its target.
-const EVICT_IDLE_NEAR: u64 = 1800;
-const EVICT_NEAR: u64 = 256 << 20;
-
 /// The card's memory in one line, in every build: the use against the
 /// budget and target, the streamed textures' heaps and what they hold, the
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
 /// figures a run on a small card is judged by.
 /// (LarpCity PR #5691.)
-fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
     let mb = |b: u64| b >> 20;
-    let Some(f) = figures() else { return };
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
@@ -749,18 +507,17 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
-    // The geometry's chunk heaps and the chunks moved out of the emptiest
-    // (`crate::sparse` `moves`, LarpCity PR #5692).
-    let tile_heaps = crate::heaps::tile_heaps();
-    let tile_heaps_free = tile_heaps.iter().map(|&(_, free, _)| free).sum::<u64>();
-    let [chunks_moved, chunks_moved_bytes] = crate::sparse::moved();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
-        reclaimed_now_mb = RECLAIMED[1].load(Relaxed) >> 20,
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
+        budget_samples = interval.samples,
+        over_target_samples = interval.over_target,
+        at_budget_samples = interval.at_budget,
+        min_headroom_mb = interval.min_headroom_mb,
+        window_refused = interval.refused,
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
         kept_mb = mb(crate::mips::kept_bytes()),
@@ -768,10 +525,6 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         moved_mb = mb(moved_bytes),
         dropped,
         no_room,
-        chunk_heaps = tile_heaps.len(),
-        chunk_heaps_free_mb = mb(tile_heaps_free),
-        chunks_moved,
-        chunks_moved_mb = mb(chunks_moved_bytes),
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
         refused,
@@ -779,12 +532,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
-        pipelines_evicted = crate::pipeline::evicted(),
-        pipelines_remade = crate::pipeline::remade(),
-        fed_pages = ?crate::heapfeed::census::now(),
-        unnamed_mb = mb(f.used.saturating_sub(a.total(crate::hostmem::Place::Card))),
         "card memory summary"
     );
+    #[cfg(feature = "diagnostics")]
+    placeline::pressure_log::summary();
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -862,21 +613,16 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
-/// Margin below `target` at which streamed-texture heap compaction starts even
-/// on a very small budget where `target - COMPACTION_MARGIN` is lower than
-/// [`placement_cap`].
-const COMPACTION_MARGIN: u64 = 256 << 20;
-
-/// The use at which streamed-texture heap compaction starts checking for
-/// stranded space (`crate::mips`): the lower of `target - COMPACTION_MARGIN`
-/// and [`placement_cap`], so texture heaps compact before title-memory copies
-/// spill into PC memory.
+/// Start checking for stranded texture memory once sampled use passes the
+/// copy placement cap, or sooner if the card is within 256 MiB of its target.
+/// A copy can still spill earlier because [`may_place`] also counts the
+/// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
     compaction_threshold_for(f, upscaler_on())
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
-    f.target().saturating_sub(COMPACTION_MARGIN).min(placement_cap(f.budget, upscaler))
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
 }
 
 fn placement_room() -> u64 {
@@ -906,11 +652,6 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// Whether a budget (bytes) is under [`SHARE_UNDER`] (e.g. 8 GB GPUs).
-pub(crate) fn is_tight_budget(budget: u64) -> bool {
-    budget < SHARE_UNDER
-}
-
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
@@ -918,7 +659,7 @@ pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| is_tight_budget(f.budget))),
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
     }
 }
 
@@ -1013,17 +754,41 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_small_card_holds_half_the_reserve() {
-        let budget = 5229 << 20;
-        assert_eq!(reserve_for(budget, false) >> 20, 326);
-        assert_eq!(reserve_for(budget, true) >> 20, 163);
-        assert_eq!(reserve_for(2 << 30, true), RESERVE_LEAST_SMALL);
-    }
-
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn budget_window_pairs_each_use_with_its_effective_budget_and_resets_after_reporting() {
+        let mut window = BudgetWindow::EMPTY;
+        let f = Figures { budget: 7 * GIB, system: 8 * GIB, used: 7 * GIB - (16 << 20) };
+        assert!(window.observe(1, Some(f), 2).is_none());
+        assert_eq!(window.min_headroom_mb, Some(16));
+        let capped = Figures { budget: 5 * GIB, used: 5 * GIB, ..f };
+        assert!(window.observe(2, Some(capped), 0).is_none());
+        assert_eq!(window.min_headroom_mb, Some(0));
+        assert!(window.observe(3, Some(Figures { used: capped.used + 1, ..capped }), 4).is_none());
+        let recovered = Figures { used: f.target(), ..f };
+        let (last, report) = window.observe(SUMMARY_FRAMES, Some(recovered), 1).unwrap();
+        assert_eq!(last.used, f.target());
+        assert_eq!(report.min_headroom_mb, Some(-1));
+        assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (4, 3, 2, 7));
+        assert_eq!(window, BudgetWindow::EMPTY);
+        let (_, next) = window.observe(2 * SUMMARY_FRAMES, Some(f), 0).unwrap();
+        assert_eq!((next.samples, next.min_headroom_mb, next.refused), (1, Some(16), 0));
+    }
+
+    #[test]
+    fn budget_window_retains_refusals_and_prior_samples_until_a_valid_summary() {
+        let mut window = BudgetWindow::EMPTY;
+        let f = Figures { budget: 7 * GIB, system: 8 * GIB, used: 7 * GIB + 1 };
+        assert!(window.observe(1, Some(f), 0).is_none());
+        assert!(window.observe(SUMMARY_FRAMES, None, 12).is_none());
+        assert!(window.observe(2 * SUMMARY_FRAMES, Some(Figures { budget: 0, ..f }), 3).is_none());
+        let (_, report) = window.observe(3 * SUMMARY_FRAMES, Some(Figures { used: 0, ..f }), 0).unwrap();
+        assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (2, 1, 1, 15));
+        assert_eq!(report.min_headroom_mb, Some(-1));
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
@@ -1057,28 +822,24 @@ mod tests {
 
     #[test]
     fn compaction_threshold_aligns_with_placement_cap() {
-        let eight_gb = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        let plain_cap = placement_cap(EIGHT_GB_BUDGET, false);
-        let upscaled_cap = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(compaction_threshold_for(eight_gb, false), plain_cap);
-        assert_eq!(compaction_threshold_for(eight_gb, true), upscaled_cap);
-        assert!(plain_cap < eight_gb.target().saturating_sub(COMPACTION_MARGIN));
-        assert_eq!(plain_cap - upscaled_cap, UPSCALER_ROOM);
-
-        // A roomy 16 GiB card stays quiet at 8 GiB used.
-        let sixteen_gb = Figures { budget: 16 * GIB, system: 16 * GIB, used: 8 * GIB };
-        assert_eq!(compaction_threshold_for(sixteen_gb, false), placement_cap(16 * GIB, false));
-        assert!(sixteen_gb.used <= compaction_threshold_for(sixteen_gb, false));
-
-        // On a very small budget where `target - COMPACTION_MARGIN < placement_cap`,
-        // the tighter margin still wins.
-        let tiny = Figures { budget: 2 * GIB, system: 2 * GIB, used: 0 };
-        assert_eq!(compaction_threshold_for(tiny, false), tiny.target().saturating_sub(COMPACTION_MARGIN));
+        let card = |budget| Figures { budget, system: budget, used: 0 };
+        let f = card(EIGHT_GB_BUDGET);
+        let plain = compaction_threshold_for(f, false);
+        assert_eq!(plain, placement_cap(f.budget, false));
+        assert!(plain < f.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(f, true), plain - UPSCALER_ROOM);
+        for budget in [SHARE_UNDER, 16 * GIB] {
+            assert_eq!(compaction_threshold_for(card(budget), true), placement_cap(budget, false));
+        }
+        // On a small budget the existing target margin can be tighter.
+        let tiny = card(2 * GIB);
+        assert_eq!(compaction_threshold_for(tiny, false), tiny.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(card(256 << 20), false), 0);
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false, card_over_budget: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false, card_over_budget: false };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -1098,17 +859,62 @@ mod tests {
         }
         assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
-        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 1]);
-        // The nearest band never loses more than one level.
-        assert!((0..=MOST_PRESSURE).all(|level| adaptive_drop(level, 3) <= 1));
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
     }
 
     #[test]
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false, card_over_budget: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn budget_growth_prevents_thinning_until_the_pool_stops_growing() {
+        let mut p = Pressure::default();
+        let mut budget = 3977 << 20;
+        for _ in 0..RAISE_FRAMES * MOST_PRESSURE {
+            let next = budget + (32 << 20);
+            let refused = shortage(102, 0, budget, Some(next));
+            assert_eq!(p.step(Sample { refused, ..PRESSED }), None);
+            budget = next;
+        }
+        assert_eq!(p.level, 0);
+        let refused = shortage(102, 0, budget, None);
+        assert_eq!(run(&mut p, Sample { refused, ..PRESSED }, RAISE_FRAMES), [1]);
+        assert_eq!(shortage(102, 0, budget, Some(budget)), 102);
+        assert_eq!(shortage(102, 0, budget, Some(budget - 1)), 102);
+    }
+
+    #[test]
+    fn a_space_refusal_is_counted_once_across_growing_and_steady_frames() {
+        for grows_first in [true, false] {
+            let mut seen = Refusals::default();
+            for delayed in [false, true] {
+                let mut charges = 0;
+                for i in 0..2 {
+                    let grows = grows_first == (i == 0);
+                    let budget = seen.budget + u64::from(grows);
+                    let space = seen.space + u64::from(delayed == (i == 1));
+                    let d = seen.sample(budget, space);
+                    let next = (d.budget > 0).then_some(2);
+                    charges += shortage(d.budget + d.space, d.space, 1, next);
+                }
+                assert_eq!(charges, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn pool_growth_does_not_hide_arena_or_card_pressure() {
+        let mut p = Pressure::default();
+        let mixed = shortage(102, 2, 4 * GIB, Some(4 * GIB + (32 << 20)));
+        assert_eq!(mixed, 2);
+        assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
+        let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
+        let over = Sample { refused: covered, card_over: true, ..PRESSED };
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
     }
 
     #[test]
@@ -1118,12 +924,12 @@ mod tests {
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false, card_over_budget: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
     }
 
     #[test]
@@ -1139,58 +945,17 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true, card_over_budget: false };
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
-    }
-
-    #[test]
-    fn exceeding_hard_vram_budget_escalates_past_card_over_most_and_relaxes_back() {
-        const OVER_BUDGET: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: true };
-        const OVER_TARGET: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false };
-        let mut p = Pressure::default();
-        // Exceeding hard VRAM budget escalates all the way to MOST_PRESSURE even with 0 refusals.
-        assert_eq!(run(&mut p, OVER_BUDGET, RAISE_FRAMES * CARD_OVER_MOST), [1, 2]);
-        // The nearest yield only after the budget stays exceeded a while.
-        assert!(run(&mut p, OVER_BUDGET, NEAR_RAISE_FRAMES - 1).is_empty());
-        assert_eq!(run(&mut p, OVER_BUDGET, 1), [3]);
-        assert_eq!(run(&mut p, OVER_BUDGET, NEAR_RAISE_FRAMES), [4]);
-        assert!(run(&mut p, OVER_BUDGET, 10_000).is_empty());
-        assert_eq!(p.level, MOST_PRESSURE);
-        // Once back under hard budget (still above target), relaxes smoothly back to CARD_OVER_MOST.
-        let relaxed = run(&mut p, OVER_TARGET, LOWER_FRAMES * 4);
-        assert_eq!(relaxed, [3, 2]);
-        assert_eq!(p.level, CARD_OVER_MOST);
-    }
-
-    #[test]
-    fn levels_the_hard_budget_raised_lower_fast_and_refusal_ones_slowly() {
-        let over_budget = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: true };
-        let over_target = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false };
-        let mut p = Pressure::default();
-        run(&mut p, over_budget, RAISE_FRAMES * CARD_OVER_MOST + NEAR_RAISE_FRAMES * 2);
-        assert_eq!(p.level, MOST_PRESSURE);
-        assert!(run(&mut p, over_target, HIGH_LOWER_FRAMES - 1).is_empty());
-        assert_eq!(run(&mut p, over_target, 1), [3]);
-        assert_eq!(run(&mut p, over_target, HIGH_LOWER_FRAMES), [CARD_OVER_MOST]);
-        // At the card's own cap the pressure holds while the card is past its target.
-        assert!(run(&mut p, over_target, 10_000).is_empty());
-
-        let pressed = Sample { refused: 5, pool_milli: 500, card_over: false, card_over_budget: false };
-        let calm = Sample { refused: 0, pool_milli: 500, card_over: false, card_over_budget: false };
-        let mut q = Pressure::default();
-        run(&mut q, pressed, RAISE_FRAMES * MOST_PRESSURE);
-        assert_eq!(q.level, MOST_PRESSURE);
-        assert!(run(&mut q, calm, LOWER_FRAMES - 1).is_empty());
-        assert_eq!(run(&mut q, calm, 1), [3]);
     }
 
     #[test]
@@ -1213,58 +978,39 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod auto_cap_tests {
-    use super::*;
+/// The player's texture size cap (the fork's texture detail choices), in
+/// texels; 0: none. A streamed texture larger than it holds its levels from
+/// the first one no wider and no higher (`crate::mips` `capped_first`).
+static TEXTURE_MAX: AtomicU64 = AtomicU64::new(0);
+/// The texture detail's automatic choice: the cap follows the card's budget
+/// (2048 texels under 7 GiB, 4096 under 11, none above).
+static TEXTURE_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    #[test]
-    fn the_cap_starts_by_the_cards_budget() {
-        const GIB: u64 = 1 << 30;
-        assert_eq!(AutoCap::start_for(5 * GIB), 2048);
-        assert_eq!(AutoCap::start_for(7 * GIB - 1), 2048);
-        assert_eq!(AutoCap::start_for(7 * GIB), 4096);
-        assert_eq!(AutoCap::start_for(11 * GIB), 0);
+/// The player's texture size cap: `texels` (0: none). Takes effect at each
+/// streamed texture's next change of its levels.
+pub fn ask_texture_max(texels: u32) {
+    let texels = if texels == 0 { 0 } else { texels.clamp(256, 16384).next_power_of_two() };
+    if TEXTURE_MAX.swap(u64::from(texels), Relaxed) != u64::from(texels) && texels != 0 {
+        tracing::info!("card memory: streamed textures held on the card at most {texels} texels wide and high");
     }
+}
 
-    #[test]
-    fn the_cap_halves_over_the_target_and_comes_back_after_a_calm() {
-        let mut a = AutoCap::new(5 << 30);
-        assert_eq!(a.cap, 2048);
-        for _ in 0..AUTO_HOT_FRAMES - 1 {
-            assert_eq!(a.step(true, false), None);
-        }
-        assert_eq!(a.step(true, false), None);
-        // At the floor already: it holds.
-        for _ in 0..AUTO_HOT_FRAMES * 3 {
-            assert_eq!(a.step(true, false), None);
-        }
-        // Calm without room does not raise it.
-        for _ in 0..AUTO_CALM_FRAMES * 2 {
-            assert_eq!(a.step(false, false), None);
-        }
-        // Never above where it started.
-        for _ in 0..AUTO_CALM_FRAMES * 16 {
-            assert_eq!(a.step(false, true), None);
-        }
+/// The player's automatic texture detail: on or off.
+pub fn ask_texture_auto(on: bool) {
+    if TEXTURE_AUTO.swap(on, Relaxed) != on && on {
+        tracing::info!("card memory: streamed textures capped by the card's memory (texture detail auto)");
     }
+}
 
-    #[test]
-    fn a_bounce_lengthens_the_calm_asked_for() {
-        let mut a = AutoCap::new(8 << 30);
-        let lower = |a: &mut AutoCap| (0..AUTO_HOT_FRAMES).filter_map(|_| a.step(true, false)).last();
-        assert_eq!(lower(&mut a), Some(2048));
-        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(4096));
-        // Lowered again right after the raise: a bounce.
-        assert_eq!(lower(&mut a), Some(2048));
-        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), None);
-        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(4096));
+/// The texture size cap, in texels; 0: none.
+pub(crate) fn texture_max() -> u32 {
+    if !TEXTURE_AUTO.load(Relaxed) {
+        return TEXTURE_MAX.load(Relaxed) as u32;
     }
-
-    #[test]
-    fn a_roomy_card_caps_only_under_pressure() {
-        let mut a = AutoCap::new(16 << 30);
-        assert_eq!(a.cap, 0);
-        assert_eq!((0..AUTO_HOT_FRAMES).filter_map(|_| a.step(true, false)).last(), Some(4096));
-        assert_eq!((0..AUTO_CALM_FRAMES).filter_map(|_| a.step(false, true)).last(), Some(0));
+    const GIB: u64 = 1 << 30;
+    match figures().map(|f| f.budget) {
+        Some(b) if b < 7 * GIB => 2048,
+        Some(b) if b < 11 * GIB => 4096,
+        _ => 0,
     }
 }

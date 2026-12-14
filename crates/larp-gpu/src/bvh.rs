@@ -16,6 +16,8 @@
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
 #[cfg(feature = "diagnostics")]
+use crate::copystat::CommandTiming;
+#[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -338,35 +340,40 @@ const WALKERS: [(&str, &str); 13] = [
 ];
 
 /// In the timing run (`LARP_GPU_TIMING`): the card's time of each program that walks
-/// structures (diagnostics). `by`: the commands' time by what they ran (`copystat.rs`): count,
-/// microseconds, the longest.
+/// structures (diagnostics). `by`: the commands' time by what they ran (`copystat.rs`).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
+pub(crate) fn timing_line(by: &[(String, CommandTiming)], frames: f64) {
     let hash_of = |what: &str| -> Option<String> {
         let at = what.find("[compute ")? + "[compute ".len();
         Some(what[at..].chars().take(16).collect())
     };
-    let ms = |us: u64| us as f64 / 1e3 / frames;
-    let mut walks: Vec<(&'static str, u64, u64, u64)> = Vec::new();
-    for (what, (n, us, longest)) in by {
+    let mut all = CommandTiming::default();
+    let mut walks: Vec<(&'static str, CommandTiming)> = Vec::new();
+    for (what, timing) in by {
         let Some(hash) = hash_of(what) else { continue };
         if let Some((_, name)) = WALKERS.iter().find(|(h, _)| *h == hash) {
+            all.merge(*timing);
             match walks.iter_mut().find(|w| w.0 == *name) {
-                Some(w) => (w.1, w.2, w.3) = (w.1 + n, w.2 + us, w.3.max(*longest)),
-                None => walks.push((name, *n, *us, *longest)),
+                Some(w) => w.1.merge(*timing),
+                None => walks.push((name, *timing)),
             }
         }
     }
-    walks.sort_by_key(|w| std::cmp::Reverse(w.2));
+    walks.sort_by_key(|(_, timing)| std::cmp::Reverse(timing.ns));
     let walk_text: Vec<String> = walks
         .iter()
-        .map(|(name, n, us, longest)| {
-            format!("{name} {:.2} ms in {:.1} (longest {:.2} ms)", ms(*us), *n as f64 / frames, *longest as f64 / 1e3)
+        .map(|(name, timing)| {
+            format!(
+                "{name} {:.2} ms in {:.1} (longest {:.2} ms)",
+                timing.ms_per_frame(frames),
+                timing.calls as f64 / frames,
+                timing.longest_ms()
+            )
         })
         .collect();
     tracing::debug!(
         "  the card's time (timing run), ray tracing: the programs that walk structures {:.1} ms a frame: {}",
-        ms(walks.iter().map(|w| w.2).sum()),
+        all.ms_per_frame(frames),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
 }

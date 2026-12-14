@@ -136,6 +136,12 @@ struct List {
     thin: thin::Front,
 }
 
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -148,14 +154,6 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, true, f);
-}
-
-/// [`with_state`], noting the state used ([`crate::draw::State::mark_used`])
-/// only if `mark_used`: a reset leaves a recycled clean state to skip its
-/// second clear.
-#[inline]
-fn with_state_raw(this: This, mark_used: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     if this.is_null() {
@@ -169,11 +167,7 @@ fn with_state_raw(this: This, mark_used: bool, f: impl FnOnce(&crate::host::Host
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    if mark_used {
-        guard.mark_used();
-    }
-    f(list, &mut guard);
+    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -234,33 +228,6 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
-/// Visits every host list a closed title list was recorded into, in order,
-/// without allocating a `Vec`. Stops early if `f` returns `false`; returns
-/// `false` if stopped early, `true` otherwise.
-#[inline]
-pub(crate) fn for_each_host_list(
-    this: This,
-    mut f: impl FnMut(&crate::host::HostList) -> bool,
-) -> bool {
-    if this.is_null() {
-        return true;
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    for part in &list.earlier {
-        if !f(&part.host) {
-            return false;
-        }
-    }
-    if let Some(host) = list.host.as_ref()
-        && !f(host)
-    {
-        return false;
-    }
-    true
-}
-
 /// Whether submission of this title list orders the whole batch behind
 /// earlier work on the other host queue.
 pub(crate) fn has_setup_sync(this: This) -> bool {
@@ -293,7 +260,6 @@ pub(crate) fn with_recording<R>(
     host.note_gpu_work();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.mark_used();
     Some(f(host, &mut state))
 }
 
@@ -417,7 +383,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear_for_recycle();
+            state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < SPARE_STATES_MOST {
                 spare.push(state);
@@ -437,7 +403,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
-        let bytes = host.retained_vram_bytes();
+        let bytes = host.scratch_kept();
         let pool = usize::from(host.compute);
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let kept = idle.0[0].len() + idle.0[1].len();
@@ -534,8 +500,7 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::RwLock<Option<std::collections::HashSet<u64>>> = std::sync::RwLock::new(None);
-static HAS_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -543,31 +508,17 @@ fn waited_at(wait: &ValueWait) {
     if address == 0 {
         return;
     }
-    let start = address as u64 & !7;
-    let end = address as u64 + bytes as u64;
-    if HAS_WAITED.load(std::sync::atomic::Ordering::Acquire) {
-        let waited = WAITED.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(words) = waited.as_ref()
-            && (start..end).step_by(8).all(|word| words.contains(&word))
-        {
-            return;
-        }
-    }
-    let mut waited = WAITED.write().unwrap_or_else(|e| e.into_inner());
+    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let words = waited.get_or_insert_with(Default::default);
-    for word in (start..end).step_by(8) {
+    for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
         words.insert(word);
     }
-    HAS_WAITED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
 /// ([`WAITED`]).
 fn waited(address: u64, bytes: usize) -> bool {
-    if !HAS_WAITED.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
-    let waited = WAITED.read().unwrap_or_else(|e| e.into_inner());
+    let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(words) = waited.as_ref() else {
         return false;
     };
@@ -1014,8 +965,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
-    recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -1033,185 +984,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state_raw(this, false, |host, state| {
+    with_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
     S_OK
-}
-
-/// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, on by default in this fork): a
-/// thread that resets one of the title's lists, below
-/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
-/// asks, and put back to the priority it had when it no longer does.
-///
-/// The title runs its fourteen job threads at `HIGHEST` and the threads
-/// that record its lists at `NORMAL`. On the console each has a processor
-/// of its own; on a host with fewer cores than the title keeps busy (an
-/// 8-core Ryzen 7 3700X: the process held ~92% of all 16 hardware threads
-/// in the city) the scheduler lets any ready job thread go first, and the
-/// long recording tasks at the end of a frame wait. Measured there
-/// (RTX 3080), two distinct runs: an A/B/A/B run reading frame time
-/// against draws gave 2.3 ms less a frame (+-0.45), and the later city
-/// `ab`-mode run gave -3.6 ms (+-0.5) on 8 cores and -6.1 ms (+-0.5) on
-/// 6 cores. Different scenes and protocols, same direction: the gain is
-/// in the holes between submissions, with GPU busy unchanged. Only the recording threads are touched: a thread already at
-/// `HIGHEST` or above (the render thread) is left as it is, and nothing is
-/// ever lowered below where it was.
-///
-/// `1` (or `on`) raises them for the run; `ab` switches the setting at
-/// every frame-rate line of the log, which then says which way the frames
-/// above it ran, for an A/B measurement in one run; unset, `0` or anything
-/// else leaves every thread as the title made it.
-///
-/// The `ab` switch is lazy per thread, like the raise itself: a thread
-/// follows at its next list reset, so one that stops recording while
-/// raised stays at `HIGHEST` into the next (`off`) segment until it next
-/// resets a list. The segments are therefore not perfectly clean — a
-/// thread that went quiet mid-segment carries its raised priority over
-/// the boundary — and an `ab` table should be read with that in mind
-/// (the same caveat #3751 documented for its off windows).
-///
-/// Off Windows this is a silent no-op: the setting is never read there
-/// ([`crate::perf_flags::opt_record_priority`] reports 0), so no thread is
-/// raised, named or logged.
-fn recording_priority() {
-    let mode = crate::perf_flags::opt_record_priority();
-    if mode == 0 {
-        return;
-    }
-    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
-    #[cfg(not(windows))]
-    let _ = want;
-    #[cfg(windows)]
-    {
-        use std::cell::Cell;
-        use windows::Win32::System::Threading::{
-            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
-            THREAD_PRIORITY_HIGHEST,
-        };
-        /// Not looked at yet.
-        const UNSEEN: i32 = i32::MIN;
-        /// At `HIGHEST` or above already, or its priority unreadable: left
-        /// as it is for the run.
-        const LEFT: i32 = i32::MAX;
-        thread_local! {
-            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
-            /// raised.
-            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
-            /// Whether this thread was named in the log yet.
-            static NAMED: Cell<bool> = const { Cell::new(false) };
-        }
-        RAISED_FROM.with(|from| {
-            let was = from.get();
-            if was == LEFT || (!want && was == UNSEEN) {
-                return;
-            }
-            // SAFETY: the pseudo-handle of this thread.
-            unsafe {
-                let thread = GetCurrentThread();
-                if want && was == UNSEEN {
-                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
-                    let now = GetThreadPriority(thread);
-                    let raised = now < THREAD_PRIORITY_HIGHEST.0
-                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
-                    from.set(if raised { now } else { LEFT });
-                    // Once a thread (eight at most): which threads these
-                    // are, for a trace of the scheduler beside the log.
-                    if !NAMED.with(|n| n.replace(true)) {
-                        tracing::info!(
-                            thread = GetCurrentThreadId(),
-                            priority = now,
-                            "recording threads: a thread that records the title's lists {}",
-                            if raised { "raised to HIGHEST" } else { "left as it is" },
-                        );
-                    }
-                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
-                    from.set(UNSEEN);
-                }
-            }
-        });
-    }
-}
-
-/// `LARP_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
-/// until the next frame-rate line.
-static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Whether the recording threads are to run raised now ([`recording_priority`]),
-/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]) at `ab`
-/// phase `phase`. Pure — the caller loads the phase from
-/// `RECORD_PRIORITY_PHASE` — so the tests below pass a phase instead of
-/// mutating shared state and cannot race each other under the parallel
-/// test runner.
-fn record_priority_wanted(mode: u8, phase: bool) -> bool {
-    match mode {
-        0 => false,
-        1 => true,
-        _ => phase,
-    }
-}
-
-#[cfg(test)]
-mod record_priority_tests {
-    use super::record_priority_wanted;
-
-    #[test]
-    fn unset_never_raises() {
-        // The `ab` phase must not leak into a setting that does not ask for it.
-        assert!(!record_priority_wanted(0, false));
-        assert!(!record_priority_wanted(0, true));
-    }
-
-    #[test]
-    fn on_always_raises() {
-        assert!(record_priority_wanted(1, false));
-        assert!(record_priority_wanted(1, true));
-    }
-
-    #[test]
-    fn ab_follows_the_frame_rate_lines() {
-        assert!(!record_priority_wanted(2, false));
-        assert!(record_priority_wanted(2, true));
-    }
-
-    /// Off Windows the setting is inert end to end: the read seams report 0
-    /// without reading it, `record_priority_wanted` is false at both `ab`
-    /// phases, and `record_priority_line()` returns before it can flip
-    /// `RECORD_PRIORITY_PHASE`. With the setting unset the inert and the
-    /// live paths would look alike anyway (mode 0 either way); this pins the
-    /// gate so a later change cannot make the mode nonzero off Windows, or
-    /// let the line flip the phase unconditionally.
-    #[cfg(not(windows))]
-    #[test]
-    fn inert_off_windows() {
-        assert_eq!(crate::perf_flags::opt_record_priority(), 0);
-        assert_eq!(crate::perf_flags::record_priority_if_read(), 0);
-        assert!(!record_priority_wanted(0, false));
-        assert!(!record_priority_wanted(0, true));
-        super::record_priority_line();
-        assert!(
-            super::RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
-            "the `ab` phase starts raised; an inert line must leave it"
-        );
-    }
-}
-
-/// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
-/// says how the recording threads ran over its frames and switches for the
-/// next ones (each thread follows at its next list reset). Off Windows the
-/// mode is always 0, so this never switches and never says anything.
-pub(crate) fn record_priority_line() {
-    if crate::perf_flags::record_priority_if_read() != 2 {
-        return;
-    }
-    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-    tracing::info!(
-        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
-        if was { "raised" } else { "as the title made them" },
-        if was { "as the title made them" } else { "raised" },
-    );
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1229,9 +1007,9 @@ pub(crate) struct Barrier {
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
-/// pushed to `transitions`, recorded by the caller as the texture barriers
-/// they stand for (`crate::barriers::title_transitions`).
-fn host_barrier(b: &Barrier, transitions: &mut Vec<crate::barriers::Transition>) -> Option<Barrier> {
+/// recorded here as the texture barrier it stands for
+/// (`crate::barriers::title_transition`).
+fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
@@ -1250,12 +1028,7 @@ fn host_barrier(b: &Barrier, transitions: &mut Vec<crate::barriers::Transition>)
             }
             if crate::resource::host_side(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                transitions.push(crate::barriers::Transition {
-                    resource: b.first as usize,
-                    subresource,
-                    before,
-                    after: b.last as u32,
-                });
+                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
             None
         }
@@ -1305,8 +1078,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     let _zone = larp_tracy::zone_fine!("list: barrier");
     thread_local! {
         static LEGACY: std::cell::RefCell<Vec<Barrier>> = const { std::cell::RefCell::new(Vec::new()) };
-        static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
-            const { std::cell::RefCell::new(Vec::new()) };
     }
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1316,11 +1087,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         LEGACY.with_borrow_mut(|host| {
             host.clear();
-            TRANSITIONS.with_borrow_mut(|transitions| {
-                transitions.clear();
-                host.extend(barriers.iter().filter_map(|b| host_barrier(b, transitions)));
-                crate::barriers::title_transitions(list, transitions);
-            });
+            host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
             // Buffers have host copies, not resources the barrier can name:
             // a barrier on one waits for every shader write before it.
             if barriers.iter().any(|b| {
@@ -1415,9 +1182,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         return false;
     }
-    let (Some(from), Some(to), Some(host)) =
-        (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
-    else {
+    // A failed initial upload cannot become a deferred title-memory
+    // copy. The caller can recycle the source as soon as recording ends.
+    // No command was recorded, and the next lookup may try again.
+    let Ok(from) = crate::shadow::try_find(src, len) else { return true };
+    let Ok(to) = crate::shadow::try_find(dst, len) else { return true };
+    let (Some(from), Some(to), Some(host)) = (from, to, crate::host::host()) else {
         // Only a buffer object's source: done in title memory, which holds
         // its bytes.
         if !owned_side {
@@ -1444,7 +1214,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait_buffers(list, crate::barriers::Wait::BufferCopyBefore, &[&from.buffer, &to.buffer]);
+    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
@@ -1453,7 +1223,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         if std::sync::Arc::ptr_eq(&from, &to) {
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = transient_copy_buffer(host, len) else {
+            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
@@ -1470,8 +1240,37 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait_buffers(list, crate::barriers::Wait::BufferCopyAfter, &[&from.buffer, &to.buffer]);
+    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an isolated D3D12 device and queued object uploads"]
+fn refused_initial_upload_never_defers_a_recyclable_source() {
+    use crate::shadow::{self, first_upload_tests::{refuse_once, with_object}};
+
+    let host = crate::host::host().expect("D3D12 device");
+    let list = host.new_list().unwrap();
+    with_object(|bytes| {
+        let src = bytes.as_ptr() as u64;
+        let mut destination = [0u8; 256];
+        let dst = destination.as_mut_ptr() as u64;
+        assert!(crate::bufobj::in_one(src as usize, destination.len()));
+        assert!(!crate::regions::owned(dst as usize, destination.len()));
+        // All three recording paths schedule a deferred CPU read on false.
+        let handled = refuse_once(|| copy_owned(&list, dst, src, destination.len() as u64));
+        assert!(handled, "deferred a read of memory the title is free to recycle");
+        assert!(!shadow::owned_sends_waiting());
+        bytes.fill(0x79);
+        assert_eq!(destination, [0; 256]);
+        let copy = shadow::try_find(src, 256).unwrap().unwrap();
+        let sends = shadow::owned_sends(0);
+        assert_eq!(sends.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&copy, &sends[0].copy));
+    });
+    list.close();
+    list.release();
 }
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
@@ -1728,11 +1527,11 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
-    let Some(through) = transient_copy_buffer(host, bytes) else {
+    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
@@ -1748,30 +1547,6 @@ fn owned_footprint_source(
     }
     list.keep(&through);
     Some((through, 0))
-}
-
-/// A buffer on the card a copy goes through (`copy_owned`,
-/// `owned_footprint_source`): placed in one of `crate::heaps`' 128 MiB
-/// heaps, which are kept and reused, where it fits; else committed, as
-/// before. Its bytes are not zeroed: both callers write the whole range
-/// they copy before it is read, and keep it in the list (`HostList::keep`)
-/// until the list's submission has finished.
-fn transient_copy_buffer(
-    host: &crate::host::Host,
-    size: u64,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
-    };
-    crate::heaps::buffer(
-        &host.device,
-        crate::heaps::Kind::Card,
-        crate::hostmem::Pool::Bind,
-        size,
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_FLAG_NONE,
-    )
-    .or_else(|| host.uav_buffer(crate::hostmem::Pool::Bind, size))
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1984,8 +1759,11 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+        };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -2005,7 +1783,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else {
+            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -2013,7 +1791,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list.list7.ResolveSubresourceRegion(
+                list1.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -2743,31 +2521,50 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let buffer = |resource, offset| {
+        crate::resource::buffer_bytes(resource).map(|(p, width)| crate::indirect::Buffer {
+            base: p as u64,
+            width,
+            offset,
+        })
+    };
+    let source = buffer(arguments, offset);
+    let counter = buffer(count, count_offset);
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
+    if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let spec = (kind, stride, max);
+        let records = source
+            .filter(|_| count.is_null() || counter.is_some())
+            .and_then(|src| crate::indirect::records(spec, src, counter));
+        // A valid zero-count command reads no argument records and cannot
+        // affect a query. In particular, offset == width needs no shadow.
+        if max == 0 && records.is_some() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if records.is_none() {
+            crate::pipeline::note_why(format!(
+                "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
+                source.map(|b| b.width),
+                counter.map(|b| b.width),
+            ));
+        }
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
-    } else {
-        #[cfg(feature = "diagnostics")]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
     }
     if ran {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if !matches!(args, [[_, ..]]) {
+        crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
@@ -2788,7 +2585,9 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
+            width = ?source.map(|b| b.width),
+            offset,
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );

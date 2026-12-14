@@ -2802,3 +2802,23 @@ mod copy_source_layout_tests {
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
     }
 }
+
+/// A legacy transition of the title's (`ResourceBarrier`) of title texture
+/// `resource` from state `before` to `after`, of one subresource or all
+/// (`u32::MAX`): the texture barrier between the layouts the specification
+/// gives the two states, with every access either holds, recorded as a
+/// title entry is ([`title_groups`]). A title texture is driven by
+/// enhanced barriers alone.
+pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+    let record = TextureRecord {
+        sync: [SYNC_ALL, SYNC_ALL],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
+        layout: [state_layout(before), state_layout(after)],
+        resource,
+        sub: [subresource, 0, 0, 0, 0, 0],
+        flags: 0,
+        _pad: 0,
+    };
+    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+}

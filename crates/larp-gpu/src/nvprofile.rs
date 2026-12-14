@@ -344,6 +344,11 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    // GPU unit tests can create a real host. Keep the test executable out
+    // of the driver's settings database (hodenbaer #1496, 15fe5a33).
+    if cfg!(test) {
+        return Outcome::NotHere("driver profile changes disabled in GPU tests".to_owned());
+    }
     if crate::host::on_wine() {
         return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
     }
@@ -356,6 +361,11 @@ pub fn ensure() -> Outcome {
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
+}
+
+#[test]
+fn gpu_tests_leave_the_driver_profile_alone() {
+    assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
 }
 
 /// Before the host device is made: the setting is in this program's driver
