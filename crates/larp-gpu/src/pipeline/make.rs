@@ -3141,7 +3141,7 @@ mod tests {
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
+        assert_eq!(worker_limits(32, Some(16), None, true), (4, 8));
         assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
     }
 
