@@ -681,8 +681,11 @@ impl AliasPolicy {
     }
 
     fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        // (Automatic isolation only from a 7 GiB budget: on a 6 GB card the
+        // pool's own copies of the scene colour cost ~110 MB for the life of
+        // the run, and the pool was tuned to ~389 MB there without them.)
         !self.automatic || memory.is_some_and(|f| {
-            bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
+            f.budget >= 7 << 30 && bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
         })
     }
 }
