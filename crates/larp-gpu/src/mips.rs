@@ -2192,6 +2192,8 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
+    /// The sum of `going`'s bytes, kept as it changes (skuza-oss/vodka#670).
+    going_bytes: u64,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2287,7 +2289,15 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        // (Pushed in order of submissions started and frame, so what has gone
+        // is at the front.)
+        while let Some(&(started, at, bytes)) = self.going.front() {
+            if finished < started || frame < at + GOING_FRAMES {
+                break;
+            }
+            self.going_bytes = self.going_bytes.saturating_sub(bytes);
+            self.going.pop_front();
+        }
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2296,7 +2306,7 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.going_bytes;
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
@@ -2350,7 +2360,13 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        // One entry for the drops of a frame under the same submissions.
+        let started = crate::host::started();
+        match self.going.back_mut() {
+            Some(last) if last.0 == started && last.1 == frame => last.2 += s.bytes,
+            _ => self.going.push_back((started, frame, s.bytes)),
+        }
+        self.going_bytes += s.bytes;
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
