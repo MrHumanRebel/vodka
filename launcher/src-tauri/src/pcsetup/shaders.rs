@@ -23,15 +23,26 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     crate::platform::shader_dir(root)
 }
 
+/// Common filename grammar. Only the updater accepts future sidecar types.
+pub(crate) fn shader_extension(name: &str) -> Option<&str> {
+    let mut parts = name.split('.');
+    let hash = parts.next()?;
+    if hash.len() != 16
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(parts.next()?, "compute" | "pixel" | "vertex" | "mesh")
+    {
+        return None;
+    }
+    let ext = parts.next()?;
+    parts.next().is_none().then_some(ext)
+}
+
 /// Match the shader filenames packaged by scripts/build-release.ps1.
 pub(crate) fn release_shader_name(name: &str) -> bool {
-    let mut parts = name.split('.');
-    let hash = parts.next().unwrap_or_default();
-    hash.len() == 16
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && matches!(parts.next(), Some("compute" | "pixel" | "vertex" | "mesh"))
-        && matches!(parts.next(), Some("dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs"))
-        && parts.next().is_none()
+    matches!(
+        shader_extension(name),
+        Some("dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs")
+    )
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs

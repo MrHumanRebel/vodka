@@ -604,7 +604,7 @@ export default {
   "Error": "Errore",
   "Exit": "Esci",
   "Experimental": "Sperimentale",
-  "Experimental DLSS 5 lighting and detail for RTX 50 cards. Needs an upscaler and NVIDIA's signed nvngx_dlssnr.dll in the dlss folder. Costs FPS.": "Illuminazione e dettagli DLSS 5 sperimentali per schede RTX 50. Richiede un upscaler e la nvngx_dlssnr.dll firmata da NVIDIA nella cartella dlss. Riduce gli FPS.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "Illuminazione e dettagli sperimentali con DLSS 5, disattivati per impostazione predefinita. Richiede Windows nativo, un driver aggiornato e l’upscaling attivo. Installa i file da Sistema → Runtime. Le RTX 50 usano dlss/nvngx_dlssnr.dll con firma NVIDIA. Le RTX 20/30/40 usano il file openNR senza firma dlss-nr-compat/nvngx_dlssnr.dll, verificato tramite SHA-256. Riduce gli FPS e usa più VRAM.",
   "Experimental graphics": "Opzioni grafiche sperimentali",
   "FPS cap": "Limite FPS",
   "FSR Frame Generation supports 2× only.": "FSR Frame Generation supporta solo la modalità 2×.",

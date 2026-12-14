@@ -50,7 +50,7 @@ First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings
 
 ### Linux launcher
 
-For releases with `vodka-linux-x86_64.tar.gz`, extract the archive on a Linux filesystem and run `./vodka-launcher` from the extracted `vodka` directory. The desktop launcher uses Python 3.10+ and Tk. It can check your setup, prepare shaders and launch the Windows runtime through Proton with umu or an initialized Wine prefix. The Windows portable ZIP also includes the command-line helpers. See the [Linux guide](linux/README.md) for dependencies and known limitations. Linux support is experimental.
+Windows and Linux use the same Tauri launcher. On Linux, install GTK 3 and WebKitGTK 4.1, extract `vodka-linux-x86_64.tar.gz` on a Linux filesystem and run `./vodka-launcher` inside the extracted `vodka` directory. In **System**, choose Proton with umu or an initialized Wine prefix for the Windows runtime, then select **Check setup**. Linux support is experimental. See the [Linux guide](linux/README.md) for dependencies, manual updates and command-line helpers.
 
 ### Command line
 

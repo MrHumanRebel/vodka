@@ -616,7 +616,7 @@ export default {
   "Experimental": "실험적",
   "Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.": "실험적 기능(빌드 1.0.2.1). 끄면 조준하거나 고속 주행 시 추가되는 어두운 비네팅을 제거합니다.",
   "Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.": "실험적 기능(부분 지원). 끄면 화면 상하좌우의 어두운 그라데이션을 제거합니다. 블록 노이즈가 나타나면 다시 켜세요.",
-  "Experimental DLSS 5 lighting and detail for RTX 50 cards. Needs an upscaler and NVIDIA's signed nvngx_dlssnr.dll in the dlss folder. Costs FPS.": "RTX 50 그래픽 카드용 실험적 DLSS 5 조명 및 디테일입니다. 업스케일러와 dlss 폴더의 NVIDIA 서명 nvngx_dlssnr.dll이 필요합니다. FPS가 낮아집니다.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "DLSS 5 조명 및 디테일 실험 기능으로 기본값은 꺼짐입니다. 네이티브 Windows와 최신 드라이버가 필요하며 업스케일링을 켜야 합니다. 시스템 → 런타임에서 설치하세요. RTX 50은 NVIDIA가 서명한 dlss/nvngx_dlssnr.dll 파일을 사용합니다. RTX 20/30/40은 SHA-256으로 검증한 서명 없는 openNR 파일 dlss-nr-compat/nvngx_dlssnr.dll을 사용합니다. FPS가 낮아지고 VRAM 사용량이 늘어납니다.",
   "Experimental graphics": "실험적 그래픽 설정",
   "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.": "실험적 기능(빌드 1.0.2.1 전용). 끄기: 조준하거나 빠르게 이동할 때 어두운 비네팅과 노출 변화를 적용하지 않습니다.",
   "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.": "실험적 기능(부분 지원): 사각형 블록이 보이면 다시 켜세요. 끄기: 화면 상하좌우 가장자리를 어둡게 처리하지 않습니다.",

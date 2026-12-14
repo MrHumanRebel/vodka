@@ -2,6 +2,8 @@ pub(crate) mod lease;
 pub(crate) mod instance;
 pub(crate) mod shortcut;
 mod desktop;
+#[cfg(not(test))]
+pub(crate) use desktop::check_desktop;
 pub(crate) use desktop::{open, startup_error};
 pub(crate) mod checks;
 mod hardware;

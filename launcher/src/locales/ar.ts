@@ -579,7 +579,7 @@ export default {
   "Error": "خطأ",
   "Exit": "خروج",
   "Experimental": "تجريبي",
-  "Experimental DLSS 5 lighting and detail for RTX 50 cards. Needs an upscaler and NVIDIA's signed nvngx_dlssnr.dll in the dlss folder. Costs FPS.": "إضاءة وتفاصيل تجريبية من DLSS 5 لبطاقات RTX 50. تتطلب تقنية رفع الدقة وملف nvngx_dlssnr.dll الموقّع من NVIDIA في مجلد dlss. تخفض معدل الإطارات.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "إضاءة وتفاصيل DLSS 5 تجريبية ومعطّلة افتراضيًا. تتطلب Windows أصليًا وبرنامج تشغيل حديثًا ورفع دقة مفعّلًا. ثبّت الملفات من النظام ← مكونات التشغيل. تستخدم بطاقات RTX 50 الملف dlss/nvngx_dlssnr.dll الموقّع من NVIDIA. تستخدم بطاقات RTX 20/30/40 ملف openNR غير الموقّع dlss-nr-compat/nvngx_dlssnr.dll بعد التحقق من بصمة SHA-256. ينخفض معدل الإطارات ويزداد استهلاك ذاكرة الفيديو.",
   "Experimental graphics": "خيارات الرسومات التجريبية",
   "Extra mods folder": "مجلد إضافي للتعديلات",
   "FPS cap": "الحد الأقصى لمعدل الإطارات",

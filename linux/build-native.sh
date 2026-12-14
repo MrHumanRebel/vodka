@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the opt-in Tauri candidate from the same clean commit as the portable CLI.
+# Build the Linux Tauri launcher from the same clean commit as the portable CLI.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 [[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Use native x86-64 Linux.' >&2; exit 1; }

@@ -622,7 +622,7 @@ export default {
   "Experimental": "實驗性",
   "Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.": "實驗功能（遊戲版本 1.0.2.1）。關閉後移除瞄準或高速駕駛時的額外暗角。",
   "Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.": "實驗功能（部分生效）。關閉後移除螢幕上下及兩側的暗色漸變；出現方塊偽影時請重新開啟。",
-  "Experimental DLSS 5 lighting and detail for RTX 50 cards. Needs an upscaler and NVIDIA's signed nvngx_dlssnr.dll in the dlss folder. Costs FPS.": "適用於 RTX 50 顯示卡的實驗性 DLSS 5 光照與細節增強。需要開啟超解析度，並在 dlss 資料夾中放入 NVIDIA 簽署的 nvngx_dlssnr.dll。會降低影格率。",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "實驗性 DLSS 5 光照與細節增強，預設關閉。需要原生 Windows、最新驅動程式並開啟升頻功能。請在「系統 → 執行環境」安裝。RTX 50 使用由 NVIDIA 簽署的 dlss/nvngx_dlssnr.dll。RTX 20/30/40 使用未簽署且經 SHA-256 驗證的 openNR 檔案 dlss-nr-compat/nvngx_dlssnr.dll。會降低幀率並增加顯示記憶體用量。",
   "Experimental graphics": "實驗性圖形選項",
   "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.": "實驗功能，僅支援遊戲版本 1.0.2.1。關閉後瞄準或快速移動時沒有額外暗角，曝光也不會隨之變化。",
   "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.": "實驗功能，僅部分生效。關閉後不再暗化螢幕上下及兩側；若出現方塊偽影，請重新開啟。",

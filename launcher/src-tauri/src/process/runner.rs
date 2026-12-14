@@ -276,12 +276,16 @@ impl Runner {
                         bindings.display()
                     ));
                 }
+                crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
                 warn_foreign_shaders(config, root, output);
                 if nvidia {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
             }
-            Kind::Shaders => warn_foreign_shaders(config, root, output),
+            Kind::Shaders => {
+                crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
+                warn_foreign_shaders(config, root, output);
+            }
             Kind::Profile => {}
         };
         let report = self.execute(

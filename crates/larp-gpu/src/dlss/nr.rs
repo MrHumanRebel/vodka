@@ -9,16 +9,11 @@
 //! Feature 18 is reserved in the public NGX headers. The parameter names
 //! come from the community integrations and may change with the driver.
 //!
-//! The model is NVIDIA's `nvngx_dlssnr.dll`, which the layer neither ships
-//! nor downloads. NGX looks for it beside the program, then in each folder
-//! `crate::dlss` hands it (the model folder, `LARP_DLSS_PATH`, and any
-//! Reflex 2 latewarp folder); it is used only if every copy there has a
-//! valid Authenticode signature made with NVIDIA Corporation's certificate.
-//! A modified model (the builds that open it to cards NVIDIA does not offer
-//! it on) has none and is refused, as is one signed by anyone else; the
-//! layer does not get around the driver's own checks either. Whether the
-//! feature is made is the driver's answer: at the time of writing, GeForce
-//! RTX 50 cards only.
+//! Native Windows, GeForce RTX only. Every copy of nvngx_dlssnr.dll on
+//! NGX's search path must be Authenticode-signed by NVIDIA Corporation.
+//! Prefer the signed model when NGX reports support. The separate openNR
+//! backend accepts only the pinned build in dlss-nr-compat, outside NGX's
+//! folders (larpcity/larp#3157, @Git-Uzair, @morphberry, @clshortfuse).
 //!
 //! It runs at the title's present ([`present`], from `Host::present`), on
 //! the picture the title hands to the display, before frame generation
@@ -59,7 +54,6 @@ mod timing;
 
 use crate::resource::HostTexture;
 use std::any::Any;
-use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -71,7 +65,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-use crate::dlss::{Map, Ngx, Params, succeeded};
+use crate::dlss::{Map, succeeded};
 use crate::host::{Host, transition};
 
 /// `NVSDK_NGX_Feature_Reserved18` (`nvsdk_ngx_defs.h`): neural rendering.
@@ -94,7 +88,7 @@ const MAX_RATIO: f32 = 2.0;
 const GIVE_UP_AFTER: u32 = 8;
 
 // Only settings.ini drives these choices. No shader preparation inputs,
-// polling, additional runtime search path or environment overrides.
+// polling, global search path changes or environment overrides.
 // Zero is off, one is waiting for the runtime check. Values above one
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
@@ -238,6 +232,20 @@ impl Tuning {
     }
 }
 
+fn feature_creation_error(result: u32) -> String {
+    format!("NR {result:#x}. Check driver and Get Runtimes")
+}
+
+fn failure_status(why: &str) -> String {
+    // One 74-column F10 row. Long driver errors remain in the local log.
+    let message = format!("{why}. Restart to retry.");
+    if message.chars().count() <= 74 {
+        message
+    } else {
+        "Unavailable. See local log for details. Restart to retry.".into()
+    }
+}
+
 /// The latest frame determines status. A cumulative count cannot establish
 /// that a new resolution or a resumed scene actually evaluated.
 pub fn status() -> String {
@@ -245,12 +253,10 @@ pub fn status() -> String {
         return String::new();
     }
     if let Some(why) = GIVEN_UP.get() {
-        // One 74-column status row. Long driver errors remain in the local log.
-        return if why.chars().count() <= 55 {
-            format!("{why}. Restart to retry.")
-        } else {
-            "Unavailable. See local log for details. Restart to retry.".into()
-        };
+        return failure_status(why);
+    }
+    if !crate::dlss::on() {
+        return "Enable DLSS, FSR or XeSS upscaling to use Neural Rendering.".into();
     }
     let applied = f32::from_bits(ACTIVE_SCALE.load(Relaxed));
     if applied == 0.0 {
@@ -268,13 +274,17 @@ fn scale_name(scale: f32) -> String {
     format!("{:.0}% resolution", scale.min(1.0) * 100.0)
 }
 
-/// Ends neural rendering for the run, saying why once.
-fn give_up(why: String) {
-    // Keep the saved preference visible without requesting more inputs.
+/// Keep the saved preference, but require fresh guides when upscaling resumes.
+fn suspend() {
     let _ = EPOCH.fetch_update(Relaxed, Relaxed, |current| {
         (current > PENDING).then_some(PENDING)
     });
     ACTIVE_SCALE.store(0, Relaxed);
+}
+
+/// Ends neural rendering for the run, saying why once.
+fn give_up(why: String) {
+    suspend();
     if GIVEN_UP.set(why.clone()).is_ok() {
         tracing::warn!("DLSS neural rendering: off for the rest of the run: {why}");
     }
@@ -407,39 +417,12 @@ fn guide_region(used: [u32; 2], texture: [u32; 2]) -> [u32; 2] {
 
 /// The NGX feature and the map it is made and evaluated with.
 struct Feature {
-    handle: usize,
-    params: usize,
+    inner: Arc<runtime::Feature>,
     /// Our fence's value behind the list that made it: evaluated only on
     /// lists that run after that one has finished.
     made_at: u64,
     /// Nothing was evaluated with it yet: the model's history starts anew.
     fresh: bool,
-}
-
-// SAFETY: a handle and a map of NGX's, used under `crate::dlss::lock`.
-unsafe impl Send for Feature {}
-
-impl Drop for Feature {
-    fn drop(&mut self) {
-        let Some(ngx) = crate::dlss::ngx() else {
-            return;
-        };
-        let _held = crate::dlss::lock();
-        // SAFETY: a handle and a map from the core; no list that names
-        // them is still to run (dropped only behind our fence).
-        unsafe {
-            if self.handle != 0 {
-                let result = (ngx.release)(self.handle as *mut c_void);
-                if !succeeded(result) {
-                    tracing::warn!(
-                        result = format_args!("{result:#x}"),
-                        "DLSS neural rendering: the feature could not be released"
-                    );
-                }
-            }
-            (ngx.destroy)(self.params as *mut Params);
-        }
-    }
 }
 
 /// Our three textures: the proxy the model is shown and what it gives,
@@ -729,6 +712,7 @@ struct State {
     /// Our passes, made at the first frame.
     pass: Option<Pass>,
     textures: Option<Textures>,
+    session: Option<Arc<runtime::Backend>>,
     feature: Option<Feature>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn Any + Send>)>,
@@ -748,6 +732,16 @@ unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+fn reap_completed<T>(finished: u64, retiring: &mut Vec<(u64, T)>) -> Option<u64> {
+    // D3D12 reports device removal as UINT64_MAX. No work can be inferred
+    // complete, including timestamp readbacks and command allocator reuse.
+    if finished == u64::MAX {
+        return None;
+    }
+    retiring.retain(|(value, _)| *value > finished);
+    Some(finished)
+}
+
 impl State {
     fn new(host: &Host) -> Option<State> {
         // SAFETY: plain object creation.
@@ -763,6 +757,7 @@ impl State {
             made_for: None,
             pass: None,
             textures: None,
+            session: None,
             feature: None,
             retiring: Vec::new(),
             last_serial: 0,
@@ -778,10 +773,14 @@ impl State {
     fn reap(&mut self) -> u64 {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        let Some(finished) = reap_completed(finished, &mut self.retiring) else {
+            crate::host::fail(format_args!(
+                "DLSS neural rendering: device removed while checking the submission fence"
+            ));
+        };
         if let Some(timer) = &mut self.timer {
             timer.reap(finished);
         }
-        self.retiring.retain(|(value, _)| *value > finished);
         finished
     }
 
@@ -922,25 +921,14 @@ fn texture(
 
 /// A map of the core's for the feature, with what the model reads when the
 /// feature is made: its size, its tuning, and no interface or mask inputs.
-fn creation_map(ngx: &Ngx, [width, height]: [u32; 2], tuning: &Tuning) -> Result<Map, String> {
-    let _held = crate::dlss::lock();
-    let mut params = std::ptr::null_mut();
-    // SAFETY: the export; it writes the map's pointer, which is the caller's to destroy.
-    let result = unsafe { (ngx.capability)(&mut params) };
-    if !succeeded(result) || params.is_null() {
-        return Err(format!("NGX gave no parameter map ({result:#x})"));
-    }
-    let map = Map {
-        params,
-        layout: ngx.layout,
-    };
+fn configure_creation(map: &Map, [width, height]: [u32; 2], tuning: &Tuning) {
     map.set_u32(c"DLSSNR.Enabled", 1);
     map.set_u32(c"DLSSNR.Width", width);
     map.set_u32(c"DLSSNR.Height", height);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"DLSSNR.Hint.Render.Preset", tuning.preset);
-    tuning.set(&map);
+    tuning.set(map);
     map.set_u32(c"DLSSNR.UICorrection", 1);
     for name in [
         c"DLSSNR.ControlMask",
@@ -966,7 +954,6 @@ fn creation_map(ngx: &Ngx, [width, height]: [u32; 2], tuning: &Tuning) -> Result
     ] {
         map.set_u32(name, 0);
     }
-    Ok(map)
 }
 
 /// What one evaluation is given.
@@ -1064,7 +1051,10 @@ pub(crate) fn present(
     size: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Option<Arc<HostTexture>> {
-    if !asked() || GIVEN_UP.get().is_some() {
+    if !asked() || GIVEN_UP.get().is_some() || !crate::dlss::on() {
+        if epoch() != 0 {
+            suspend();
+        }
         if NEEDS_CLEANUP.load(Relaxed) {
             let mut state = held(&STATE);
             release(&mut state);
@@ -1127,9 +1117,6 @@ fn evaluate(
     guard: &mut Option<State>,
     enhanced: &mut Option<Arc<HostTexture>>,
 ) {
-    let Some(ngx) = crate::dlss::ngx() else {
-        return;
-    };
     let current = epoch();
     if current == 0 {
         return;
@@ -1226,41 +1213,35 @@ fn evaluate(
     if s.feature.is_none() {
         // Made on a list of its own: it is evaluated only once that list
         // has run, so this frame is shown as it is.
-        let map = match creation_map(ngx, work, &tuning) {
-            Ok(map) => map,
-            Err(why) => return give_up(why),
+        if s.session.is_none() {
+            match runtime::Backend::open(host) {
+                Ok(session) => s.session = Some(Arc::new(session)),
+                Err(why) => return give_up(why),
+            }
+        }
+        let mut inner = match runtime::Feature::prepare(s.session.as_ref().unwrap(), |map| {
+            configure_creation(map, work, &tuning)
+        }) {
+            Ok(feature) => feature,
+            Err(why) => return give_up(why.into()),
         };
         host.log_video_memory("right before the DLSS neural rendering feature is made");
-        let mut handle = std::ptr::null_mut();
         let mut result = 0;
-        let ran = s.run(host, |list| {
-            let _held = crate::dlss::lock();
-            // SAFETY: an open list of ours, a map of the core's and its out pointer.
-            result = unsafe {
-                (ngx.create)(
-                    list.as_raw(),
-                    NGX_FEATURE_NEURAL_RENDERING,
-                    map.params,
-                    &mut handle,
-                )
-            };
-        });
+        let ran = s.run(host, |list| result = inner.create(list));
         host.log_video_memory("right after the DLSS neural rendering feature is made");
         // (Dropped behind the list that may name it: the map and, if one
         // was made, the feature.)
         let feature = Feature {
-            handle: handle as usize,
-            params: map.params as usize,
+            inner: Arc::new(inner),
             made_at: s.sent,
             fresh: true,
         };
-        if !ran || !succeeded(result) || handle.is_null() {
+        if !ran || !succeeded(result) || !feature.inner.created() {
             s.retire(Box::new(feature));
-            return give_up(if ran {
-                format!(
-                    "NGX did not make the feature ({result:#x}): the driver or the card does not offer DLSS 5 neural \
-                     rendering to this program (GeForce RTX 50 and a current driver are needed)"
-                )
+            return give_up(if result == runtime::OUT_OF_DATE {
+                runtime::UPDATE.into()
+            } else if ran {
+                feature_creation_error(result)
             } else {
                 "the list that makes the feature did not run".to_owned()
             });
@@ -1302,13 +1283,7 @@ fn evaluate(
     let Some(pass) = s.pass.clone() else {
         return;
     };
-    let (handle, map) = (
-        feature.handle as *const c_void,
-        Map {
-            params: feature.params as *mut Params,
-            layout: ngx.layout,
-        },
-    );
+    let inner = feature.inner.clone();
     let frame = Frame {
         textures: &textures,
         inputs: &inputs,
@@ -1367,14 +1342,7 @@ fn evaluate(
         if let Some(t) = sample {
             t.mark(list, 1);
         }
-        let evaluated = {
-            let _held = crate::dlss::lock();
-            set_evaluation(&map, &frame, &tuning);
-            // SAFETY: an open list of ours, the feature and its map; the
-            // resources the map names are live and at rest, and kept until
-            // the list has run.
-            unsafe { (ngx.evaluate)(list.as_raw(), handle, map.params, std::ptr::null()) }
-        };
+        let evaluated = inner.evaluate(list, |map| set_evaluation(map, &frame, &tuning));
         if let Some(t) = sample {
             t.mark(list, 2);
         }
@@ -1451,7 +1419,9 @@ fn evaluate(
                     "DLSS neural rendering: NGX refused an evaluation; the frame is shown as it is"
                 );
             }
-            if s.failures >= GIVE_UP_AFTER {
+            if refused == Some(runtime::OUT_OF_DATE) {
+                give_up(runtime::UPDATE.into());
+            } else if s.failures >= GIVE_UP_AFTER {
                 give_up(match refused {
                     Some(code) => {
                         format!("NGX refused {GIVE_UP_AFTER} evaluations in a row (last {code:#x})")
@@ -1493,6 +1463,20 @@ mod tests {
         assert!(!fresh_dispatch(0, 1));
         assert!(!fresh_dispatch(7, 7));
         assert!(fresh_dispatch(8, 7));
+    }
+
+    #[test]
+    fn removed_device_never_retires_work_or_returns_a_reusable_fence() {
+        let mut retiring = vec![(1, "feature"), (2, "textures")];
+        assert_eq!(reap_completed(u64::MAX, &mut retiring), None);
+        assert_eq!(retiring, [(1, "feature"), (2, "textures")]);
+        assert_eq!(reap_completed(1, &mut retiring), Some(1));
+        assert_eq!(retiring, [(2, "textures")]);
+        assert_eq!(
+            reap_completed(u64::MAX - 1, &mut retiring),
+            Some(u64::MAX - 1)
+        );
+        assert!(retiring.is_empty());
     }
 
     #[test]
@@ -1614,6 +1598,17 @@ mod tests {
     }
 
     #[test]
+    fn feature_rejection_keeps_the_code_and_guidance_in_one_f10_row() {
+        let message = failure_status(&feature_creation_error(0xbad00001));
+        assert_eq!(
+            message,
+            "NR 0xbad00001. Check driver and Get Runtimes. Restart to retry."
+        );
+        assert!(message.chars().count() <= 74);
+        assert!(failure_status(&"x".repeat(56)).contains("local log"));
+    }
+
+    #[test]
     fn the_status_names_the_model_resolution() {
         assert_eq!(scale_name(1.0), "100% resolution");
         assert_eq!(scale_name(0.75), "75% resolution");
@@ -1657,6 +1652,12 @@ mod tests {
         ask(Some(true));
         assert!(asked());
         assert_eq!(epoch(), 0, "no probe has passed");
+        EPOCH.store(PENDING + 1, Relaxed);
+        ACTIVE_SCALE.store(0.75_f32.to_bits(), Relaxed);
+        suspend();
+        assert!(asked(), "disabling the upscaler preserves the preference");
+        assert_eq!(epoch(), 0, "stale guides cannot be reused");
+        assert_eq!(ACTIVE_SCALE.load(Relaxed), 0);
         ask(None);
         assert!(!asked());
         assert_eq!(epoch(), 0);

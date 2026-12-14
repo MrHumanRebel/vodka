@@ -9,6 +9,13 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
         ("sdl", "", "archive", "SDL3.dll sdl3-license.txt"),
         ("dlss", "dlss", "files", "nvngx_dlss.dll"),
         ("dlss-rr", "dlss", "files", "nvngx_dlssd.dll"),
+        ("dlss-nr", "dlss", "pinned", "nvngx_dlssnr.dll"),
+        (
+            "dlss-nr-compat",
+            "dlss-nr-compat",
+            "pinned",
+            "nvngx_dlssnr.dll",
+        ),
         (
             "dlss-int8",
             "dlss-int8",
@@ -75,6 +82,76 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
     for id in ["", "all", "SDL", "sdl ", "../sdl", "unknown"] {
         assert!(lookup(id).is_err(), "{id}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn nr_packages_are_explicit_only_and_pin_distinct_members() {
+    let signed = lookup("dlss-nr").unwrap();
+    let compat = lookup("dlss-nr-compat").unwrap();
+    assert_eq!(
+        signed.members[0].in_archive,
+        "OptiScaler/streamline/nvngx_dlssnr.dll"
+    );
+    assert_eq!(compat.members[0].in_archive, "nvngx_dlssnr.dll");
+    assert_ne!(signed.members[0].sha256, compat.members[0].sha256);
+    assert!(bulk_packages().any(|p| p.id == "dlss"));
+    for package in [signed, compat] {
+        assert!(!bulk_packages().any(|p| p.id == package.id));
+        assert_eq!(package.download_limit(), 745_405_590);
+        assert!(package.members[0].size_limit() >= 276_162_560);
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, _guard) = prepare_dir(temp.path(), package).unwrap();
+        assert!(fs::rename(&dir, temp.path().join("moved")).is_err());
+        let error = extract(std::io::Cursor::new(b"changed"), &dir, package)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let fixture = NamedTempFile::new_in(&dir).unwrap();
+        commit(&dir, vec![(&package.members[0], fixture)]).unwrap();
+    }
+    let int8 = lookup("dlss-int8").unwrap();
+    assert_eq!(int8.download_limit(), MAX_DOWNLOAD);
+    assert_eq!(int8.members[0].size_limit(), MAX_MEMBER);
+}
+
+#[cfg(windows)]
+#[test]
+fn nr_packages_reject_shared_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // Exercise directory identity without requiring symlink privileges.
+    let alias = Package {
+        id: "dlss-nr-compat",
+        title: "Fixture",
+        detail: "",
+        folder: "dlss/.",
+        source: NR_ARCHIVE,
+        members: lookup("dlss-nr-compat").unwrap().members,
+    };
+    fs::create_dir(root.join("dlss")).unwrap();
+    let error = prepare_dir(root, &alias).unwrap_err();
+    assert!(error.to_string().contains("separate runtime directories"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set VODKA_TEST_NR_ARCHIVE to the pinned standalone ZIP for an offline extraction check"]
+fn nr_archive_installs_only_the_selected_dll() {
+    let zip = std::env::var_os("VODKA_TEST_NR_ARCHIVE").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for id in ["dlss-nr", "dlss-nr-compat"] {
+        let package = lookup(id).unwrap();
+        let (dir, _guard) = prepare_dir(root, package).unwrap();
+        let staged = extract(File::open(&zip).unwrap(), &dir, package).unwrap();
+        commit(&dir, staged).unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert!(status(root, package).status == State::Verified);
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    assert!(status(root, lookup("dlss-nr").unwrap()).status == State::Verified);
 }
 
 #[test]

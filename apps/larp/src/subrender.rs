@@ -278,6 +278,26 @@ mod tests {
         assert_eq!(unsafe { (view as *const [u8; 32]).read() }, replacement);
         assert_ne!(shadow_view(row, (BUILT + 1) * 16, 0), view);
     }
+
+    #[test]
+    fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
+        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
+        assert_eq!(default_workers(8, 8), Some(6));
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 32), Some(8));
+        assert_eq!(default_workers(5, 16), None);
+
+        // Explicit LARP_SUBRENDER_WORKERS always overrides the default scaling.
+        assert_eq!(resolve_workers(Some("8"), 8, 12), Some(8));
+        assert_eq!(resolve_workers(Some("7"), 8, 12), Some(7));
+        assert_eq!(resolve_workers(Some("5"), 8, 16), None);
+        assert_eq!(resolve_workers(Some("4"), 8, 16), None);
+        assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
+        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
+        assert_eq!(resolve_workers(None, 8, 12), Some(6));
+    }
 }
 
 unsafe extern "C" {
@@ -740,11 +760,25 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+/// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
+///
+/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
+/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
+/// 6 physical cores with 8 recording threads alongside 6 deferred-list
+/// translators and trims added-slot thunk/setter-replay work from 3 threads
+/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
+/// switch remains unchanged unless the user explicitly asks for `5`.
+fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+}
+
+/// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
+fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
+    let Some(text) = asked else {
+        return default_workers(most, logical_frame_threads);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n <= BUILT => {
@@ -759,10 +793,20 @@ fn asked(most: usize) -> Option<usize> {
         }
         Ok(n) => Some(n),
         Err(_) => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {most}");
-            (most > BUILT).then_some(most)
+            let fallback = default_workers(most, logical_frame_threads);
+            let shown = fallback.unwrap_or(BUILT);
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}");
+            fallback
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
+/// effective title/frame processor pool.
+fn asked(most: usize) -> Option<usize> {
+    let logical = larp_hle::modules::placement::effective_frame_threads();
+    resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
 /// Gives the title in the image at `base` the recording threads

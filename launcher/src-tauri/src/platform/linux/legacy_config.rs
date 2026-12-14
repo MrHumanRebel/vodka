@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn tk(bytes: &[u8], mut config: Config) -> Result<Config> {
+fn parse_legacy_settings(bytes: &[u8], mut config: Config) -> Result<Config> {
     let json: serde_json::Value = serde_json::from_slice(bytes)?;
     let obj = json.as_object().context("Expected a settings object")?;
     let read = |key: &str| -> Result<Option<&str>> {
@@ -126,10 +126,10 @@ pub(crate) fn prior(base: &Path) -> Result<Option<Config>> {
         let mut c = if path.ends_with("launcher.json") {
             let mut defaults = initial(base);
             // Start with blank paths so populate can distinguish inherited
-            // values from explicit Tk paths, even when the paths coincide.
+            // values from explicit saved paths, even when the paths coincide.
             defaults.paths = Default::default();
             defaults.linux.game_file.clear();
-            tk(&bytes, defaults)?
+            parse_legacy_settings(&bytes, defaults)?
         } else {
             let c: Config = serde_json::from_slice(&bytes)?;
             c.validate()?;
@@ -172,7 +172,12 @@ mod tests {
     use super::*;
     #[test]
     fn schema_and_exact_scale() {
-        let c=tk(br#"{"upscaler_scale":"Quality","frame_generation":"Inherit","runner":"Wine","console":"Series X","mode":"Balanced","fsr":"~/custom","future":true}"#,Config::default()).unwrap();
+        let c = parse_legacy_settings(
+            br#"{"upscaler_scale":"Quality","frame_generation":"Inherit","runner":"Wine",
+                "console":"Series X","mode":"Balanced","fsr":"~/custom","future":true}"#,
+            Config::default(),
+        )
+        .unwrap();
         assert_eq!(c.linux.runner, Runner::Wine);
         assert_eq!(c.launch.console, "series-x");
         assert_eq!(c.launch.prepare_mode, "balanced");
@@ -188,7 +193,7 @@ mod tests {
             "null",
             "[",
         ] {
-            assert!(tk(bad.as_bytes(), Config::default()).is_err());
+            assert!(parse_legacy_settings(bad.as_bytes(), Config::default()).is_err());
         }
     }
 }

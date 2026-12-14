@@ -18,13 +18,27 @@ enum Caller {
 impl Caller {
     // Only the worker may wait behind storage. It takes no other locks
     // into this wait, and never skips a whole frame on a busy wakeup.
-    fn acquire(
+    fn acquire_read(
         self,
-        lock: &Mutex<Option<Mips>>,
-    ) -> Option<std::sync::MutexGuard<'_, Option<Mips>>> {
+        lock: &RwLock<Option<Mips>>,
+    ) -> Option<std::sync::RwLockReadGuard<'_, Option<Mips>>> {
         match self {
-            Self::Worker => Some(lock.lock().unwrap_or_else(|e| e.into_inner())),
-            Self::Submission => match lock.try_lock() {
+            Self::Worker => Some(lock.read().unwrap_or_else(|e| e.into_inner())),
+            Self::Submission => match lock.try_read() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            },
+        }
+    }
+
+    fn acquire_write(
+        self,
+        lock: &RwLock<Option<Mips>>,
+    ) -> Option<std::sync::RwLockWriteGuard<'_, Option<Mips>>> {
+        match self {
+            Self::Worker => Some(lock.write().unwrap_or_else(|e| e.into_inner())),
+            Self::Submission => match lock.try_write() {
                 Ok(g) => Some(g),
                 Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => None,
@@ -35,7 +49,9 @@ impl Caller {
 
 /// At most one pending wake and one batch of unsubmitted destinations.
 /// A slow worker samples the current frame, never a backlog of old budgets.
-/// Worker placement is opt-in until it also improves slow frames.
+/// Worker placement is the default so D3D12MA/CreatePlacedResource work never
+/// blocks the frame submission thread; `LARP_COMPACT_TEXTURES=sync` restores
+/// inline submission-thread placement with a tight per-frame time budget.
 pub(super) fn submit(frame: u64) {
     static WORKER: OnceLock<Option<Ahead<()>>> = OnceLock::new();
     if LAST_REQUEST.load(Relaxed) == frame {
@@ -53,18 +69,36 @@ pub(super) fn submit(frame: u64) {
     }
     if mode == CompactionMode::Worker {
         let worker = WORKER.get_or_init(|| {
-            Ahead::start("larp-mip-compaction", 1, |()| {
-                let Some(mut guard) = Caller::Worker.acquire(&MIPS) else {
-                    return;
-                };
+            let lowered = std::sync::Once::new();
+            Ahead::start("larp-mip-compaction", 1, move |()| {
+                lowered.call_once(|| {
+                    // SAFETY: lowers only this background compaction worker's
+                    // priority so relocation never preempts title or list threads.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                });
                 let frame = crate::frame::current();
-                if LAST_TRIM.swap(frame, Relaxed) == frame {
+                if LAST_TRIM.load(Relaxed) == frame {
                     return;
                 }
-                if let Some(m) = guard.as_mut() {
-                    m.store.trim();
+                if KEPT_BYTES.load(Relaxed) != 0 {
+                    let Some(mut guard) = Caller::Worker.acquire_write(&MIPS) else {
+                        return;
+                    };
+                    if LAST_TRIM.swap(frame, Relaxed) == frame {
+                        return;
+                    }
+                    if let Some(m) = guard.as_mut() {
+                        m.store.trim();
+                        sync_kept_bytes(m);
+                    }
+                } else if LAST_TRIM.swap(frame, Relaxed) == frame {
+                    return;
                 }
-                drop(guard);
                 prepare(Caller::Worker);
             })
         });
@@ -110,7 +144,8 @@ fn prepare(caller: Caller) {
     // calls. A racing submit can leave the next pass to the active caller.
     static HISTORY: OnceLock<Mutex<Refusals>> = OnceLock::new();
     let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
-    let placed = history.place(order, &sparse, crate::frame::current(), |source| {
+    let limits = Limits::for_pass(caller, sparse.pressure);
+    let placed = history.place_limited(order, &sparse, crate::frame::current(), limits, |source| {
         let Some(old) = source.made() else {
             return Ok(Attempt::Skip);
         };
@@ -184,14 +219,32 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
-fn candidates(lock: &Mutex<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    let mut guard = caller.acquire(lock)?;
-    let m = guard.as_mut()?;
+fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
-    let dropped = m
-        .store
-        .drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
-    COMPACTED[2].fetch_add(dropped, Relaxed);
+    let mut guard = caller.acquire_read(lock)?;
+    let has_sparse_kept = guard.as_ref().is_some_and(|m| {
+        !m.store.kept.is_empty()
+            && m.store
+                .kept
+                .values()
+                .any(|name| m.store.by_name.get(name).is_some_and(|s| rank(s.hosted.heap()).is_some()))
+    });
+    if has_sparse_kept {
+        drop(guard);
+        let mut write = caller.acquire_write(lock)?;
+        if let Some(m) = write.as_mut() {
+            let dropped = m
+                .store
+                .drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
+            COMPACTED[2].fetch_add(dropped, Relaxed);
+            if std::ptr::eq(lock, &MIPS) {
+                sync_kept_bytes(m);
+            }
+        }
+        drop(write);
+        guard = caller.acquire_read(lock)?;
+    }
+    let m = guard.as_ref()?;
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked = HashSet::new();
     for (index, slot) in m.slots.iter().enumerate() {
@@ -272,12 +325,71 @@ struct Refusals {
     resume_after: Vec<Option<(u64, usize)>>,
 }
 
+/// Per-pass compaction work slice. When VRAM is healthy (`!over_target` and
+/// `level == 0`), keep slices smaller so `Host::mips_send` does not absorb a
+/// 48-texture / 32 MiB copy & descriptor-remake burst in a single frame.
+/// Synchronous submission-thread passes also carry a tight wall-clock deadline.
+const COMPACT_SYNC_CALM_US: u64 = 1_000;
+const COMPACT_SYNC_PRESSURE_US: u64 = 3_000;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    max_textures: usize,
+    max_bytes: u64,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Limits {
+    #[cfg(test)]
+    const fn full() -> Self {
+        Self {
+            max_textures: COMPACT_MOST_TEXTURES,
+            max_bytes: COMPACT_MOST_BYTES,
+            deadline: None,
+        }
+    }
+
+    fn for_pass(caller: Caller, pressure: Pressure) -> Self {
+        let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
+        let (max_textures, max_bytes) = if under_pressure {
+            (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
+        } else {
+            (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES)
+        };
+        let deadline = matches!(caller, Caller::Submission).then(|| {
+            let budget_us = if under_pressure {
+                COMPACT_SYNC_PRESSURE_US
+            } else {
+                COMPACT_SYNC_CALM_US
+            };
+            std::time::Instant::now() + std::time::Duration::from_micros(budget_us)
+        });
+        Self {
+            max_textures,
+            max_bytes,
+            deadline,
+        }
+    }
+}
+
 impl Refusals {
+    #[cfg(test)]
     fn place(
+        &mut self,
+        order: Vec<Group>,
+        sparse: &SparseHeaps,
+        frame: u64,
+        relocate: impl FnMut(&Hosted) -> Result<Attempt, Refusal>,
+    ) -> Vec<Placement> {
+        self.place_limited(order, sparse, frame, Limits::full(), relocate)
+    }
+
+    fn place_limited(
         &mut self,
         mut order: Vec<Group>,
         sparse: &SparseHeaps,
         frame: u64,
+        limits: Limits,
         mut relocate: impl FnMut(&Hosted) -> Result<Attempt, Refusal>,
     ) -> Vec<Placement> {
         if self.pressure != sparse.pressure {
@@ -299,7 +411,8 @@ impl Refusals {
             order.rotate_left(i + 1);
         }
         let mut failures = 0;
-        place(order, |group| {
+        let mut last_refused = None;
+        let placed = place_limited(order, limits, |group| {
             let key = identity(group);
             let revision = sparse.revisions[group.rank];
             if self.seen.get(&key).is_some_and(|&(old, _)| old == revision) {
@@ -309,6 +422,7 @@ impl Refusals {
                 Ok(attempt) => attempt,
                 Err(reason) => {
                     failures += 1;
+                    last_refused = Some(key);
                     if failures == COMPACT_MOST_REFUSED {
                         *cursor = Some(key);
                     }
@@ -319,24 +433,47 @@ impl Refusals {
                     Attempt::Refused
                 }
             }
-        })
+        });
+        if let Some(key) = last_refused
+            && limits.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            *cursor = Some(key);
+        }
+        placed
     }
 }
 
-fn place(order: Vec<Group>, mut relocate: impl FnMut(&Group) -> Attempt) -> Vec<Placement> {
+#[cfg(test)]
+fn place(order: Vec<Group>, relocate: impl FnMut(&Group) -> Attempt) -> Vec<Placement> {
+    place_limited(order, Limits::full(), relocate)
+}
+
+fn place_limited(
+    order: Vec<Group>,
+    limits: Limits,
+    mut relocate: impl FnMut(&Group) -> Attempt,
+) -> Vec<Placement> {
     let mut placed = Vec::new();
     let (mut total, mut refused) = (0, 0);
+    let mut attempted = false;
     for source in order {
-        if placed.len() >= COMPACT_MOST_TEXTURES
-            || total >= COMPACT_MOST_BYTES
+        if placed.len() >= limits.max_textures
+            || total >= limits.max_bytes
             || refused >= COMPACT_MOST_REFUSED
         {
             break;
         }
-        let remaining = COMPACT_MOST_BYTES - total;
+        if attempted
+            && limits.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            break;
+        }
+        let remaining = limits.max_bytes - total;
         if source.hosted.bytes().is_some_and(|bytes| bytes > remaining) {
             continue;
         }
+        // A failed driver call can consume the entire synchronous slice.
+        attempted = true;
         match relocate(&source) {
             Attempt::Skip => continue,
             Attempt::Refused => refused += 1,
@@ -375,7 +512,7 @@ fn still_movable(m: &mut Mips, g: &Group) -> bool {
 /// If a storage worker is publishing, leave the batch for the next split.
 /// Never wait for placement or a title read. Drop stale destinations after
 /// releasing both locks so their retirement cannot delay a storage worker.
-fn publish_ready(ready: &Mutex<Vec<Placement>>, lock: &Mutex<Option<Mips>>) -> bool {
+fn publish_ready(ready: &Mutex<Vec<Placement>>, lock: &RwLock<Option<Mips>>) -> bool {
     #[cfg(feature = "replay")]
     let timed = timing();
     let Ok(mut batch) = ready.try_lock() else {
@@ -384,7 +521,7 @@ fn publish_ready(ready: &Mutex<Vec<Placement>>, lock: &Mutex<Option<Mips>>) -> b
     if batch.is_empty() {
         return true;
     }
-    let Ok(mut guard) = lock.try_lock() else {
+    let Ok(mut guard) = lock.try_write() else {
         return false;
     };
     let placed = std::mem::take(&mut *batch);
@@ -400,6 +537,9 @@ fn publish_ready(ready: &Mutex<Vec<Placement>>, lock: &Mutex<Option<Mips>>) -> b
                 moved += 1;
                 bytes += p.bytes;
             }
+        }
+        if std::ptr::eq(lock, &MIPS) {
+            sync_kept_bytes(m);
         }
     }
     drop(guard);
@@ -474,6 +614,19 @@ mod refusal_tests {
             name: None,
             handles: Vec::new(),
         }).collect()
+    }
+
+    #[test]
+    fn expired_deadline_stops_after_one_failed_relocation() {
+        let sources = [1, 2, 3, 4].map(Hosted::for_compaction_test);
+        let limits = Limits { deadline: Some(std::time::Instant::now()), ..Limits::full() };
+        let mut attempts = 0;
+        let placed = place_limited(groups(&sources), limits, |_| {
+            attempts += 1;
+            Attempt::Refused
+        });
+        assert!(placed.is_empty());
+        assert_eq!(attempts, 1);
     }
 
     #[test]

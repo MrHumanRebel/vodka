@@ -59,11 +59,11 @@ fn fixture(aliases: usize, loaded: bool) -> (Mips, Arc<Hosted>, Vec<u64>) {
 }
 
 fn plan(m: Mips) -> (Mips, Placement) {
-    let lock = Mutex::new(Some(m));
+    let lock = RwLock::new(Some(m));
     let order = candidates(&lock, &[7], Caller::Worker).unwrap();
     let mut batch = place(order, |_| {
         assert!(
-            lock.try_lock().is_ok(),
+            lock.try_write().is_ok(),
             "placement must not hold the handles lock"
         );
         Attempt::Placed(Hosted::for_compaction_test(9), 3, 65_536)
@@ -147,7 +147,7 @@ fn loaded_handle_rejects_transient_objects_unfinished_uploads_and_old_readback_s
 #[test]
 fn blocked_driver_does_not_hold_handles_and_split_drain_can_retry_a_busy_batch() {
     let (m, old, handles) = fixture(1, true);
-    let lock = Mutex::new(Some(m));
+    let lock = RwLock::new(Some(m));
     let ready = Mutex::new(Vec::new());
     let (started, wait) = mpsc::channel();
     let (resume, blocked) = mpsc::channel();
@@ -165,7 +165,7 @@ fn blocked_driver_does_not_hold_handles_and_split_drain_can_retry_a_busy_batch()
         });
         wait.recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        let guard = lock.try_lock();
+        let guard = lock.try_write();
         resume.send(()).unwrap();
         let mut guard = guard.expect("storage worker must be able to change the source");
         record(guard.as_mut().unwrap(), handles[0])
@@ -190,8 +190,8 @@ fn blocked_driver_does_not_hold_handles_and_split_drain_can_retry_a_busy_batch()
 #[test]
 fn worker_completes_its_scan_after_contention_while_submission_skips_it() {
     let (m, _, _) = fixture(1, true);
-    let lock = Mutex::new(Some(m));
-    let guard = lock.lock().unwrap();
+    let lock = RwLock::new(Some(m));
+    let guard = lock.write().unwrap();
     std::thread::scope(|s| {
         let (signal, started) = mpsc::channel();
         let lock = &lock;
@@ -206,6 +206,55 @@ fn worker_completes_its_scan_after_contention_while_submission_skips_it() {
         drop(guard);
         assert_eq!(scan.join().unwrap().len(), 1);
     });
+}
+
+#[test]
+fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurrent_readers() {
+    let (m, _, _) = fixture(1, true);
+    let lock = RwLock::new(Some(m));
+    // A concurrent reader (e.g. view_of or dstorage destination lookup) must
+    // not block candidates() when no kept textures need dropping.
+    let reader = lock.read().unwrap();
+    let order = candidates(&lock, &[7], Caller::Submission).expect("shared read scan");
+    assert_eq!(order.len(), 1);
+    drop(reader);
+
+    let calm = Limits::for_pass(Caller::Worker, Pressure::default());
+    assert_eq!(calm.max_textures, COMPACT_CALM_TEXTURES);
+    assert_eq!(calm.max_bytes, COMPACT_CALM_BYTES);
+    assert!(calm.deadline.is_none());
+
+    let pressure = Limits::for_pass(
+        Caller::Submission,
+        Pressure {
+            level: 1,
+            over_target: false,
+            at_budget: false,
+        },
+    );
+    assert_eq!(pressure.max_textures, COMPACT_MOST_TEXTURES);
+    assert_eq!(pressure.max_bytes, COMPACT_MOST_BYTES);
+    assert!(pressure.deadline.is_some());
+
+    // An already-expired deadline stops after at most one placement so a sync
+    // pass cannot stall the submission thread across dozens of relocations.
+    let many: Vec<Group> = (0..20)
+        .map(|_| Group {
+            rank: 0,
+            hosted: Hosted::for_compaction_test(7),
+            name: None,
+            handles: Vec::new(),
+        })
+        .collect();
+    let expired = Limits {
+        max_textures: COMPACT_MOST_TEXTURES,
+        max_bytes: COMPACT_MOST_BYTES,
+        deadline: Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
+    };
+    let placed = place_limited(many, expired, |_| {
+        Attempt::Placed(Hosted::for_compaction_test(9), 1, 4096)
+    });
+    assert_eq!(placed.len(), 1);
 }
 
 #[test]

@@ -545,7 +545,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: '',
   upscaler_mode: '',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
-  neural_rendering: 'Experimental DLSS 5 lighting and detail for RTX 50 cards. Needs an upscaler and NVIDIA\'s signed nvngx_dlssnr.dll in the dlss folder. Costs FPS.',
+  neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
   neural_rendering_scale: 'Lower values cost less FPS but keep less fine detail.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',

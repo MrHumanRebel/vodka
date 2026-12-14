@@ -24,11 +24,7 @@ REQUIRED = (
 )
 SHADER = re.compile(r"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")
 SHADOW = "191ecaed66eea3b1.compute.dxil"
-ENTRY = b"""#!/bin/sh
-set -eu
-launcher=$(realpath -- "$0")
-exec python3 -B "${launcher%/*}/linux/launcher.py" "$@"
-"""
+LAUNCHER = "vodka-launcher"
 
 
 def checked(path: Path, *, directory: bool = False) -> Path:
@@ -44,7 +40,6 @@ def checked(path: Path, *, directory: bool = False) -> Path:
     return path
 
 
-NATIVE = "vodka-launcher-native"
 BUILD = re.compile(rb"VODKA-BUILD-ID:([^;\x00]{1,96});")
 SOURCE = re.compile(rb"VODKA-SOURCE:([^;\x00]{1,128});")
 
@@ -84,8 +79,6 @@ def payload(root: Path) -> dict[str, Path]:
     files = {name: checked(root / name) for name in REQUIRED}
     for name in sorted(names):
         files[f"shader-replace/{name}"] = checked(shaders / name)
-    # This file is Linux-only. Keep the Windows updater payload unchanged.
-    files["linux/launcher.py"] = checked(Path(__file__).with_name("launcher.py"))
     return files
 
 
@@ -97,32 +90,28 @@ def write_archive(archive: tarfile.TarFile, files: dict[str, Path]) -> None:
         item.type = tarfile.DIRTYPE
         item.mode = 0o755
         archive.addfile(item)
-    for name in ["vodka-launcher", *files]:
+    for name, path in files.items():
         item = tarfile.TarInfo(f"vodka/{name}")
-        if name == "vodka-launcher" or name.endswith((".sh", ".py")):
-            script = ENTRY if name == "vodka-launcher" else files[name].read_bytes()
-            script = script.replace(b"\r\n", b"\n")
+        if name.endswith(".sh"):
+            script = path.read_bytes().replace(b"\r\n", b"\n")
             item.size = len(script)
             item.mode = 0o755
             archive.addfile(item, io.BytesIO(script))
         else:
-            with files[name].open("rb") as stream:
+            with path.open("rb") as stream:
                 item.size = os.fstat(stream.fileno()).st_size
-                item.mode = 0o755 if name == NATIVE else 0o644
+                item.mode = 0o755 if name == LAUNCHER else 0o644
                 archive.addfile(item, stream)
 
 
-def package(root: Path, output: Path, native: Path | None = None, sha256: str = "",
-            commit: str = "", version: str = "", build_id: str = "") -> None:
+def package(root: Path, output: Path, native: Path, sha256: str,
+            commit: str, version: str, build_id: str) -> None:
+    native_digest(checked(native).read_bytes(), sha256, commit, version, build_id)
     files = payload(root)
-    if native is not None:
-        native_digest(checked(native).read_bytes(), sha256, commit, version, build_id)
-        check_identity(files["vodka.exe"].read_bytes(), build_id)
-        if native.resolve() == output.resolve():
-            raise ValueError("Choose a separate output for the Linux archive")
-        files[NATIVE] = native
-    elif any((sha256, commit, version, build_id)):
-        raise ValueError("The native launcher artifact is required with release metadata")
+    check_identity(files["vodka.exe"].read_bytes(), build_id)
+    files[LAUNCHER] = native
+    if native.resolve() == output.resolve():
+        raise ValueError("Choose a separate output for the Linux archive")
     if root.resolve() in output.resolve().parents:
         raise ValueError("Choose an archive path outside the portable directory")
     staging = tempfile.NamedTemporaryFile(dir=output.parent, delete=False)
@@ -135,18 +124,17 @@ def package(root: Path, output: Path, native: Path | None = None, sha256: str = 
             fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
         ) as archive:
             write_archive(archive, files)
-        if native is not None:
-            # Verify the bytes that will ship, including a change during staging.
-            with tarfile.open(temp, mode="r:gz") as archive:
-                for name in ("vodka.exe", NATIVE):
-                    item = archive.getmember(f"vodka/{name}")
-                    if not item.isfile() or item.mode != (0o755 if name == NATIVE else 0o644):
-                        raise ValueError(f"Invalid archived mode for {name}")
-                    blob = archive.extractfile(item).read()
-                    if name == NATIVE:
-                        native_digest(blob, sha256, commit, version, build_id)
-                    else:
-                        check_identity(blob, build_id)
+        # Verify the bytes that will ship, including a change during staging.
+        with tarfile.open(temp, mode="r:gz") as archive:
+            for name in ("vodka.exe", LAUNCHER):
+                item = archive.getmember(f"vodka/{name}")
+                if not item.isfile() or item.mode != (0o755 if name == LAUNCHER else 0o644):
+                    raise ValueError(f"Invalid archived mode for {name}")
+                blob = archive.extractfile(item).read()
+                if name == LAUNCHER:
+                    native_digest(blob, sha256, commit, version, build_id)
+                else:
+                    check_identity(blob, build_id)
         temp.replace(output)
     finally:
         temp.unlink(missing_ok=True)
@@ -156,11 +144,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("portable", type=Path, help="extracted vodka-win64.zip directory")
     parser.add_argument("output", type=Path, help="destination .tar.gz file")
-    parser.add_argument("--native", type=Path, help="opt-in native launcher from the matching clean build")
-    parser.add_argument("--sha256", default="")
-    parser.add_argument("--commit", default="")
-    parser.add_argument("--version", default="")
-    parser.add_argument("--build-id", default="")
+    parser.add_argument("--native", type=Path, required=True, help="Tauri launcher from the matching Linux build")
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--build-id", required=True)
     args = parser.parse_args()
     try:
         package(args.portable, args.output, args.native, args.sha256, args.commit, args.version, args.build_id)

@@ -6,6 +6,14 @@ use super::*;
 // (larpcity/larp#1855), via @SergeAx in skuza-oss/vodka#470, GPL-3.0-or-later.
 // https://github.com/SergeAx/vodka/blob/f099b08011fc508d6c58969e36fb8616b28046ce/crates/larp-formats/src/bcpack.rs#L50-L62
 fn check_gdk_block(bc: u8, packed: &[u8; 72], expected: [u8; 8]) {
+    let fast = crate::bcpack::Tables::parse_with(BUILTIN, false).unwrap();
+    let mut out = [0x71; 8];
+    for cut in 0..packed.len() {
+        assert!(crate::bcpack::decode(bc, &packed[..cut], &mut out, &fast).is_err());
+        assert_eq!(out, [0x71; 8]);
+    }
+    crate::bcpack::decode(bc, packed, &mut out, &fast).unwrap();
+    assert_eq!(out, expected);
     let t = Tables::parse_with(BUILTIN, false).unwrap();
     let mut scalar = [0x11; 8];
     let mut dispatched = [0xee; 8];
@@ -543,6 +551,7 @@ fn verify_all_backends_lanes(
 #[test]
 fn simd_matches_scalar_all_bc_formats() {
     let t = Tables::builtin().unwrap();
+    let fast = crate::bcpack::Tables::builtin().unwrap();
     for &bc in &[1u8, 3, 4, 5, 6, 7] {
         let (block_sz, widths, per) = bc_params(bc);
         for &blocks in &[1usize, 2, 3, 7, 15, 16, 17, 64, 255, 256, 257, 1024] {
@@ -568,6 +577,9 @@ fn simd_matches_scalar_all_bc_formats() {
                     dst_simd, dst_ref,
                     "BC{bc} blocks={blocks} full decode mismatch"
                 );
+                let mut actual = vec![0xa5; dst_ref.len()];
+                crate::bcpack::decode(bc, &src, &mut actual, &fast).unwrap();
+                assert_eq!(actual, dst_ref, "BC{bc} blocks={blocks} fast vs scalar");
                 let mut replay = vec![0; expected.len()];
                 lanes_decode(&t, widths, per, blocks, &src, &mut replay).unwrap();
                 assert_eq!(replay, expected);
@@ -580,6 +592,9 @@ fn simd_matches_scalar_all_bc_formats() {
         decode_impl(bc, &src, &mut dst_ref, &t, false).unwrap();
         decode(bc, &src, &mut dst_simd, &t).unwrap();
         assert_eq!(dst_simd, dst_ref, "BC{bc} realistic full decode mismatch");
+        let mut actual = vec![0xa5; dst_ref.len()];
+        crate::bcpack::decode(bc, &src, &mut actual, &fast).unwrap();
+        assert_eq!(actual, dst_ref, "BC{bc} realistic fast vs scalar");
     }
 }
 

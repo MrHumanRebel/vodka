@@ -660,6 +660,15 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Effective logical processor count available to title and frame threads
+/// (the bound P-core / L3-domain pool when `LARP_CORES=fast` binds, else total
+/// logical processors).
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
 /// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
@@ -676,9 +685,7 @@ fn title_priority_max() -> Option<i32> {
                 return Some(v.clamp(-2, 15));
             }
         }
-        let logical = bound_to()
-            .map(|m| m.count_ones() as usize)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        let logical = effective_frame_threads();
         if logical <= 12 {
             tracing::info!(
                 max_priority = 1,

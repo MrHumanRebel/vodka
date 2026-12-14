@@ -45,12 +45,8 @@ jobs:
           shellcheck -x linux/*.sh linux/tests/*.sh
       - name: Test launcher and compiler setup without a game or network
         run: bash linux/tests/launcher.sh
-      - name: Install desktop test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-tk xvfb xauth
-      - name: Test Linux desktop controls and portable archives
-        run: xvfb-run -a /usr/bin/python3 -B -m unittest discover -v -s linux/tests
+      - name: Test Linux portable archives
+        run: python3 -B -m unittest discover -v -s linux/tests
       - name: Test paths, decoders and conversion cache on Linux
         run: cargo test --locked --lib -p larp-core -p larp-formats -p larp-pipeline -p larp-deflate -p larp-opus
 
@@ -87,7 +83,7 @@ jobs:
         run: |
           cargo check --locked
           cargo test --locked
-      - name: Build and smoke-test an opt-in candidate from this checkout
+      - name: Build and smoke-test the packaged Tauri launcher from this checkout
         run: |
           bash linux/build-native.sh
           native="$CARGO_TARGET_DIR/release/larp-launcher"

@@ -56,7 +56,6 @@ try {
     $linux = @('linux/setup.sh', 'linux/run.sh', 'linux/common.sh', 'linux/README.md')
     foreach ($file in $linux) { Set-FixtureFile $file 'fixture' }
     Set-FixtureFile 'linux/build.sh' 'source only'
-    Set-FixtureFile 'linux/launcher.py' 'print(1)'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\linux\package.py') -Destination (Join-Path $fixture 'linux\package.py')
     $rust = 'crates/larp-gpu/src/retired_shaders.rs'
     $list = 'const RETIRED: &[&str] = &['
@@ -67,12 +66,18 @@ try {
         Set-FixtureFile "shaders/replace/$shader.hlsl" 'fixture'
         Set-FixtureFile "target/shader-replace/$shader.dxil" ('0' * 32)
     }
+    $sidecars = foreach ($suffix in 'cbvs', 'srvs', 'tsrvs', 'tuavs') {
+        $name = "bbbbbbbbbbbbbbbb.compute.$suffix"
+        Set-FixtureFile "shaders/replace/$name" $suffix
+        Set-FixtureFile "target/shader-replace/$name" $suffix
+        "shader-replace/$name"
+    }
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
-    $native = Join-Path $target 'linux candidate'
+    $native = Join-Path $target 'linux launcher'
     $header = [byte[]]::new(64)
     $header[0] = 127
     [Text.Encoding]::ASCII.GetBytes('ELF').CopyTo($header, 1)
@@ -84,7 +89,7 @@ try {
     $stamp = $id + 'VODKA-SOURCE:' + ('a' * 40) + ':1.2.3;'
     $elf = [byte[]]($header + [Text.Encoding]::ASCII.GetBytes($stamp))
     [IO.File]::WriteAllBytes($native, $elf)
-    $candidate = @{ LinuxLauncher = $native; LinuxLauncherSha256 = (Get-FileHash -LiteralPath $native).Hash }
+    $linuxBuild = @{ LinuxLauncher = $native; LinuxLauncherSha256 = (Get-FileHash -LiteralPath $native).Hash }
     & git.exe init --quiet $fixture
     if ($LASTEXITCODE) { throw 'Fixture git init failed.' }
     # Ignore only the baseline files and outputs. New inputs must remain visible.
@@ -153,7 +158,7 @@ try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
-        $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName)
+        $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName) + $sidecars
         if (Compare-Object $expected $shaders) {
             throw "Unexpected packaged shaders: $shaders"
         }
@@ -172,18 +177,19 @@ try {
 
     foreach ($bad in @(
         @{},
+        @{ LinuxLauncher = "$native.missing"; LinuxLauncherSha256 = $linuxBuild.LinuxLauncherSha256 },
         @{ LinuxLauncher = $native; LinuxLauncherSha256 = '0' * 64 },
-        @{ LinuxLauncher = $native; LinuxLauncherSha256 = $candidate.LinuxLauncherSha256; BuildId = 'aaaaaaaaaaaa-20260101000001' }
+        @{ LinuxLauncher = $native; LinuxLauncherSha256 = $linuxBuild.LinuxLauncherSha256; BuildId = 'aaaaaaaaaaaa-20260101000001' }
     )) {
         try {
             & $packager -TargetDir $target -SkipBuild -SkipInstaller -WithLinux @bad
-            throw 'A broken candidate was packaged'
+            throw 'A broken launcher was packaged'
         } catch {
-            if ($_.Exception.Message -notmatch 'Pass -LinuxLauncher|SHA-256 mismatch|BuildId differs') { throw }
+            if ($_.Exception.Message -notmatch 'Pass -LinuxLauncher|Missing Linux Tauri launcher|SHA-256 mismatch|BuildId differs') { throw }
         }
-        if ([IO.File]::ReadAllText($linuxArchive) -ne 'old archive') { throw 'Failed candidate replaced the archive' }
+        if ([IO.File]::ReadAllText($linuxArchive) -ne 'old archive') { throw 'Failed build replaced the archive' }
     }
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller -WithLinux @candidate
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -WithLinux @linuxBuild
     $sums = @(Get-Content -LiteralPath (Join-Path $fixture 'dist\SHA256SUMS.txt'))
     $expectedSums = @(
         "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip"
@@ -193,8 +199,9 @@ try {
     $assets = @(& $mirror @mirrorArgs)
     if (Compare-Object @('vodka-win64.zip', $linuxName, 'SHA256SUMS.txt') $assets) { throw "Unexpected combined assets: $assets" }
     $entries = @(python -B -c "import sys, tarfile; print(*tarfile.open(sys.argv[1]).getnames(), sep='\n')" $linuxArchive)
-    if ($LASTEXITCODE -or 'vodka/vodka-launcher' -notin $entries -or "vodka/$odName" -notin $entries -or
-        'vodka/linux/launcher.py' -notin $entries -or 'vodka/vodka-launcher-native' -notin $entries -or 'vodka/vodka-launcher.exe' -in $entries) {
+    if ($LASTEXITCODE -or 'vodka/vodka-launcher' -notin $entries -or
+        @($entries -like '*launcher*').Count -ne 1 -or @($entries -like '*.py').Count -ne 0 -or
+        (Compare-Object @($expected | ForEach-Object { "vodka/$_" }) @($entries -like 'vodka/shader-replace/*.*'))) {
         throw "Incorrect Linux archive: $entries"
     }
     [IO.File]::Delete($linuxArchive)

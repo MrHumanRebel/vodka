@@ -20,7 +20,7 @@ Builds only portable packages and removes any previous installer from dist.
 Also package vodka-linux-x86_64.tar.gz for Wine or Proton using Python 3.10+ on PATH.
 Omitting this switch removes any previous Linux archive from dist.
 .PARAMETER LinuxLauncher
-Path to the native x86-64 candidate from a trusted Linux build of this commit.
+Path to the native x86-64 Tauri launcher from a trusted Linux build of this commit.
 .PARAMETER LinuxLauncherSha256
 SHA-256 supplied by that build, verified before and after packing.
 .PARAMETER BuildId
@@ -231,6 +231,9 @@ if ($WithLinux) {
     }
     if (-not $SkipBuild -and -not $BuildId) { throw 'Pass the matching Linux -BuildId.' }
     $LinuxLauncher = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LinuxLauncher)
+    if (-not (Test-Path -LiteralPath $LinuxLauncher -PathType Leaf)) {
+        throw "Missing Linux Tauri launcher '$LinuxLauncher'. Build it with bash linux/build-native.sh."
+    }
     $nativeFile = Get-Item -LiteralPath $LinuxLauncher -Force
     if ($nativeFile.PSIsContainer -or ($nativeFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Linux launcher must be a regular file.'
@@ -243,8 +246,8 @@ if ($WithLinux) {
     & $python.Source -B -c 'import sys; sys.exit(sys.version_info < (3, 10))'
     if ($LASTEXITCODE -ne 0) { throw 'Packaging with -WithLinux requires Python 3.10+ on PATH.' }
     $linuxPackager = Join-Path $repo 'linux\package.py'
-    foreach ($path in $linuxPackager, (Join-Path $repo 'linux\launcher.py')) {
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Linux packaging input '$path'." }
+    if (-not (Test-Path -LiteralPath $linuxPackager -PathType Leaf)) {
+        throw "Missing Linux packaging input '$linuxPackager'."
     }
 }
 

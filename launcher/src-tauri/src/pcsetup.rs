@@ -21,10 +21,150 @@ pub(crate) mod shaders;
 mod sources;
 pub(crate) use crate::platform::checks::*;
 pub(crate) use shaders::{
-    audit_shader_replace, check_shader_replace, release_shader_name, resolve_shader_replace_dir,
+    audit_shader_replace, release_shader_name, resolve_shader_replace_dir,
 };
 pub(crate) use sources::{SaveSource, find_saves};
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
+
+pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
+
+// The published v0.7.2 pack is unchanged in v0.7.3. Pin one digest over
+// the sorted release manifest (name, NUL, binary SHA-256), including the
+// guarded variant. Regenerate with bundled_shader_fingerprint when shipping
+// changed replacements. Launcher-only builds never read Cargo's DXC outputs.
+const SHADER_PACK_SHA256: &str = "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5";
+
+fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut pack = Sha256::new();
+    for &name in names {
+        let mut file = fs::File::open(dir.join(name)).with_context(|| format!("Missing {name}"))?;
+        let len = file.metadata()?.len();
+        anyhow::ensure!((1..=16 * 1024 * 1024).contains(&len), "Invalid size for {name}");
+        let mut digest = Sha256::new();
+        let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
+        anyhow::ensure!(read == len, "Incomplete read of {name}");
+        pack.update(name.as_bytes());
+        pack.update([0]);
+        pack.update(digest.finalize());
+    }
+    Ok(format!("{:x}", pack.finalize()))
+}
+
+fn bundled_fingerprint(dir: &Path) -> Result<String> {
+    let mut names = RELEASE_SHADERS.to_vec();
+    names.push(SHADOW_OD);
+    names.sort_unstable();
+    shader_fingerprint(dir, &names)
+}
+
+// The v0.7.1 updater copied the new DXIL but skipped these declarations.
+// Keep this migration limited to the files that updater could have missed.
+macro_rules! promoted_sidecars {
+    (@file $name:expr) => {
+        ($name, include_bytes!(concat!("../../../shaders/replace/", $name)))
+    };
+    ($($stem:literal),+ $(,)?) => {
+        &[$(
+            promoted_sidecars!(@file concat!($stem, ".cbvs")),
+            promoted_sidecars!(@file concat!($stem, ".srvs")),
+            promoted_sidecars!(@file concat!($stem, ".tsrvs")),
+            promoted_sidecars!(@file concat!($stem, ".tuavs")),
+        )+]
+    };
+}
+
+const PROMOTED_SIDECARS: &[(&str, &[u8])] = promoted_sidecars!(
+    "2dc364df5d3278b8.compute",
+    "34fb51b8a0312e82.compute",
+    "940c2635dc1312f4.compute",
+    "f0c91b4d2578f5bf.compute",
+);
+
+fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None; // Includes directory junctions.
+        }
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
+
+fn restore_promoted_sidecars(dir: &Path) {
+    use std::io::{ErrorKind, Write};
+
+    if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
+        return;
+    }
+    for &(name, bytes) in PROMOTED_SIDECARS {
+        let dest = dir.join(name);
+        if RELEASE_SHADERS.binary_search(&name).is_err()
+            || !fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            || !unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
+        {
+            continue;
+        }
+        // Publish complete bytes only, without replacing a concurrently created
+        // file or link. The normal audit below reports any remaining omissions.
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
+            && file.write_all(bytes).is_ok()
+        {
+            let _ = file.persist_noclobber(dest);
+        }
+    }
+}
+
+pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
+    let bundled = root.join("shader-replace");
+    if config.paths.shader_replace.as_os_str().is_empty() || config.paths.shader_replace == bundled {
+        restore_promoted_sidecars(&bundled);
+    }
+}
+
+// Keep the existing foreign-file cleanup separate. Damaged shipped files
+// need to be restored, never offered to the user as safe to delete.
+pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
+    if !config.paths.shader_replace.as_os_str().is_empty() {
+        return shaders::check_shader_replace(config, root);
+    }
+    let dir = root.join("shader-replace");
+    restore_promoted_sidecars(&dir);
+    let mut check = shaders::check_shader_replace(config, root);
+    if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").is_dir() {
+        return check;
+    }
+    if check.status != Status::Ok {
+        // Distinguish a missing pair from an orphaned declaration.
+        if let Some(name) = RELEASE_SHADERS.iter().find(|name| {
+            !name.ends_with(".dxil") && dir.join(name).is_file() && !dir.join(name).with_extension("dxil").is_file()
+        }) {
+            check.detail.push_str(&format!(" Orphaned sidecar {name}."));
+        }
+        return check;
+    }
+    let issue = match bundled_fingerprint(&dir) {
+        Ok(hash) if hash == SHADER_PACK_SHA256 => {
+            if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
+                RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
+            }) {
+                check.status = Status::Warn;
+                check.detail = format!("Retired shader file {retired} found. Restore shader-replace from the matching release.");
+            }
+            return check;
+        }
+        Ok(_) => "One or more files differ from the bundled shader pack.".to_owned(),
+        Err(error) => format!("Cannot verify the bundled shader pack ({error})."),
+    };
+    check.status = Status::Bad;
+    check.fix = None;
+    check.detail = format!("{issue} Restore the entire shader-replace folder from the matching release.");
+    check
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -427,6 +567,148 @@ mod tests {
 #[cfg(test)]
 mod shared_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the compiled shader pack built with the release DXC"]
+    fn legacy_updater_repairs_the_release_pack_but_cannot_mask_damaged_dxil() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace.clear();
+        let mut skipped = Vec::new();
+        for name in RELEASE_SHADERS.iter().copied().chain([SHADOW_OD]) {
+            if matches!(name.rsplit('.').next(), Some("dxil" | "views" | "interface")) {
+                fs::copy(source.join(name), dir.join(name)).unwrap();
+            } else {
+                skipped.push(name);
+            }
+        }
+        assert_eq!(skipped.len(), 16);
+        assert_eq!(shaders::check_shader_replace(&config, temp.path()).status, Status::Warn);
+        let check = check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Ok, "{}", check.detail);
+        assert_eq!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
+
+        for name in &skipped {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        let shader = dir.join("2dc364df5d3278b8.compute.dxil");
+        fs::write(&shader, b"tampered").unwrap();
+        let check = check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Bad);
+        assert!(check.detail.contains("differ") && check.fix.is_none());
+        assert_eq!(fs::read(shader).unwrap(), b"tampered");
+        assert_ne!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
+    }
+
+    #[test]
+    fn legacy_updater_repairs_only_missing_paired_bundled_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir(&dir).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace = dir.clone();
+        let shader = dir.join("2dc364df5d3278b8.compute.dxil");
+        let existing = shader.with_extension("cbvs");
+        fs::write(&shader, b"shader").unwrap();
+        fs::write(&existing, b"keep").unwrap();
+        check_shader_replace(&config, temp.path());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        config.paths.shader_replace.clear();
+        let check = check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep");
+        assert_eq!(fs::read(&shader).unwrap(), b"shader");
+        for ext in ["srvs", "tsrvs", "tuavs"] {
+            assert!(shader.with_extension(ext).is_file());
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires permission to create symbolic links")]
+    fn legacy_updater_never_follows_linked_pack_or_shader_paths() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let shader = "2dc364df5d3278b8.compute.dxil";
+        fs::write(other.join(shader), b"shader").unwrap();
+        symlink_dir(&other, &dir).unwrap();
+        restore_promoted_sidecars(&dir);
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+
+        let real = temp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        symlink_file(other.join(shader), real.join(shader)).unwrap();
+        restore_promoted_sidecars(&real);
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 1);
+        fs::remove_file(real.join(shader)).unwrap();
+        fs::write(real.join(shader), b"shader").unwrap();
+        let missing = other.join("missing");
+        let sidecar = real.join(shader).with_extension("cbvs");
+        symlink_file(&missing, &sidecar).unwrap();
+        restore_promoted_sidecars(&real);
+        assert_eq!(fs::read_link(sidecar).unwrap(), missing);
+        assert!(!missing.exists());
+        assert!(real.join(shader).with_extension("srvs").is_file());
+    }
+
+    #[test]
+    fn fingerprint_binds_names_and_bytes_and_requires_every_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let names = ["0123456789abcdef.compute.dxil", "0123456789abcdef.compute.srvs"];
+        fs::write(dir.join(names[0]), b"shader").unwrap();
+        assert!(shader_fingerprint(dir, &names).is_err());
+        fs::write(dir.join(names[1]), b"shift 7").unwrap();
+        let expected = shader_fingerprint(dir, &names).unwrap();
+        fs::write(dir.join(names[1]), b"shift 6").unwrap();
+        assert_ne!(shader_fingerprint(dir, &names).unwrap(), expected);
+        fs::write(dir.join(names[1]), b"shift 7").unwrap();
+        fs::write(dir.join(names[0]), b"SHADER").unwrap();
+        assert_ne!(shader_fingerprint(dir, &names).unwrap(), expected);
+        fs::write(dir.join(names[0]), b"").unwrap();
+        assert!(shader_fingerprint(dir, &names).is_err());
+    }
+
+    #[test]
+    fn bundled_integrity_errors_never_offer_cleanup_or_restrict_custom_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace.clear();
+        for name in RELEASE_SHADERS.iter().copied().chain([SHADOW_OD]) {
+            fs::write(dir.join(name), b"fixture").unwrap();
+        }
+        let check = check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Bad);
+        assert!(check.fix.is_none() && check.detail.contains("differ"));
+        fs::remove_file(dir.join(SHADOW_OD)).unwrap();
+        assert!(check_shader_replace(&config, temp.path()).detail.contains(SHADOW_OD));
+        fs::remove_file(dir.join("2dc364df5d3278b8.compute.dxil")).unwrap();
+        let check = check_shader_replace(&config, temp.path());
+        assert!(check.detail.contains("Orphaned") && check.fix.is_none());
+        config.paths.shader_replace = dir;
+        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
+    }
+
+    #[test]
+    #[ignore = "requires the compiled shader pack built with the release DXC"]
+    fn bundled_shader_fingerprint() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        assert_eq!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
+    }
+
     #[test]
     fn presets_follow_vram() {
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));

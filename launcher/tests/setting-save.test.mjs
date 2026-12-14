@@ -211,7 +211,7 @@ test('the save flash uses the short label and keeps the full detail in the toolt
   assert.equal(pill.title, 'Changes save automatically')
 })
 
-test('Neural Rendering is opt-in on RTX 50 with an upscaler and stale preferences can be disabled', () => {
+test('Neural Rendering is opt-in on native GeForce RTX 20–50 with an upscaler and stale preferences can be disabled', () => {
   const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
   const dim = (gpu, saved = {}, runnerChoices = []) => {
     const app = launcher(gpu, saved)
@@ -220,16 +220,31 @@ test('Neural Rendering is opt-in on RTX 50 with an upscaler and stale preference
     app.friendlyDescriptions = { neural_rendering: 'Experimental DLSS 5' }
     return key => app.getFieldDimState(key).disabled
   }
-  for (const gpu of [amd, intel, { ...nvidia, gpu: 'NVIDIA GeForce RTX 4090' }, undefined]) {
+  for (const gpu of [
+    amd, intel, undefined, { gpu: rtx.gpu }, { ...amd, gpu: rtx.gpu }, { ...intel, gpu: rtx.gpu },
+    ...['GeForce GTX 1660 Ti', 'GeForce GTX 2080', 'RTX 5000 Ada', 'GeForce RTX 2000',
+      'GeForce RTX 50900', 'GeForce RTX 4070fake', 'GeForce RTX 6090'].map(gpu => ({ ...nvidia, gpu })),
+  ]) {
     assert.equal(dim(gpu)('neural_rendering'), true)
     assert.equal(dim(gpu, { neural_rendering: 'on' })('neural_rendering'), false)
+    assert.equal(dim(gpu, { neural_rendering: 'on' })('neural_rendering_scale'), true)
   }
-  assert.equal(dim(rtx)('neural_rendering'), false)
+  for (const name of ['GeForce RTX 2050 Laptop GPU', 'GeForce RTX 2080Ti', 'nvidia geforce rtx 3060',
+    'NVIDIA GeForce RTX 4080 SUPER', 'GeForce RTX 4090D', rtx.gpu]) {
+    const gpu = { ...nvidia, gpu: name }
+    for (const upscaler of ['default', 'dlss', 'fsr', 'xess']) {
+      assert.equal(dim(gpu, { upscaler })('neural_rendering'), false, name)
+      assert.equal(dim(gpu, { upscaler })('neural_rendering_scale'), true, name)
+      assert.equal(dim(gpu, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), false, name)
+    }
+  }
   assert.equal(dim(rtx, {}, ['proton', 'wine'])('neural_rendering'), true)
   assert.equal(dim(rtx, { neural_rendering: 'on' }, ['proton', 'wine'])('neural_rendering'), false)
-  assert.equal(dim(rtx)('neural_rendering_scale'), true)
-  assert.equal(dim(rtx, { upscaler: 'off' })('neural_rendering'), true)
-  assert.equal(dim(rtx, { neural_rendering: 'on', upscaler: 'fsr' })('neural_rendering_scale'), false)
+  for (const upscaler of ['off', 'unknown']) {
+    assert.equal(dim(rtx, { upscaler })('neural_rendering'), true)
+    assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering'), false)
+    assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), true)
+  }
   assert.equal(titleSwitchOff.neural_rendering, 'off')
   assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%'])
 })

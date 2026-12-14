@@ -1,4 +1,4 @@
-"""Exercise an extracted candidate with a private X server, D-Bus and fake umu."""
+"""Exercise the extracted Tauri launcher with a private X server, D-Bus and fake umu."""
 import argparse
 import ctypes as C
 import hashlib
@@ -48,8 +48,10 @@ def run(binary, cwd, env, ready):
                     ready.with_suffix(".ack").touch()
                     break
                 if child.poll() is not None:
-                    raise RuntimeError(f"Candidate exited before readiness ({child.returncode})")
-                if not ready:
+                    raise RuntimeError(f"Launcher exited before readiness ({child.returncode})")
+                # Wait for the shared webview to request setup via IPC. A blank
+                # GTK window alone does not prove the frontend initialized.
+                if not ready and (Path(env["HOME"]) / "ui-check").exists():
                     info = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
                     found = re.findall(r'^\s*(0x[0-9a-f]+) "VODKA":', info, re.M)
                     for window in found:
@@ -65,7 +67,7 @@ def run(binary, cwd, env, ready):
             else:
                 raise RuntimeError("Timed out waiting for launcher readiness")
             if child.wait(timeout=20) != 0:
-                raise RuntimeError("Candidate failed to shut down cleanly")
+                raise RuntimeError("Launcher failed to shut down cleanly")
         finally:
             if child.poll() is None:
                 child.kill()
@@ -84,7 +86,7 @@ def smoke(args, base):
     (stage / "vodka.exe").write_bytes(f"VODKA-BUILD-ID:{args.build_id};".encode())
     (stage / "shader-replace").mkdir()
     (stage / "shader-replace/1234567890abcdef.pixel.dxil").write_bytes(b"fixture")
-    output = base / "candidate.tar.gz"
+    output = base / "vodka-linux-x86_64.tar.gz"
     version = json.loads((ROOT / "launcher/package.json").read_text())["version"]
     package.package(stage, output, args.native, args.sha256, args.commit, version, args.build_id)
     with tarfile.open(output) as archive:
@@ -96,8 +98,8 @@ def smoke(args, base):
                 dest.write_bytes(archive.extractfile(item).read())
                 dest.chmod(item.mode)
     install = base / "vodka"
-    candidate = install / package.NATIVE
-    if candidate.read_bytes() != args.native.read_bytes():
+    launcher = install / "vodka-launcher"
+    if launcher.read_bytes() != args.native.read_bytes():
         raise RuntimeError("ELF changed during packaging")
     # Substitute a fixture compiler digest in this extracted test copy only.
     common = install / "linux/common.sh"
@@ -115,6 +117,7 @@ def smoke(args, base):
     (tools / "umu-run").write_text("""#!/bin/bash
 set -eu
 [[ $1 == *'\\vodka.exe' && $2 == run && $3 == *'\\fixture.exe' && $4 == --execute ]]
+[[ $LARP_LOG_FILE == *'\\vodka\\last-run.log' ]]
 touch "$HOME/ready"
 for _ in {1..200}; do
     if [[ -f $HOME/ready.ack ]]; then exit 0; fi
@@ -136,9 +139,16 @@ exit 88
     if os.getuid() == 0:
         # Only the disposable root WSL fixture lacks an unprivileged WebKit sandbox.
         env["WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"] = "1"
-    run(candidate, base, env, ready)
-    run(candidate, base, env, None)
-    print("Extracted native candidate passed fake quick play and window startup/close.")
+    headless = env.copy()
+    headless.pop("DISPLAY", None)
+    result = subprocess.run([launcher], cwd=base, env=headless, capture_output=True, timeout=10)
+    if result.returncode != 1 or b"graphical desktop session" not in result.stderr:
+        raise RuntimeError(f"Expected a missing display diagnostic, got {result.stderr!r}")
+    run(launcher, base, env, ready)
+    setup = install / "linux/setup.sh"
+    setup.write_text('if [[ $1 == --check ]]; then touch "$HOME/ui-check"; fi\n' + setup.read_text())
+    run(launcher, base, env, None)
+    print("Extracted Tauri launcher passed fake quick play, webview setup and window close.")
 
 
 if __name__ == "__main__":
