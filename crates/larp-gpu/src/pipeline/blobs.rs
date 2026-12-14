@@ -1518,6 +1518,40 @@ mod tests {
     }
 
     #[test]
+    fn cached_payload_borrows_the_original_storage() {
+        let data = b"driver bytes";
+        let mut entry = header(data).to_vec();
+        entry.extend_from_slice(data);
+        let original = entry[HEADER..].as_ptr();
+        let disk = CachedBlob::from_disk(entry).unwrap();
+        assert_eq!(disk.payload(), data);
+        assert_eq!(disk.payload().as_ptr(), original);
+
+        let queued = Arc::<[u8]>::from(data.as_slice());
+        let pending = CachedBlob::Pending(queued.clone());
+        assert_eq!(pending.payload().as_ptr(), queued.as_ptr());
+        drop(queued);
+        assert_eq!(pending.payload(), data);
+    }
+
+    #[test]
+    fn disk_blob_rejects_invalid_entries_before_exposing_bytes() {
+        let mut entry = header(b"x").to_vec();
+        entry.push(b'x');
+        for len in 0..entry.len() {
+            assert!(CachedBlob::from_disk(entry[..len].to_vec()).is_none());
+        }
+        assert!(CachedBlob::from_disk(header(b"").to_vec()).is_none());
+        for offset in [0, 8, 16, HEADER] {
+            let mut damaged = entry.clone();
+            damaged[offset] ^= 1;
+            assert!(CachedBlob::from_disk(damaged).is_none());
+        }
+        entry.push(0);
+        assert!(CachedBlob::from_disk(entry).is_none());
+    }
+
+    #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
         let _ = take_last_name();
         for kind in ["graphics", "mesh", "compute"] {
