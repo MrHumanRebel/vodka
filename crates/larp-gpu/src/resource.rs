@@ -2454,6 +2454,9 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    // One placed in a heap of its own instead of committed
+    // (`crate::placedrt`): that heap.
+    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     // A 4K depth and stencil target outside the alias pool, half size
     // with the interface targets (`crate::ui_half`); the one laid out in
@@ -2554,6 +2557,14 @@ fn host_texture(
                 }
             }
         }
+        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+            let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            if let Some(p) = crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts) {
+                own_heap.set(Some(p.heap));
+                return Ok(Some(p.texture));
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2608,7 +2619,12 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                // (One placed in a heap of its own: the heap is its memory,
+                // freed with it.)
+                match own_heap.take() {
+                    Some(h) => crate::hostmem::heap(crate::hostmem::Pool::Textures, &h),
+                    None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
