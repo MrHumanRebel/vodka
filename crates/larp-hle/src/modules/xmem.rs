@@ -41,7 +41,13 @@ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 /// The layout of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
-static REGISTRY: LazyLock<Mutex<HashMap<usize, Layout>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static REGISTRY: [LazyLock<Mutex<HashMap<usize, Layout>>>; 32] =
+    [const { LazyLock::new(|| Mutex::new(HashMap::new())) }; 32];
+
+fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
+    // Mix in higher bits so page-aligned blocks also spread across shards.
+    &REGISTRY[((user >> 6) ^ (user >> 14)) & (REGISTRY.len() - 1)]
+}
 
 /// Records `user`'s layout in `registry`, reserving room for the entry
 /// first, under the same lock acquisition: `false` (nothing recorded) when
@@ -424,7 +430,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         );
     }
     alloc_default(size, attributes, |user, layout| {
-        register_block(&REGISTRY, user, layout, |registry| registry.try_reserve(1))
+        register_block(registry_for(user), user, layout, |registry| registry.try_reserve(1))
     })
 }
 
@@ -479,7 +485,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     }
     // A plausible but altered header could select the wrong base. Only
     // the exact pointer registered at allocation can claim the layout.
-    let layout = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
+    let user = address as usize;
+    let layout = registry_for(user).lock().unwrap_or_else(|e| e.into_inner()).remove(&user);
     let Some(layout) = layout else {
         tracing::warn!("xmem: ignoring free of unknown block {address:p}");
         return;
@@ -2156,14 +2163,14 @@ mod default_allocator_tests {
         let _guard = ALLOC_TEST.lock().unwrap();
         let block = XMemAllocDefault(1000, 0);
         assert!(!block.is_null());
-        assert!(REGISTRY.lock().unwrap().contains_key(&(block as usize)));
+        assert!(registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
         // Interior and foreign pointers free nothing and keep the live entry.
         XMemFreeDefault((block as *const u8).wrapping_add(8) as *mut _, 0);
         XMemFreeDefault(0x1_0000usize as *mut _, 0);
-        assert!(REGISTRY.lock().unwrap().contains_key(&(block as usize)));
+        assert!(registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
         // The real free removes it; a second free is a no-op.
         XMemFreeDefault(block, 0);
-        assert!(!REGISTRY.lock().unwrap().contains_key(&(block as usize)));
+        assert!(!registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
         XMemFreeDefault(block, 0);
     }
 
@@ -2180,7 +2187,43 @@ mod default_allocator_tests {
                 .write([2048, 32]);
         }
         XMemFreeDefault(block, 0);
-        assert!(!REGISTRY.lock().unwrap().contains_key(&(block as usize)));
+        assert!(!registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+    }
+
+    #[test]
+    fn registry_shards_mix_aligned_addresses_and_support_cross_thread_frees() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        for (i, shard) in REGISTRY.iter().enumerate() {
+            assert!(std::ptr::eq(registry_for(i << 6), &**shard));
+            assert!(std::ptr::eq(registry_for(i << 14), &**shard));
+        }
+        // Keep the blocks live until all producers finish, then free each
+        // group on a different thread. No address can be reused during checks.
+        let groups = std::thread::scope(|scope| {
+            let workers = [(); 4].map(|_| {
+                scope.spawn(|| {
+                    let mut group = Vec::new();
+                    for n in 1..=64 {
+                        let user = XMemAllocDefault(n * 64, 0) as usize;
+                        assert_ne!(user, 0);
+                        assert!(registry_for(user).lock().unwrap().contains_key(&user));
+                        group.push(user);
+                    }
+                    group
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
+        std::thread::scope(|scope| {
+            for group in groups {
+                scope.spawn(move || {
+                    for user in group {
+                        XMemFreeDefault(user as *mut _, 0);
+                        assert!(!registry_for(user).lock().unwrap().contains_key(&user));
+                    }
+                });
+            }
+        });
     }
 
     #[test]

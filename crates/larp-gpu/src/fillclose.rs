@@ -193,7 +193,6 @@ impl AtClose {
                 readable,
                 |(dst, src, len)| crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len),
                 |(dst, src, len)| {
-                    let _read = crate::safecopy::step();
                     crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 },
             );

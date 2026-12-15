@@ -53,14 +53,18 @@ pub(crate) fn processes() -> Vec<String> {
         .collect()
 }
 
+fn elevated_powershell_command(script: &str) -> String {
+    let inner = super::profile::ps_single_quote(script);
+    format!(
+        "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command',{inner} }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
+    )
+}
+
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 /// A declined prompt (Start-Process fails, no process) exits 1223
 /// (ERROR_CANCELLED), not `exit $null`, which is 0.
 pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
-    let outer = format!(
-        "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}' }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
-    );
+    let outer = elevated_powershell_command(script);
     let status = command("powershell.exe")
         .args([
             "-NoProfile",
@@ -449,25 +453,20 @@ pub(crate) fn check_overlays(procs: &[String]) -> Option<Check> {
 
 #[cfg(windows)]
 pub(crate) fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path
-        .components()
-        .next()?
-        .as_os_str()
-        .to_string_lossy()
-        .into_owned();
-    let text = run(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':')),
-        ],
-    )?;
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .map(|b| b / (1u64 << 30) as f64)
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
+
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    // GetDiskFreeSpaceExW requires a trailing separator for UNC shares.
+    if !wide.ends_with(&[b'\\' as u16]) && !wide.ends_with(&[b'/' as u16]) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
+    let mut free_bytes = 0u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_bytes` is a valid out pointer.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_bytes), None, None) }.ok()?;
+    Some(free_bytes as f64 / (1u64 << 30) as f64)
 }
 
 pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
@@ -543,15 +542,20 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
     }
 }
 
+fn pagefile_fix_script(sys_drive: &str) -> String {
+    let drive = extract_drive(sys_drive).unwrap_or_else(|| "C:".into());
+    format!(
+        "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
+    )
+}
+
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let _installation = crate::instance::lock_setup(id, root, config)?;
     match setup_fix(id, &config.paths.larp_exe)? {
         SetupFix::Pagefile => {
-            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-            elevated_powershell(&format!(
-                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
-            ))?;
+            let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            elevated_powershell(&pagefile_fix_script(&sys_drive))?;
             Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
         }
         SetupFix::Hags => {
@@ -580,5 +584,39 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("vodka.exe now runs on the High performance GPU.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_gb_handles_verbatim_paths_missing_leaf_dirs_and_rejects_shell_metachars() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_missing = dir.path().join("uncreated").join("cache");
+        assert!(free_gb(&nested_missing).is_some_and(|gb| gb >= 0.0));
+
+        let verbatim = dir.path().canonicalize().unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        assert!(free_gb(&verbatim).is_some_and(|gb| gb >= 0.0));
+
+        // Crafted relative path containing quotes/PowerShell syntax must never execute anything.
+        assert_eq!(free_gb(Path::new("C'); Start-Process calc; #")), None);
+        assert_eq!(free_gb(Path::new("")), None);
+    }
+
+    #[test]
+    fn pagefile_fix_script_sanitizes_system_drive_and_elevated_quotes_unicode() {
+        let clean = pagefile_fix_script(r"d:\");
+        assert!(clean.contains(r"-Value 'D:\pagefile.sys 0 0'"), "{clean}");
+
+        let tainted = pagefile_fix_script("'; calc.exe; #");
+        assert!(tainted.contains(r"-Value 'C:\pagefile.sys 0 0'"), "{tainted}");
+        assert!(!tainted.contains("calc.exe"), "{tainted}");
+
+        let outer = elevated_powershell_command("Write-Host 'a' \u{2019}b");
+        assert!(outer.contains("''a''"), "{outer}");
+        assert!(outer.contains("\u{2019}\u{2019}b"), "{outer}");
     }
 }

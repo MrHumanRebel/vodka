@@ -25,7 +25,7 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
+/// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame
 /// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
@@ -35,7 +35,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 256 }
+                if logical <= 16 { 512 } else { 256 }
             })
     })
 }

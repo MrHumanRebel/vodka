@@ -269,6 +269,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
+    if ffx::device_removed() {
+        return refused("the host device is removed", ffx::ERROR);
+    }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
@@ -365,7 +368,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         ran = true;
         // A refused context can still receive dispatches. Resolve the list
         // first so its miss is attached to the correct deferred recording.
-        let (Some(api), Some(runtime)) = (ffx::api(), ctx.runtime.as_ref()) else {
+        // Match frame generation's device-loss guard. Keep the miss on this
+        // list and skip resource transitions as well as the SDK dispatch.
+        let api = ffx::api().filter(|_| !ffx::device_removed());
+        let (Some(api), Some(runtime)) = (api, ctx.runtime.as_ref()) else {
             if let Some(runtime) = &ctx.runtime {
                 runtime.missed();
             }

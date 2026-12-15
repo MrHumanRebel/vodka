@@ -866,8 +866,10 @@ fn write_bindings(path: &Path, clean: Bindings, extras: &str, expected: Option<&
     let staged = settings::stage_write(path, ini.as_bytes())?;
     if let Some(expected) = expected {
         // F10 writes from another process, outside the launcher's settings lock.
-        ensure!(read(path)?.as_deref().map(digest).as_deref() == Some(expected), CHANGED);
-        staged.persist(path).with_context(|| format!("Replacing {}", path.display()))?;
+        settings::persist_staged(staged, path, || {
+            ensure!(read(path)?.as_deref().map(digest).as_deref() == Some(expected), CHANGED);
+            Ok(())
+        })?;
     } else if let Err(error) = staged.persist_noclobber(path) {
         ensure!(error.error.kind() != std::io::ErrorKind::AlreadyExists && !path.is_file(), CHANGED);
         return Err(error).with_context(|| format!("Creating {}", path.display()));

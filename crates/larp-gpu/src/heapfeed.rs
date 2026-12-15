@@ -63,6 +63,10 @@ use crate::staging::{Made, Piece, Staging, Want};
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
 
+// Most announcements cover a single range. Spill only when the card's
+// own ranges split a write into more than four pieces (skuza-oss/vodka v0.7.4).
+type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
+
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
 pub(crate) fn direct_wanted() -> bool {
@@ -1346,7 +1350,7 @@ impl Feed {
         start: usize,
         from: usize,
         to: usize,
-        later: &mut Vec<(usize, *mut u8, usize)>,
+        later: &mut InPlace,
     ) -> bool {
         if self.direct == 0 {
             return false;
@@ -2536,7 +2540,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
-    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
+    let mut in_place = InPlace::new();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();

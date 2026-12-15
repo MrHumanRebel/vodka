@@ -9,6 +9,7 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
         ("sdl", "", "archive", "SDL3.dll sdl3-license.txt"),
         ("dlss", "dlss", "files", "nvngx_dlss.dll"),
         ("dlss-rr", "dlss", "files", "nvngx_dlssd.dll"),
+        ("dlss-latewarp", "dlss", "files", "nvngx_latewarp.dll"),
         ("dlss-nr", "dlss", "pinned", "nvngx_dlssnr.dll"),
         (
             "dlss-nr-compat",

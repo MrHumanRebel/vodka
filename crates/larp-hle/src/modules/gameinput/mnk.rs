@@ -26,7 +26,7 @@ use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
     VIEW, X, Y,
 };
-use crate::native_actions::{PadLayout, StickContext};
+use crate::native_actions::{PadLayout, StickContext, TriggerContext};
 use crate::vehicle::{AutoCenterMode, Seat};
 
 /// The settings menu (F10) takes the input: the mouse rests and the cursor
@@ -441,9 +441,9 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "RS", aliases: &[], label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
     ControlMeta { key: "Focus", aliases: &[], label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
     ControlMeta { key: "Menu", aliases: &[], label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
-    ControlMeta { key: "View", aliases: &[], label: "Camera / Map (View)", about: "Cycle camera distance or open map in aircraft.", default_text: "V" },
+    ControlMeta { key: "View", aliases: &[], label: "Map / View", about: "Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.", default_text: "V" },
     ControlMeta { key: "DpadUp", aliases: &[], label: "D-Pad Up (Phone)", about: "D-Pad Up / Cellphone.", default_text: "Up" },
-    ControlMeta { key: "DpadDown", aliases: &[], label: "D-Pad Down", about: "D-Pad Down / Quick Navigation.", default_text: "Down" },
+    ControlMeta { key: "DpadDown", aliases: &[], label: "D-Pad Down", about: "Hold for Quick Navigation. Press Space while holding to cycle cameras.", default_text: "Down" },
     ControlMeta { key: "DpadLeft", aliases: &[], label: "D-Pad Left", about: "D-Pad Left / Vehicle Menu.", default_text: "Left" },
     ControlMeta { key: "DpadRight", aliases: &[], label: "D-Pad Right / Interact", about: "D-Pad Right / Context Interact / Partner Menu.", default_text: "E, Right" },
     ControlMeta { key: "Horn", aliases: &[], label: "Horn", about: "Sound the horn while driving. Ctrl and Shift are reserved for leaning by default.", default_text: "N" },
@@ -1838,6 +1838,8 @@ pub(crate) fn hides_cursor() -> bool {
 enum TriggerMode {
     #[default]
     Off,
+    // Workouts use immediate clicks but still allow explicit light holds and trim.
+    Digital,
     Scripted,
     // RightStickMouse already routes vehicle controls as on foot. Keep the
     // actual seat here so changing seats starts a fresh pair of holds.
@@ -1845,16 +1847,22 @@ enum TriggerMode {
 }
 
 impl TriggerMode {
-    fn select(available: bool, seat: Seat, paired: bool, manual: bool) -> Self {
+    fn select(available: bool, seat: Seat, context: TriggerContext, manual: bool) -> Self {
         if !available {
             Self::Off
-        } else if seat == Seat::None && paired {
+        } else if seat == Seat::None && context == TriggerContext::Drill {
             Self::Scripted
+        } else if seat == Seat::None && context == TriggerContext::Digital {
+            Self::Digital
         } else if manual {
             Self::Manual(seat)
         } else {
             Self::Off
         }
+    }
+
+    fn paired(self) -> bool {
+        matches!(self, Self::Digital | Self::Scripted)
     }
 
     /// None releases this side. Some(0) holds its exact pressure.
@@ -1893,8 +1901,8 @@ impl AnalogTriggers {
             self.level = [0.0; 2];
             self.last = None;
         }
-        if mode != TriggerMode::Scripted {
-            // A trigger still down when the drill finishes must be released
+        if !mode.paired() {
+            // A trigger still down when the minigame finishes must be released
             // before it can become a full digital press in the world.
             for (over, down) in self.held_over.iter_mut().zip(held) {
                 *over &= down;
@@ -1928,7 +1936,7 @@ impl AnalogTriggers {
             if self.mode == TriggerMode::Scripted {
                 *trigger = self.pressure[i].unwrap_or(self.level[i]);
             } else if let Some(p) = self.pressure[i] {
-                // Explicit clicks still win in manual right-stick mode.
+                // Digital clicks take priority over explicit light holds.
                 *trigger = trigger.max(p);
             }
         }
@@ -2563,15 +2571,16 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let gameplay = in_world && !radial_wheel && !quick_nav
         && (actual_seat == Seat::None || rs_mouse_held) && crate::vehicle::in_world();
     let foot_gameplay = gameplay && actual_seat == Seat::None;
+    let triggers = if foot_gameplay { crate::native_actions::trigger_context() } else { TriggerContext::Idle };
     let mode = TriggerMode::select(
         gameplay && !unlocked && context != StickContext::Radio && !larp_gpu::pipeline::holding_input(),
         actual_seat,
-        foot_gameplay && crate::native_actions::minigame_triggers_active(),
+        triggers,
         rs_mouse_held,
     );
-    let analog = mode == TriggerMode::Scripted;
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
-    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
+    // Both workouts and drills expect literal LT/RT even on a remapped layout.
+    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !mode.paired();
     let mut gameplay_controls = GameplayControls::default();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
@@ -2597,7 +2606,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         larp_game::prompts::KeyCapLayout::default()
     };
     caps.show();
-    if gameplay && !analog {
+    if gameplay && !mode.paired() {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
     let pad = eval_pad(
@@ -3254,15 +3263,28 @@ mod tests {
         available: bool,
         vks: &[u8],
     ) -> Sample {
+        let context = if paired { TriggerContext::Drill } else { TriggerContext::Idle };
+        sample_triggers(mouse, b, now, actual_seat, context, available, vks)
+    }
+
+    fn sample_triggers(
+        mouse: &mut Mouse,
+        b: &Bindings,
+        now: Instant,
+        actual_seat: Seat,
+        context: TriggerContext,
+        available: bool,
+        vks: &[u8],
+    ) -> Sample {
         let keys: Vec<_> = vks.iter().copied().map(ks).collect();
         let held = |vk| key_held(&keys, vk);
         let manual = manual_stick_held(b, false, held);
         let seat = control_seat(actual_seat, true, manual, StickContext::Idle);
-        let mode = TriggerMode::select(available, actual_seat, paired, manual);
+        let mode = TriggerMode::select(available, actual_seat, context, manual);
         let down = [0, 1].map(|i| b.axes[i].iter().copied().any(&held));
         mouse.triggers.step(now, mode, down, mode.trim(b, held));
         let mut controls = GameplayControls::default();
-        if mode != TriggerMode::Scripted {
+        if !mode.paired() {
             controls.blocked_triggers = mouse.triggers.held_over;
         }
         let pad = eval_pad(
@@ -3270,6 +3292,59 @@ mod tests {
         );
         // Exercise the final retention guard even if the caller would enable it.
         mouse.triggers.finish(pad, true)
+    }
+
+    #[test]
+    fn workout_clicks_press_and_release_independently_without_a_ramp_or_retained_taps() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let mut mouse = Mouse::default();
+        let at = Instant::now();
+        let mut press = |ms, keys: &[u8]| {
+            let sample = sample_triggers(
+                &mut mouse, &b, at + Duration::from_millis(ms), Seat::None, TriggerContext::Digital, true, keys,
+            );
+            assert!(!sample.retain_taps);
+            [sample.pad.left_trigger, sample.pad.right_trigger]
+        };
+        assert_eq!(press(0, &[1]), [0.0, 1.0]);
+        assert_eq!(press(1, &[1, 2]), [1.0; 2]);
+        assert_eq!(press(2, &[2]), [1.0, 0.0]);
+        assert_eq!(press(3, &[1]), [0.0, 1.0]);
+        assert_eq!(press(4, &[]), [0.0; 2]);
+        assert_eq!(press(5, b"UO"), [0.5; 2]);
+        assert_eq!(press(105, &[b'U', b'O', b'8', 1]), [0.625, 1.0]);
+        assert_eq!(press(106, &[]), [0.0; 2]);
+        assert_eq!(press(107, &[1]), [0.0, 1.0]);
+        // Carrying a held mouse button out of a workout must not fire in the world.
+        let mut world = |ms, keys: &[u8]| {
+            trigger_sample(&mut mouse, &b, at + Duration::from_millis(ms), false, keys)
+        };
+        assert_eq!(world(108, &[1, 2]), [1.0, 0.0]);
+        assert_eq!(world(109, &[]), [0.0; 2]);
+        assert_eq!(world(110, &[1]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn workout_pressure_resets_on_focus_loss_and_yields_to_vehicle_controls() {
+        let b = stock_bindings();
+        let mut mouse = Mouse::default();
+        let mut taps = Taps::default();
+        let buttons = MouseButtons::default();
+        let at = Instant::now();
+        let mut press = |ms, seat, keys: &[u8]| {
+            mouse.sync_window(1, &buttons, &mut taps);
+            let sample = sample_triggers(
+                &mut mouse, &b, at + Duration::from_millis(ms), seat, TriggerContext::Digital, true, keys,
+            );
+            [sample.pad.left_trigger, sample.pad.right_trigger]
+        };
+        assert_eq!(press(0, Seat::None, b"UO"), [0.5; 2]);
+        assert_eq!(press(100, Seat::None, b"UO89"), [0.625, 0.375]);
+        buttons.lose_focus();
+        assert_eq!(press(101, Seat::None, b"UO"), [0.5; 2]);
+        assert_eq!(press(201, Seat::None, b"UO89"), [0.625, 0.375]);
+        assert_eq!(press(202, Seat::Driver, b"UOW"), [0.0, 1.0]);
+        assert_eq!(press(203, Seat::None, b"UO"), [0.5; 2]);
     }
 
     #[test]
@@ -3879,6 +3954,56 @@ mod tests {
             sprint.sample(&b, held, true, start);
             assert_eq!(sprint.sample(&b, held, true, start + SPRINT_TAP_ON), expected);
             assert_eq!(sprint.sample(&b, held, false, start + SPRINT_TAP_ON), (0, false));
+        }
+    }
+
+    #[test]
+    fn npc_dialogue_keys_press_exactly_the_displayed_button_across_layouts() {
+        use larp_core::pad::PadControl as C;
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (5, 7), (7, 6)]);
+        let classic = PadLayout::default();
+        let custom = PadLayout::with_routes(&[(6, 7), (7, 5), (5, 4), (4, 6)]);
+        let rebound = parse("AutoPadLayout = 1\nA = H\nX = K\nB = Space\nY = J\nLS = Z").unwrap();
+        for (name, b, detected, expected) in [
+            ("Standard", parse(DEFAULT_BINDINGS_INI).unwrap(), standard, [0x20, b'R', 0x11, b'F']),
+            ("Classic", parse(DEFAULT_BINDINGS_INI).unwrap(), classic, [0x10, 0x20, b'R', b'F']),
+            ("Custom", rebound, custom, [b'J', b'H', b'K', 0x20]),
+        ] {
+            let layout = on_foot_layout(&b, detected);
+            let caps = foot_caps(layout);
+            let bound = bound_keys_of(&b);
+            let displayed = [6, 7, 5, 4].map(|button| {
+                let source = caps.foot_label(button).unwrap_or(button);
+                let control = match source {
+                    6 => C::A, 7 => C::X, 5 => C::B, 4 => C::Y, 10 => C::LeftStick,
+                    _ => panic!("unexpected dialogue source {source}"),
+                };
+                bound.iter().find(|(c, _)| *c == control).unwrap().1[0]
+            });
+            assert_eq!(displayed, expected, "{name}");
+            assert_eq!(displayed.iter().filter(|&&vk| vk == 0x20).count(), 1, "{name}");
+            for (vk, button) in displayed.into_iter().zip([A, X, B, Y]) {
+                let keys = [ks(key_sides(vk)[0])];
+                let pad = eval_pad(
+                    &b, |vk| key_held(&keys, vk), &keys, Seat::None, false, false, UiMode::None,
+                    PadState::default(), 0, [0.0; 2], GameplayControls { layout, ..Default::default() },
+                );
+                assert_eq!(pad.buttons, button, "{name} key {vk}");
+            }
+        }
+    }
+
+    #[test]
+    fn view_sends_the_literal_button_with_default_and_custom_bindings() {
+        for (b, key) in [(parse(DEFAULT_BINDINGS_INI).unwrap(), b'V'), (parse("View = M").unwrap(), b'M')] {
+            let press = |vk| eval_pad(
+                &b, |k| k == vk, &[ks(vk)], Seat::None, false, false, UiMode::None,
+                PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+            ).buttons;
+            assert_eq!(press(key), VIEW);
+            if key != b'V' {
+                assert_eq!(press(b'V'), 0);
+            }
         }
     }
 

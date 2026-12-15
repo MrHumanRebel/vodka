@@ -193,7 +193,12 @@ impl LaunchContext {
     pub(crate) fn command(&self, kind: Kind) -> Command {
         let mut cmd = self.install.script(&self.env, "run.sh");
         if kind == Kind::Shaders {
-            for k in ["LARP_MODS_DIR", "LARP_MNK_BINDINGS", "LARP_NO_MODS"] {
+            for k in [
+                "LARP_MODS_DIR",
+                "LARP_MNK_BINDINGS",
+                "LARP_NO_MODS",
+                "LARP_RAIN_FIX",
+            ] {
                 cmd.env_remove(k);
             }
         }

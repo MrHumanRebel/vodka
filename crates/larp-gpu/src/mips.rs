@@ -1451,31 +1451,54 @@ enum TextureJob {
     Early(Arc<Hosted>),
     Confirm(Allocation),
     #[cfg(test)]
-    Hold(std::sync::mpsc::Receiver<()>),
+    Hold(mpsc::Receiver<()>),
 }
 
-fn texture_maker() -> Option<&'static Ahead<TextureJob>> {
-    static MAKER: OnceLock<Option<Ahead<TextureJob>>> = OnceLock::new();
+// The hardware fixture pauses creation before issuing a drop. A single
+// blocking job would now leave the other consumers free to confirm it.
+#[cfg(test)]
+static CREATION_HOLD: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+
+impl WorkQueue<TextureJob> {
+    fn give(&self, job: TextureJob) -> Given {
+        #[cfg(test)]
+        if let TextureJob::Hold(release) = job {
+            *CREATION_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(release);
+            return Given::Queued;
+        }
+        self.try_push(job).map_or_else(|(why, _)| why, |_| Given::Queued)
+    }
+}
+
+fn texture_maker() -> Option<&'static WorkQueue<TextureJob>> {
+    static MAKER: OnceLock<Option<Workers<TextureJob>>> = OnceLock::new();
     MAKER.get_or_init(|| {
-        Ahead::start("larp-mips-textures", EARLY_MOST as usize, |job| match job {
+        Workers::start("larp-mips-textures", EARLY_MOST as usize, |job| {
             #[cfg(test)]
-            TextureJob::Hold(release) => {
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+            {
+                let mut hold = CREATION_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(release) = hold.take() {
+                    let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+                }
             }
-            TextureJob::Early(hosted) => make_early(hosted),
-            TextureJob::Confirm(job) => {
-                // The title can release a handle while this job is queued.
-                // Check again after allocation in case it races that release.
-                if with_mips_read(|m| m.is_some_and(|m| record_ref(m, job.handle).is_ok_and(|r| job.reserved(r)))) {
-                    confirm_allocations(Some(job));
+            match job {
+                #[cfg(test)]
+                TextureJob::Hold(_) => unreachable!("hold installed by give"),
+                TextureJob::Early(hosted) => make_early(hosted),
+                TextureJob::Confirm(job) => {
+                    // Check the handle generation, change and Hosted identity
+                    // before allocation. resume checks again under the write lock.
+                    if with_mips_read(|m| m.is_some_and(|m| record_ref(m, job.handle).is_ok_and(|r| job.reserved(r)))) {
+                        confirm_allocations(Some(job));
+                    }
                 }
             }
         })
-    }).as_ref()
+    }).as_ref().map(|workers| workers.queue.as_ref())
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
+/// upload (`Host::mips_send`), on the creation pool.
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
@@ -1494,7 +1517,19 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    // Reserve before sampling the undrained count. Otherwise every worker
+    // could see the same last free slot. Release only after make_early has
+    // published the count, including on refusal or unwind.
+    static MAKING: AtomicU64 = AtomicU64::new(0);
+    struct Making;
+    impl Drop for Making {
+        fn drop(&mut self) {
+            MAKING.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let making = MAKING.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let _making = Making;
+    if crate::texevents::early_undrained().0 + making > EARLY_MOST {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
@@ -1520,15 +1555,214 @@ enum Given {
     Stopped,
 }
 
+/// Keep the three streaming stages to two workers each on <=8C/16T hosts so
+/// texture/detile/event pools do not oversubscribe 8 physical cores.
+pub(crate) fn pool_workers(logical: usize) -> usize {
+    if logical <= 16 { 2 } else { (logical / 6).clamp(3, 4) }
+}
+
+struct WorkQueue<T> {
+    capacity: usize,
+    state: Mutex<QueueState<T>>,
+    ready: Condvar,
+}
+
+struct QueueState<T> {
+    jobs: VecDeque<T>,
+    closed: bool,
+}
+
+impl<T> WorkQueue<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false }),
+            ready: Condvar::new(),
+        }
+    }
+
+    // Producers may hold the handle lock. Never wait for capacity: return
+    // the job so mandatory work can run inline after that lock is released.
+    fn try_push(&self, job: T) -> Result<(), (Given, T)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err((Given::Stopped, job));
+        }
+        if state.jobs.len() >= self.capacity {
+            return Err((Given::Full, job));
+        }
+        state.jobs.push_back(job);
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<T> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.ready.wait_while(state, |s| s.jobs.is_empty() && !s.closed)
+            .unwrap_or_else(|e| e.into_inner());
+        state.jobs.pop_front()
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Only producers own this handle. Dropping it lets all consumers finish
+/// already accepted work and exit, even when parked on an empty queue.
+struct Workers<T> {
+    queue: Arc<WorkQueue<T>>,
+}
+
+impl<T> Drop for Workers<T> {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
+impl<T: Send + 'static> Workers<T> {
+    fn start(name: &'static str, capacity: usize, work: fn(T)) -> Option<Self> {
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let queue = Arc::new(WorkQueue::new(capacity));
+        let mut started = false;
+        for i in 0..pool_workers(logical) {
+            let jobs = queue.clone();
+            let label = format!("{name}-{i}");
+            let builder = std::thread::Builder::new().name(label.clone());
+            let run = move || {
+                crate::texevents::start_texture_worker(&label);
+                while let Some(job) = jobs.pop() {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job))).is_err() {
+                        add(EARLY_PANICKED, 1);
+                        tracing::error!("{label}: work panicked, continuing with next job");
+                    }
+                }
+            };
+            match builder.spawn(run) {
+                Ok(_) => started = true,
+                Err(error) => tracing::warn!(%error, i, "{name}: worker unavailable"),
+            }
+        }
+        started.then_some(Self { queue })
+    }
+}
+
+#[cfg(test)]
+mod work_queue_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    #[test]
+    fn pool_sizing_caps_small_and_large_hosts() {
+        for n in [1, 4, 8, 10, 12, 14, 16] {
+            assert_eq!(pool_workers(n), 2);
+        }
+        assert_eq!(pool_workers(18), 3);
+        assert_eq!(pool_workers(24), 4);
+        assert_eq!(pool_workers(64), 4);
+    }
+
+    #[test]
+    fn full_queue_returns_job_and_shutdown_drains_in_order() {
+        let q = WorkQueue::new(2);
+        q.try_push(10).unwrap();
+        q.try_push(20).unwrap();
+        assert_eq!(q.try_push(30), Err((Given::Full, 30)));
+        assert_eq!(q.pop(), Some(10));
+        q.try_push(30).unwrap();
+        q.close();
+        assert_eq!(q.try_push(40), Err((Given::Stopped, 40)));
+        assert_eq!(q.pop(), Some(20));
+        assert_eq!(q.pop(), Some(30));
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn dropping_producer_wakes_all_idle_consumers() {
+        let workers = Workers { queue: Arc::new(WorkQueue::<usize>::new(1)) };
+        let (done, completed) = mpsc::channel();
+        let start = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let (q, start, done) = (workers.queue.clone(), start.clone(), done.clone());
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                done.send(q.pop()).unwrap();
+            }));
+        }
+        start.wait();
+        drop(workers);
+        for _ in 0..4 {
+            assert_eq!(completed.recv_timeout(Duration::from_secs(5)), Ok(None));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn workers_can_run_two_jobs_before_either_finishes() {
+        type Job = (mpsc::Sender<std::thread::ThreadId>, mpsc::Receiver<()>);
+        let workers = Workers::start("test-mips", 2, |(started, release): Job| {
+            started.send(std::thread::current().id()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        }).unwrap();
+        let (started, active) = mpsc::channel();
+        let (first, wait_first) = mpsc::channel();
+        let (second, wait_second) = mpsc::channel();
+        workers.queue.try_push((started.clone(), wait_first)).unwrap();
+        workers.queue.try_push((started, wait_second)).unwrap();
+        let a = active.recv_timeout(Duration::from_secs(3)).unwrap();
+        let b = active.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(a, b);
+        first.send(()).unwrap();
+        second.send(()).unwrap();
+    }
+
+    #[test]
+    fn multiple_producers_and_consumers_deliver_each_job_once() {
+        const N: usize = 1024;
+        let q = Arc::new(WorkQueue::new(7));
+        let mut consumers = Vec::new();
+        for _ in 0..3 {
+            let q = q.clone();
+            consumers.push(std::thread::spawn(move || {
+                std::iter::from_fn(|| q.pop()).collect::<Vec<_>>()
+            }));
+        }
+        std::thread::scope(|scope| {
+            for producer in 0..4 {
+                let q = q.clone();
+                scope.spawn(move || {
+                    for i in 0..N {
+                        let id = producer * N + i;
+                        while let Err((why, returned)) = q.try_push(id) {
+                            assert_eq!((why, returned), (Given::Full, id));
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        q.close();
+        let mut got: Vec<_> = consumers.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        got.sort_unstable();
+        assert_eq!(got, (0..4 * N).collect::<Vec<_>>());
+    }
+}
+
 struct Ahead<T> {
-    to: std::sync::mpsc::SyncSender<T>,
+    to: mpsc::SyncSender<T>,
     name: &'static str,
     stop_said: std::sync::atomic::AtomicBool,
 }
 
 impl<T: Send + 'static> Ahead<T> {
     fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
-        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
+        let (to, from) = mpsc::sync_channel::<T>(most);
         let run = move || {
             larp_tracy::thread_name(name);
             let mut panics = 0u64;
@@ -1554,8 +1788,8 @@ impl<T: Send + 'static> Ahead<T> {
     fn give(&self, thing: T) -> Given {
         match self.to.try_send(thing) {
             Ok(()) => Given::Queued,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            Err(mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
                 if !self.stop_said.swap(true, Relaxed) {
                     let name = self.name;
                     tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
@@ -1928,7 +2162,7 @@ fn confirm_allocations(mut pending: Option<Allocation>) {
     while let Some(job) = pending {
         // A concurrent drain or the creation worker may already be making
         // this texture. Never allocate or wait for it under the handle lock.
-        // Ahead catches panics and continues. Release this reservation even
+        // Workers catch panics and continue. Release this reservation even
         // if creation panics, or all subsequent changes would remain queued.
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = job.hosted.texture(crate::texevents::Maker::Thread);
@@ -2233,7 +2467,36 @@ struct Store {
     limit: u64,
 }
 
+#[test]
+fn dropped_mips_share_only_matching_retirement_points() {
+    let mut store = Store::default();
+    for _ in 0..1024 {
+        store.note_drop(7, 10, 64);
+    }
+    store.note_drop(8, 10, 32);
+    store.note_drop(8, 11, 16);
+    assert_eq!(store.going.len(), 3);
+    for (finished, frame, expected) in [(6, 14, 65584), (7, 13, 48), (8, 13, 16), (8, 14, 0)] {
+        let pending: u64 = store.going.iter()
+            .filter(|&&(started, at, _)| finished < started || frame < at + GOING_FRAMES)
+            .map(|entry| entry.2).sum();
+        assert_eq!(pending, expected);
+    }
+}
+
 impl Store {
+    // trim only needs the total bytes for each retirement point.
+    fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some((last, at, total)) = self.going.back_mut()
+            && *last == started && *at == frame
+            && let Some(sum) = total.checked_add(bytes)
+        {
+            *total = sum;
+            return;
+        }
+        self.going.push_back((started, frame, bytes));
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -2393,13 +2656,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        // One entry for the drops of a frame under the same submissions.
-        let started = crate::host::started();
-        match self.going.back_mut() {
-            Some(last) if last.0 == started && last.1 == frame => last.2 += s.bytes,
-            _ => self.going.push_back((started, frame, s.bytes)),
-        }
-        self.going_bytes += s.bytes;
+        self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -2992,26 +3249,14 @@ struct LoadedDetile {
 }
 
 fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
-    static WORKER: OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>> = OnceLock::new();
-    let sender = WORKER.get_or_init(|| {
-        let (send, receive) = mpsc::channel();
-        match std::thread::Builder::new().name("larp-detile".into()).spawn(move || {
-            if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
-                tracing::warn!("mips: detile worker frame-thread setup panicked");
-            }
-            for (handle, job) in receive {
-                run_loaded_detile(handle, job);
-            }
-        }) {
-            Ok(_) => Some(send),
-            Err(error) => {
-                tracing::warn!(%error, "mips: loaded texture detiling falls back to the placing thread");
-                None
-            }
-        }
+    // Bound small jobs as well as snapshot bytes (STAGED). A full queue
+    // returns the original snapshot and Landing for immediate inline work.
+    static WORKERS: OnceLock<Option<Workers<(u64, LoadedDetile)>>> = OnceLock::new();
+    let workers = WORKERS.get_or_init(|| {
+        Workers::start("larp-detile", EARLY_MOST as usize, |(handle, job)| run_loaded_detile(handle, job))
     });
-    match sender {
-        Some(sender) => sender.send((handle, job)).map_err(|mpsc::SendError((_, job))| job),
+    match workers {
+        Some(workers) => workers.queue.try_push((handle, job)).map_err(|(_, (_, job))| job),
         None => Err(job),
     }
 }
@@ -3020,25 +3265,27 @@ fn run_loaded_detile(handle: u64, job: LoadedDetile) {
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
-            publish_loaded_detile(handle, &job.hosted, upload, readback);
+            publish_loaded_detile(handle, &job, upload, readback);
         }
     }));
     if finished.is_err() {
         tracing::warn!(handle, "mips: loaded texture detiling panicked");
-        publish_loaded_detile(handle, &job.hosted, None, Readback::Unavailable);
+        publish_loaded_detile(handle, &job, None, Readback::Unavailable);
     }
     job.landing.finish();
 }
 
-fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
+fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(loading) = r.loaded.as_mut()
-            && loading.landing.is_some()
+            // Only the job that owns this landing may publish, even if a
+            // released handle's generation has wrapped while it was queued.
+            && loading.landing.as_ref().is_some_and(|landing| Arc::ptr_eq(landing, &job.landing))
         {
             loading.readback = readback;
             loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+            queue(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]));
         }
     });
 }

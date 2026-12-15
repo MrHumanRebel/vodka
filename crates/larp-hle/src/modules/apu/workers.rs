@@ -268,14 +268,18 @@ mod tests {
             (1, (1, 1)),
             (7, (1, 1)),
             (8, (2, 1)),
+            (11, (2, 1)),
             (12, (3, 1)),
             (15, (3, 1)),
             (16, (4, 2)),
+            (18, (4, 2)),
+            (24, (4, 2)),
             (64, (4, 2)),
         ] {
             assert_eq!(sizes(logical, None), expected);
         }
         assert_eq!(sizes(16, Some(" 8 ")), (2, 1));
+        assert_eq!(sizes(24, Some("12")), (3, 1));
         assert_eq!(sizes(8, Some("16")), (2, 1));
         for invalid in ["", "0", "-1", "bad"] {
             assert_eq!(sizes(16, Some(invalid)), (4, 2));

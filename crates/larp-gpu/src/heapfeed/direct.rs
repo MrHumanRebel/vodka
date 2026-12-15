@@ -60,17 +60,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// while keeping the stripe table (~2.8 MB) comfortably inside L3 cache.
 pub(super) const SPAN: usize = 1 << 10;
 
-/// `LARP_HEAP_DIRECT` (on by default, `=0` turns it off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// CPU-mapped card memory for the fed heap (`LARP_HEAP_DIRECT`). On by
+/// default in this fork; `0`, `off` or `false` turns it off. Upstream keeps it
+/// opt-in (VGLALALA/vodka-rdna#79, @ddxsuperman) because the parallel
+/// `written_sharded` path measured better on 6C/12T CPU-bound city runs.
+/// Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        // On by default; `LARP_HEAP_DIRECT=0` (or off, false) turns it off.
-        !std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-        })
+    *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+}
+
+fn requested(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
     })
 }
 
@@ -392,7 +395,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -517,6 +520,17 @@ mod tests {
             }
         }
         assert!(seen_by_waiting_call > 0);
+    }
+
+    #[test]
+    fn direct_is_on_by_default() {
+        assert!(super::requested(None));
+        for value in ["auto", "1", "on", " TRUE ", "unknown"] {
+            assert!(super::requested(Some(value)), "{value}");
+        }
+        for value in ["0", "off", " false ", "OFF"] {
+            assert!(!super::requested(Some(value)), "{value}");
+        }
     }
 
     #[test]

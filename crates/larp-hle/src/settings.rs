@@ -142,6 +142,24 @@ pub fn first_person_fov() -> Option<f32> {
     (degrees != 0).then_some(f32::from(degrees))
 }
 
+// The menu writes only the choice. The weather thread owns all game memory changes.
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// None follows the launcher, so its environment value never locks F10.
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Called once during startup, after the weather update hook is ready.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -227,7 +245,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
+        // `frame_warp` is intentionally settings-only (`env: None`).
+        Target::FrameWarp => None,
+        // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
+        Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -262,7 +283,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -289,6 +310,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
+        Target::FrameWarpReach => larp_gpu::framewarp::set_reach(value.map(|v| v as f32)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -331,6 +353,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
@@ -345,8 +368,12 @@ fn t_texels(text: &str) -> Option<f64> {
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
     match target {
+        Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
+            "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
+        }
+        Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
-        Target::FrameWarp => larp_gpu::framewarp::status(),
+        Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
@@ -759,6 +786,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -776,7 +804,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::RainFix => None,
         }
     }
 }
@@ -799,6 +828,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -816,7 +846,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::RainFix => {}
         }
     }
 }
@@ -1285,6 +1316,32 @@ mod tests {
     }
 
     #[test]
+    fn frame_warp_and_its_reach_are_live_picture_options() {
+        let picture: Vec<_> = SETTINGS
+            .iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .map(|s| s.key)
+            .collect();
+        assert!(picture.contains(&"frame_warp") && picture.contains(&"frame_warp_reach"));
+        let text = file::default_text();
+        assert!(text.contains("frame_warp = default\n") && text.contains("frame_warp_reach = default\n"));
+        let warp = SETTINGS.iter().find(|d| d.target == Target::FrameWarp).unwrap();
+        assert_eq!(warp.when, When::Now);
+        assert_eq!(parse(warp, "on"), Some(Some(1)));
+        let reach = SETTINGS.iter().find(|d| d.target == Target::FrameWarpReach).unwrap();
+        assert_eq!(reach.when, When::Now);
+        assert_eq!(parse(reach, "default"), Some(None));
+        assert_eq!(parse(reach, "1.9"), Some(Some(2)));
+        assert_eq!(parse(reach, "2.50"), Some(Some(3)));
+        assert_eq!(parse(reach, "2.2"), None);
+        let file = file::File::parse("[picture]\nframe_warp_reach = 3.0\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let opt = opts.iter_mut().find(|o| o.def.target == Target::FrameWarpReach).unwrap();
+        opt.env = None;
+        assert_eq!(opt.written(), Some(3.0));
+    }
+
+    #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {
         let def = SETTINGS.iter().find(|d| d.target == Target::PanelScale).unwrap();
         assert_eq!(parse(def, "50%"), None);
@@ -1595,10 +1652,11 @@ mod tests {
         assert_eq!(def.key, "neural_rendering_scale");
         assert_eq!(def.target.layer_default(), Some("100%"));
         assert_eq!(def.choices[0].text, "100%", "left at default, the model works at full size");
-        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5)] {
+        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)] {
             let pick = parse(def, text).unwrap().expect("one of the choices");
             assert_eq!(def.choices[pick].value, scale);
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
+        assert_eq!(parse(def, "0.25"), Some(Some(3)));
     }
 }

@@ -96,6 +96,16 @@ fi
 if ((!print_env)) && [[ -n ${LARP_LOG_FILE:-} ]]; then
     printf 'VODKA log: %s\n' "$LARP_LOG_FILE" >&2
 fi
+# Match the desktop launcher's FSR search order for direct and legacy launches.
+# An explicit override (including an empty value) always wins.
+if [[ ! -v LARP_FSR_PATH ]]; then
+    fsr_loader=amd_fidelityfx_loader_dx12.dll
+    if [[ -f $bin/fsr/$fsr_loader ]]; then
+        export LARP_FSR_PATH="$bin/fsr"
+    elif [[ -n $game_dir && -f $game_dir/bin/fsr/$fsr_loader ]]; then
+        export LARP_FSR_PATH="$game_dir/bin/fsr"
+    fi
+fi
 # Explicit optional runtime folders, bindings and logs use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()

@@ -1287,6 +1287,38 @@ mod tests {
     }
 
     #[test]
+    fn npc_dialogue_icons_select_distinct_keyboard_labels() {
+        use super::{KeyCapLayout, add_gameplay_caps, alternate_platform, cap_number, cap_probe, icon_class, labels_for};
+        use PadControl as C;
+        let standard = KeyCapLayout::foot(|source| match source {
+            6 => 10, 10 => 5, 5 => 7, 7 => 6, other => other,
+        });
+        let classic = KeyCapLayout::default();
+        let custom = KeyCapLayout::foot(|source| match source {
+            6 => 7, 7 => 5, 5 => 4, 4 => 6, other => other,
+        });
+        let stock = [0x10, 0x20, b'R', b'F', 0x11];
+        for (layout, keys, expected) in [
+            (standard, stock, ["Space", "R", "Ctrl", "F"]),
+            (classic, stock, ["Shift", "Space", "R", "F"]),
+            (custom, [b'H', b'K', 0x20, b'J', b'Z'], ["J", "H", "K", "Space"]),
+        ] {
+            let bound = [C::A, C::X, C::B, C::Y, C::LeftStick].into_iter()
+                .zip(keys).map(|(control, vk)| (control, vec![vk])).collect::<Vec<_>>();
+            let labels = [30, 32, 31, 33].map(|number| {
+                let source = cap_number(&cap_probe(number).unwrap()).unwrap();
+                let mut names = super::LOOKS.map(|style| icon_class(alternate_platform(style), number)).to_vec();
+                add_gameplay_caps(&mut names, number, u64::MAX, 0);
+                let class = &names[layout.marker(source)];
+                assert!(class.starts_with(alternate_platform(Some(super::Style::KeyCaps))));
+                let icon = icon_number(class).unwrap();
+                labels_for(Some(&bound), controls(icon).unwrap()).unwrap()[0]
+            });
+            assert_eq!(labels, expected);
+        }
+    }
+
+    #[test]
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];

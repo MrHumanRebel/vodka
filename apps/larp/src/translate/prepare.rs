@@ -266,6 +266,7 @@ impl Drop for Close<'_> {
 struct Stats {
     done: usize,
     skipped: usize,
+    skipped_reasons: super::Skipped,
     pipelines: usize,
     failed_pipelines: usize,
     unsupported_mesh: usize,
@@ -278,9 +279,12 @@ struct Stats {
 impl Stats {
     // Fast mode, policy exclusions and failed translations never attempt a
     // pipeline. A driver rejection does not undo a successful translation.
-    fn record(&mut self, translated: bool, check: PipelineCheck) {
+    fn record(&mut self, failure: Option<(&str, blake3::Hash)>, check: PipelineCheck) {
         self.done += 1;
-        self.skipped += usize::from(!translated);
+        if let Some((error, hash)) = failure {
+            self.skipped += 1;
+            self.skipped_reasons.add(error, hash);
+        }
         match check {
             PipelineCheck::Attempted(true) => self.pipelines += 1,
             PipelineCheck::Attempted(false) => self.failed_pipelines += 1,
@@ -520,7 +524,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 drop(bytes);
                 queue.finish(size);
                 let mut s = lock(&stats);
-                s.record(shader.is_ok(), check);
+                s.record(shader.as_ref().err().map(|why| (why.as_str(), hash)), check);
                 s.shader_time += shader_time;
                 s.pipeline_time += pipeline_time;
                 s.report_completion(print_status);
@@ -577,6 +581,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.pipelines,
         s.skipped,
     );
+    for line in s.skipped_reasons.lines() {
+        println!("{line}");
+    }
     // A usable shader in this process is not a warm entry for the next
     // launch. Finish all work and preserve the summary before failing.
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
@@ -626,14 +633,14 @@ mod tests {
         let mut lines = Vec::new();
         let mut stats = Stats::default();
         for _ in 0..64 {
-            stats.record(true, PipelineCheck::NotRequested);
+            stats.record(None, PipelineCheck::NotRequested);
             stats.report_completion(|line| lines.push(line));
         }
         assert!(lines.is_empty());
         stats.total = Some(129);
         stats.report(|line| lines.push(line));
         for _ in 64..129 {
-            stats.record(true, PipelineCheck::NotRequested);
+            stats.record(None, PipelineCheck::NotRequested);
             stats.report_completion(|line| lines.push(line));
         }
         assert_eq!(lines, ["PROGRESS 64/129", "PROGRESS 128/129", "PROGRESS 129/129"]);
@@ -654,7 +661,7 @@ mod tests {
         stats.report(&mut emit);
         drop(Close(&queue));
         queue.report_status(PROGRESS_INTERVAL, |_| unreachable!(), || unreachable!());
-        stats.record(true, PipelineCheck::NotRequested);
+        stats.record(None, PipelineCheck::NotRequested);
         stats.report_completion(emit);
         assert_eq!(lines, ["PROGRESS 0/1", "PROGRESS 1/1"]);
     }
@@ -689,7 +696,7 @@ mod tests {
             let tick = rx.recv_timeout(Duration::from_secs(3));
             queue.finish(job.capacity());
             let mut s = lock(&stats);
-            s.record(true, PipelineCheck::NotRequested);
+            s.record(None, PipelineCheck::NotRequested);
             s.report_completion(emit);
             tick.unwrap();
         });
@@ -707,7 +714,7 @@ mod tests {
         let complete = |size| {
             queue.finish(size);
             let mut s = lock(&stats);
-            s.record(true, PipelineCheck::Attempted(true));
+            s.record(None, PipelineCheck::Attempted(true));
             s.report_completion(emit);
         };
         for n in 0..128u8 {
@@ -865,7 +872,7 @@ mod tests {
         use PipelineCheck::*;
         let mut s = Stats::default();
         for check in [NotRequested, Attempted(false), Attempted(true), UnsupportedMesh, Attempted(true)] {
-            s.record(true, check);
+            s.record(None, check);
         }
         assert_eq!((s.pipelines, s.failed_pipelines, s.skipped), (2, 1, 0));
         assert_eq!((s.done, s.unsupported_mesh), (5, 1));
@@ -875,8 +882,9 @@ mod tests {
     fn unsupported_mesh_is_prepared_but_failed_translation_is_skipped() {
         let mut s = Stats::default();
         let check = PrepareMode::Full.check_resolved(HwStage::Ms, false, Some(false), || unreachable!());
-        s.record(true, check);
-        s.record(false, PipelineCheck::NotRequested);
+        s.record(None, check);
+        s.record(Some(("bad shader", blake3::hash(b"bad"))), PipelineCheck::NotRequested);
+        assert!(s.skipped_reasons.lines()[0].starts_with("skipped      1 x bad shader ("));
         assert_eq!((s.done, s.done - s.skipped, s.skipped), (2, 1, 1));
         assert_eq!((s.unsupported_mesh, s.pipelines, s.failed_pipelines), (1, 0, 0));
     }
@@ -885,10 +893,10 @@ mod tests {
     fn supported_or_unknown_mesh_and_non_mesh_stages_still_reach_the_driver() {
         let mut s = Stats::default();
         for stage in [HwStage::Cs, HwStage::Ps, HwStage::Vs] {
-            s.record(true, PrepareMode::Full.check_resolved(stage, false, Some(false), || true));
+            s.record(None, PrepareMode::Full.check_resolved(stage, false, Some(false), || true));
         }
-        s.record(true, PrepareMode::Full.check_resolved(HwStage::Ms, false, Some(true), || true));
-        s.record(true, PrepareMode::Full.check_resolved(HwStage::Ms, false, None, || false));
+        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, Some(true), || true));
+        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, None, || false));
         assert_eq!((s.pipelines, s.failed_pipelines, s.unsupported_mesh, s.skipped), (4, 1, 0, 0));
     }
 

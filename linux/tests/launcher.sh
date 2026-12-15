@@ -214,6 +214,20 @@ grep -Fq '/run/media/deck/My Logs' "$RECORD.env"
 LARP_LOG_FILE='C:\logs\session.log' bash "$run" --config
 grep -Fxq 'C:\logs\session.log' "$RECORD.log-path"
 
+# A direct launch can use either runtime location. Prepare must see the same one.
+fsr_loader=amd_fidelityfx_loader_dx12.dll
+mkdir -p "$game_dir/bin/fsr" "$package/fsr"
+touch "$game_dir/bin/fsr/$fsr_loader"
+env -u LARP_FSR_PATH bash "$run" "$game"
+grep -Fxq "Z:${game_dir//\//\\}\\bin\\fsr" "$RECORD.paths"
+touch "$package/fsr/$fsr_loader"
+env -u LARP_FSR_PATH bash "$run" "$game"
+grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
+env -u LARP_FSR_PATH bash "$run" --prepare balanced "$game"
+grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
+LARP_FSR_PATH= bash "$run" "$game"
+[[ -z $(head -n 1 "$RECORD.paths") ]]
+
 # Absolute Linux overrides pass through the same Z: mapping as the game.
 # The paths need not exist for --print-env. No access to /run/media is needed.
 LARP_FSR_PATH='/run/media/deck/External Drive/fsr' LARP_DLSS_PATH='C:\native\dlss' \

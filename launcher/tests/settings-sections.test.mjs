@@ -23,7 +23,6 @@ const bindings = rust('../src-tauri/src/bindings.rs')
 const title = rust('../../crates/larp-game/src/settings.rs')
 const singles = JSON.parse(bindings.match(/const SINGLE_KEY_ACTIONS:[^=]+= &(\[[^;]+\]);/)[1].replace(/,\s*\]/, ']'))
 const regular = [...title.matchAll(/key: "([^"]+)"[\s\S]*?target: ([^,\n]+)[\s\S]*?when: When::(\w+)/g)]
-  .filter(([, , target]) => target !== 'Target::FrameWarp')
 const raw = [...title.matchAll(/untested\("([^"]+)".*When::(\w+)/g)]
 const definitions = [
   ...regular.map(([, key]) => ({ key, advanced: false })),
@@ -50,6 +49,16 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...regular.filter(m => m[3] === 'Start').map(m => m[1]),
     ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
   ].sort())
+})
+
+test('Game pairs the experimental rain toggle with its live F10 override', () => {
+  const game = settingsSections(definitions).find(s => s.id === 'game')
+  const toggle = launchFields.find(f => f.key === 'rainFix')
+  assert.equal(toggle.label, 'Rain Fix (Experimental)')
+  assert.equal(toggle.control, 'toggle')
+  assert.ok(game.keys.includes('rainFix'))
+  assert.ok(game.keys.includes('rain_fix'))
+  assert.equal(regular.find(m => m[1] === 'rain_fix')[3], 'Now')
 })
 
 test('percentage sliders round-trip all runtime choices, including irregular steps and 100% defaults', () => {

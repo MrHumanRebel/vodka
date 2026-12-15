@@ -30,8 +30,7 @@
 //!
 //! - a pass of ours makes the "proxy" the model is shown: the picture as
 //!   8-bit, display-encoded colour at the model's working size ([`scale`]:
-//!   the whole size, or three quarters or half of each side, which leaves
-//!   the model about a half or a quarter of the pixels). An HDR10 picture is
+//!   100%, 75%, 50% or 25% of each side). An HDR10 picture is
 //!   brought to linear light relative to the paper white and pressed into
 //!   the proxy's range by one hue-keeping scalar;
 //! - the model is evaluated on the proxy;
@@ -140,8 +139,8 @@ pub fn ask_scale(scale: Option<f64>) {
     ASKED_SCALE.store(bits, Relaxed);
 }
 
-/// The scales offered: the whole size, three quarters, a half.
-pub const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
+/// Fractions of each output dimension, largest first to break ties.
+pub const SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
 
 fn nearest_scale(v: f32) -> f32 {
     let mut best = SCALES[0];
@@ -1508,6 +1507,10 @@ mod tests {
         assert!(valid_surface(&desc, size, PROXY_FORMAT, kind));
         assert!(!valid_surface(&desc, [1280, 720], PROXY_FORMAT, kind));
         assert!(!valid_surface(&desc, size, DXGI_FORMAT(24), kind));
+        for height in [0, 1, 63] {
+            let tiny = D3D12_RESOURCE_DESC { Height: height, ..desc };
+            assert!(!valid_surface(&tiny, [1920, height], PROXY_FORMAT, kind));
+        }
         desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
         assert!(!valid_surface(&desc, size, PROXY_FORMAT, kind));
         assert!(!fits_budget(None, size, size));
@@ -1584,6 +1587,16 @@ mod tests {
     }
 
     #[test]
+    fn quarter_scale_keeps_even_dimensions_and_the_model_minimum() {
+        assert_eq!(nearest_scale(0.25), 0.25);
+        assert_eq!(nearest_scale(0.375), 0.5);
+        assert_eq!(work_size([1920, 1080], 0.25), [480, 270]);
+        assert_eq!(work_size([1366, 768], 0.25), [342, 192]);
+        assert_eq!(work_size([320, 180], 0.25), [80, 64]);
+        assert_eq!(work_size([64, 64], 0.25), [64, 64]);
+    }
+
+    #[test]
     fn scale_edits_coalesce_and_cancel() {
         let t = Instant::now();
         let mut r = Resolution::new(1.0);
@@ -1613,6 +1626,7 @@ mod tests {
         assert_eq!(scale_name(1.0), "100% resolution");
         assert_eq!(scale_name(0.75), "75% resolution");
         assert_eq!(scale_name(0.5), "50% resolution");
+        assert_eq!(scale_name(0.25), "25% resolution");
     }
 
     #[test]

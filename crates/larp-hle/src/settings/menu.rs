@@ -1487,6 +1487,29 @@ mod tests {
     }
 
     #[test]
+    fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-rain-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\nrain_fix = default\n; keep\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        let i = s.opts.iter().position(|o| o.def.target == Target::RainFix).unwrap();
+        assert!(on_page(&s, 0).contains(&i));
+        assert_eq!(s.opts[i].when(false), When::Now);
+        assert_eq!(s.opts[i].written(), None);
+        for (pick, expected) in [(Some(1), Some(true)), (Some(0), Some(false)), (None, None)] {
+            change(&mut s, i, pick);
+            assert_eq!(crate::settings::rain_fix(), expected);
+            let saved = std::fs::read_to_string(&s.path).unwrap();
+            assert!(saved.contains("; keep"));
+            let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+            assert_eq!(reread[i].running, pick);
+        }
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
     fn neural_rendering_round_trips_launcher_and_f10_choices() {
         use crate::settings::options;
         use larp_gpu::dlss::nr;

@@ -9,7 +9,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -222,8 +222,16 @@ struct State {
 struct Slot {
     signal: bool,
     done: AtomicBool,
-    result: Mutex<ApuResult>,
+    result: UnsafeCell<ApuResult>,
 }
+
+// SAFETY: enqueue initializes a fresh slot and gives exactly one non-Clone
+// Job to run (inline fallback only receives an unsent job). Only that job
+// accesses result until it publishes done with Release, including on decode
+// failure or caught panic. The queue reads only after an Acquire of true and
+// pops once under the state lock. Slots are never reset. Counting, dropping
+// a job and disconnecting never read the cell; each owner keeps an Arc alive.
+unsafe impl Sync for Slot {}
 
 impl Slot {
     fn is_done(&self) -> bool {
@@ -274,7 +282,8 @@ thread_local! {
 
 fn run(job: Job) {
     let Job { shared, stream, signal, wake_owed, command, slot } = job;
-    let before = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: this job owns the unpublished result (see Slot).
+    let before = unsafe { slot.result.get().read() };
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         execute(&shared, stream, command, before)
     }));
@@ -283,7 +292,8 @@ fn run(job: Job) {
         *shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner()) = None;
         ApuResult { error: E_FAIL, ..before }
     });
-    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
+    // SAFETY: final access by the sole producer, before publishing done.
+    unsafe { slot.result.get().write(result) };
     if signal {
         shared.owed.fetch_add(1, Ordering::AcqRel);
     }
@@ -509,7 +519,7 @@ fn enqueue(
     let slot = Arc::new(Slot {
         signal,
         done: AtomicBool::new(false),
-        result: Mutex::new(ApuResult {
+        result: UnsafeCell::new(ApuResult {
             id,
             state: 0,
             state_data: 0,
@@ -651,7 +661,8 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     if slot.signal {
         connection.shared.owed.fetch_sub(1, Ordering::AcqRel);
     }
-    let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: is_done acquired this slot's publication under the queue lock.
+    let result = unsafe { slot.result.get().read() };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
@@ -685,6 +696,50 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XApuGetResultCount),
         ],
     }
+}
+
+#[cfg(test)]
+#[test]
+fn out_of_order_worker_completion_only_publishes_the_ready_prefix() {
+    let input = ConnectInput {
+        process: DECODE_OPUS,
+        streams: 2,
+        commands_per_stream: 1,
+        memory: 16,
+        frames_per_output: 0,
+        options: 0,
+    };
+    let mut output = std::mem::MaybeUninit::uninit();
+    let mut handle = std::ptr::null_mut();
+    assert_eq!(XApuConnect(&input, output.as_mut_ptr(), &mut handle), S_OK);
+    // SAFETY: the connection stays live until both workers finish.
+    let connection = unsafe { &*handle };
+    let mut jobs = Vec::new();
+    for stream in 0..2 {
+        let id = CommandId { kind: NOTIFY, stream, sequence: 1, options: SIGNAL, context: 0 };
+        assert_eq!(enqueue(connection, id, Command::Notify, |_, job| jobs.push(job)), S_OK);
+    }
+    let second = jobs.pop().unwrap();
+    std::thread::spawn(move || run(second)).join().unwrap();
+    let mut out = std::mem::MaybeUninit::uninit();
+    assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
+    assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), PENDING_RESULTS);
+    let first = jobs.pop().unwrap();
+    let worker = std::thread::spawn(move || run(first));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while XApuGetResultCount(handle, std::ptr::null_mut()) != 2 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    for expected in 0..2 {
+        assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), S_OK);
+        // SAFETY: the successful dequeue initialized this result.
+        let stream = unsafe { out.assume_init() }.id.stream;
+        assert_eq!(stream, expected);
+    }
+    assert_eq!(connection.shared.owed.load(Ordering::Acquire), 0);
+    assert_eq!(XApuDisconnect(handle), S_OK);
+    worker.join().unwrap();
 }
 
 #[cfg(test)]

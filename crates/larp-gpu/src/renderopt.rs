@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
 fn enabled(var: &str) -> bool {
     // The other render options remain opt-in. They are independent of slot locking.
@@ -203,7 +203,7 @@ const MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
 
-struct Reaped {
+pub(crate) struct Reaped {
     resource: ID3D12Resource,
     bytes: u64,
 }
@@ -223,17 +223,18 @@ static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
 });
 static WAKE: Condvar = Condvar::new();
 
-fn last_bytes(resource: &ID3D12Resource) -> u64 {
-    if crate::host::references(resource) != 1 {
-        return 0;
+impl Reaped {
+    pub(crate) fn new(resource: ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Self {
+        let bytes = if crate::host::references(&resource) != 1 {
+            0
+        } else if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            desc.Width
+        } else {
+            let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
+            texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
+        };
+        Self { resource, bytes }
     }
-    // SAFETY: a live resource.
-    let desc = unsafe { resource.GetDesc() };
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        return desc.Width;
-    }
-    let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
-    texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
 }
 
 fn reaper() {
@@ -267,7 +268,6 @@ fn reaper() {
         for item in slice.drain(..) {
             drop(item.resource);
         }
-        crate::host::invalidate_target_views();
         {
             let mut backlog = lock(&BACKLOG);
             backlog.objects -= count;
@@ -279,11 +279,7 @@ fn reaper() {
 
 /// Drop fence-complete resources on the worker whenever its backlog has
 /// room. A full backlog or unavailable worker falls back to dropping here.
-pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
-    let mut resources = resources.into_iter().peekable();
-    if resources.peek().is_none() {
-        return;
-    }
+pub(crate) fn reap(items: Vec<Reaped>) {
     static STARTED: OnceLock<bool> = OnceLock::new();
     if !*STARTED.get_or_init(|| {
         std::thread::Builder::new()
@@ -296,12 +292,6 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     }) {
         return;
     }
-    let items: Vec<_> = resources
-        .map(|resource| Reaped {
-            bytes: last_bytes(&resource),
-            resource,
-        })
-        .collect();
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
     for item in items {
