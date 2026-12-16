@@ -471,6 +471,10 @@ export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
   'hdr',
+  'hdr_peak_brightness',
+  'hdr_black_level',
+  'hdr_brightness',
+  'hdr_paper_white',
   'resolution',
   'ultrawide',
   'allowTearing',
@@ -479,8 +483,12 @@ export const graphicsTabFields: string[] = [
   'gamma',
   'perfOverlay',
   'panel_scale',
+  'perf_alerts',
   'hidePipelineBanner',
 ]
+
+/** HDR picture sliders, used only while HDR10 is on. The first and last are in nits. */
+export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white']
 
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
@@ -549,10 +557,14 @@ export const friendlyDescriptions: Record<string, string> = {
   rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in your display settings first.',
+  hdr_peak_brightness: 'Set this to the peak brightness of your display.',
+  hdr_black_level: 'Lower gives deeper blacks. Raise it if shadows lose detail.',
+  hdr_brightness: 'Overall brightness of the picture in HDR.',
+  hdr_paper_white: 'Brightness of the HUD, menus and overlays in HDR.',
   resolution: '',
   frame_rate: '',
   upscaler: '',
-  upscaler_mode: '',
+  upscaler_mode: 'Auto selects Quality on Series S and Performance on Series X.',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
   neural_rendering_scale: 'At 25%, the model processes fewer pixels, but lighting and fine detail may look softer. Display resolution stays the same.',
@@ -617,6 +629,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+  ],
+  perf_alerts: [
+    { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'always', label: 'Always' },
+    { value: 'off', label: 'Off' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
@@ -748,9 +765,25 @@ export const icons = {
 // verified memory budgets for the output that the game actually creates.
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-function outputSize(profile: string, resolution: string): string {
+export function outputSize(profile: string, resolution: string): string {
   if (resolution !== 'default') return resolution
   return profile === 'series-s' ? '1920x1080' : '3840x2160'
+}
+
+export function fitBadges(key: string, launch: LaunchOptions): string[] {
+  switch (key) {
+    case 'ray_reconstruction':
+    case 'neural_rendering': return ['Experimental', 'Heavy VRAM']
+    case 'frame_warp': return ['Experimental']
+    case 'dlssPreset': return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
+    case 'frame_generation': return ['Heavy VRAM']
+    case 'console': return launch.console === 'series-x' ? ['Heavy VRAM'] : []
+    case 'resolution': {
+      const [w, h] = outputSize(launch.console, launch.resolution).split('x').map(Number)
+      return h >= 1440 || w * h >= 2560 * 1440 ? ['Heavy VRAM'] : []
+    }
+    default: return []
+  }
 }
 
 export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean): boolean {
@@ -760,15 +793,20 @@ export function allowsNative(profile: string, resolution: string, upscaler: stri
 }
 
 const renderScales = new Map([
-  ['default', 0.5], ['native', 1], ['ultra quality', 0.77], ['quality', 2 / 3],
+  ['native', 1], ['ultra quality', 0.77], ['quality', 2 / 3],
   ['balanced', 0.58], ['performance', 0.5], ['ultra performance', 1 / 3],
 ])
+
+export function defaultUpscalerMode(profile: string): string {
+  return profile === 'series-s' ? 'quality' : 'performance'
+}
 
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.
 export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean): string {
   const output = outputSize(profile, resolution)
   const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
-  const effective = mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
+  const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(profile)
+    : mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
   const scale = renderScales.get(effective)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
   const unit = backend === 'dlss' && scale === 1 ? 1 : 16
@@ -787,14 +825,20 @@ export function percentageSlider(choices: string[], value: string, fallback = '1
   return { index, min: 0, max, isDefault, text: choices[index] ?? fallback, pct: max ? 100 * index / max : 0 }
 }
 
-// Position zero restores the game camera. Every other position selects one
-// choice from the runtime's settings table, including the lowest angle.
-export function fovSlider(choices: string[], value: string, defaultLabel: string) {
+// Position zero restores the game camera (or the game's own HDR value). Every
+// other position selects one choice from the runtime's settings table,
+// including the lowest.
+export function fovSlider(
+  choices: string[],
+  value: string,
+  defaultLabel: string,
+  format = (choice: string) => `${choice}°`,
+) {
   const index = choices.indexOf(value) + 1
   const max = choices.length
   return {
     index, min: 0, max, isDefault: index === 0,
-    text: index ? `${choices[index - 1]}°` : defaultLabel,
+    text: index ? format(choices[index - 1]) : defaultLabel,
     pct: max ? 100 * index / max : 0,
   }
 }

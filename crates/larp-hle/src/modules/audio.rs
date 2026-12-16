@@ -486,27 +486,6 @@ fn tuning() -> &'static Tuning {
     })
 }
 
-/// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
-fn raise_for_audio() {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-    };
-
-    // SAFETY: the pseudo-handle refers to the calling thread.
-    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
-    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
-        type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
-        // SAFETY: the resolved System32 export has this signature. The class
-        // name is NUL-terminated and the registration lasts for this thread.
-        unsafe {
-            let set: SetCharacteristics = std::mem::transmute(address);
-            let mut index = 0;
-            !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
-        }
-    });
-    tracing::info!(critical, mmcss, "XMA decoder thread priority");
-}
-
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
 
 /// Scratch for each context, made before the mixer starts using the voices.
@@ -1279,10 +1258,11 @@ fn wake_decoder_slot(index: u32) {
                 .name(format!("larp XMA decoder {worker}"))
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
-                    super::placement::console_float_mode();
-                    if tuning().priority {
-                        raise_for_audio();
-                    }
+                    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
+                    // LARP_AUDIO_PRIORITY controls both priority and Pro Audio for XMA.
+                    let enabled = tuning().priority;
+                    let priority = enabled.then_some(THREAD_PRIORITY_TIME_CRITICAL);
+                    let _audio = super::placement::audio_thread(priority, "XMA", enabled);
                     #[cfg(feature = "diagnostics")]
                     if worker == 0 {
                         larp_gpu::on_report(count::report);

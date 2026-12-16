@@ -1,8 +1,9 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! ([`perf`]) in the top left corner, the pipelines' progress
+//! (`crate::pipeline`) in the middle of the top, and the performance
+//! advisor's alert or limiter bar ([`advisor`]) under it, each shown and
+//! hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -15,6 +16,7 @@
 //! on the recording threads. The performance panel is rasterized and
 //! uploaded by its own worker, so a present only records the copy.
 
+pub mod advisor;
 mod font;
 pub mod perf;
 
@@ -93,15 +95,20 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and,
+/// under that, the advisor's ([`show_alert`]): never over the F9 panel,
+/// made smaller to fit, and not drawn while the settings menu shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// In the middle of the top too, below the panel at [`Place::Top`]
+    /// while that one shows (the startup progress bar is never covered).
+    Alert = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Alert];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -110,7 +117,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -183,6 +190,21 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows the advisor's `panel` under the top's from the next present on.
+pub(crate) fn show_alert(panel: Panel) {
+    put(Place::Alert, panel);
+}
+
+/// Shows no advisor panel from the next present on.
+pub(crate) fn hide_alert() {
+    take_away(Place::Alert);
+}
+
+/// Whether the settings menu shows (its panel in the middle).
+pub(crate) fn menu_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
 }
 
 /// Whether a panel is to be drawn.
@@ -436,6 +458,14 @@ pub(crate) fn accent_rgb() -> [u8; 3] {
 
 pub(crate) fn ok_rgb() -> [u8; 3] {
     palette().ok
+}
+
+pub(crate) fn warn_rgb() -> [u8; 3] {
+    palette().warn
+}
+
+pub(crate) fn danger_rgb() -> [u8; 3] {
+    palette().danger
 }
 
 pub(crate) fn free_rgb() -> [u8; 3] {
@@ -733,13 +763,14 @@ fn half(v: f32) -> u16 {
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// made linear for the float one. HDR10 uploads use the paper white bits
+/// captured with the output, including when a worker draws the panel later.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
+pub(crate) unsafe fn encode_with_white(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, pq_white: Option<u32>) {
+    let pq = pq_white.map(f32::from_bits);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
@@ -803,7 +834,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, perf, raster, scale, size};
+    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode_with_white, perf, raster, scale, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -813,21 +844,53 @@ mod copy {
         output: Output,
         panel: Option<Prepared>,
         number: u64,
+        /// The panel of `number`, kept to fit it again when the room
+        /// around it changes (the advisor's, [`Place::Alert`]).
+        source: Panel,
+        /// The room `look` was fitted to; [`Room::default`] but for the
+        /// advisor's.
+        room: Room,
+        /// The look `panel` is drawn at; `None` when `source` fits nowhere.
+        /// Kept, so a panel that fits nowhere costs nothing at each present
+        /// until it, the output or its room changes.
+        look: Option<Look>,
     }
 
-    /// Both drawing paths key their uploads by the same snapshot. A size
-    /// change also prevents the worker from publishing an old F9 upload.
+    /// What the advisor's panel keeps clear of, in the output's pixels,
+    /// from the panels recorded before it in the same present: the F9
+    /// panel's right and bottom edges, and the bottom of the top's panel
+    /// (0 for a panel not drawn).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct Room {
+        reserve_alert: bool,
+        corner_right: u32,
+        corner_bottom: u32,
+        top_bottom: u32,
+    }
+
+    /// Both drawing paths key their uploads by the same snapshot. A size or
+    /// HDR paper white change also prevents publishing a stale F9 upload.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Output {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
         panel_percent: Option<u32>,
+        pq_white: Option<u32>,
     }
 
     impl Output {
-        fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT) -> Self {
-            Self { width, height, format, panel_percent: (place == Place::Corner).then(super::panel_scale) }
+        /// An existing HDR upload can stay visible while F9 redraws at a new
+        /// brightness. A resize, scale change or SDR transition must discard it.
+        pub(super) fn only_white_changed(self, next: Self) -> bool {
+            self.pq_white.is_some() && next.pq_white.is_some()
+                && self != next && Self { pq_white: next.pq_white, ..self } == next
+        }
+
+        fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT, hdr_white: Option<f32>) -> Self {
+            let panel_percent = (place == Place::Corner).then(super::panel_scale);
+            let pq_white = if format == DXGI_FORMAT_R10G10B10A2_UNORM { hdr_white.map(f32::to_bits) } else { None };
+            Self { width, height, format, panel_percent, pq_white }
         }
     }
 
@@ -852,7 +915,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -901,10 +964,85 @@ mod copy {
         None
     }
 
+    /// Where the advisor's panel goes, in the order tried.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Spot {
+        /// In the middle under the top's panel, moved right of the F9 panel
+        /// it would cover.
+        Beside,
+        /// Below the F9 panel.
+        Under,
+    }
+
+    const SPOTS: [Spot; 2] = [Spot::Beside, Spot::Under];
+
+    /// If even the smallest three-line alert cannot fit beside F9, borrow
+    /// just enough of F9's top inset to fit it underneath. Keep F9's text
+    /// size and upload unchanged, including on the off-present worker path.
+    fn corner_y(width: u32, height: u32, w: u32, h: u32, inset: u32, reserve_alert: bool) -> u32 {
+        if !reserve_alert {
+            return inset;
+        }
+        let small = Look::corner(0.5);
+        let pad = small.px(CORNER_INSET);
+        let alert_w = small.px(2 * small.margin + u32::from(super::advisor::ALERT_COLUMNS) * super::CELL_W);
+        if inset + w + alert_w + 2 * pad <= width {
+            return inset;
+        }
+        let alert_h = small.px(2 * small.margin + 3 * small.row);
+        inset.min(height.saturating_sub(h + alert_h + pad))
+    }
+
+    /// The advisor's look: the top's own size (100% of the desktop's text
+    /// scale), else smaller down to the glyph floor, at the first of
+    /// [`SPOTS`] it fits at some size. `None` if it fits nowhere.
+    fn fit_alert(panel: &Panel, output: Output, room: Room, dpi: u32, client_height: u32) -> Option<Look> {
+        let start = Look::corner(scale_for(dpi, client_height, output.height, 100));
+        let (w, h) = size(panel, &start);
+        for spot in SPOTS {
+            let mut look = start;
+            loop {
+                let (pw, ph, pad) = (look.px(w), look.px(h), look.px(CORNER_INSET));
+                if place_alert(output.width, output.height, room, spot, pw, ph, pad).is_some() {
+                    return Some(look);
+                }
+                if look.scale <= 0.5 {
+                    break;
+                }
+                look.scale = (look.scale - 1.0 / 16.0).max(0.5);
+            }
+        }
+        None
+    }
+
+    /// Where the advisor's panel of `w` x `h` pixels goes in a `width` x
+    /// `height` output at `spot`, `pad` from its edges; `None` if it does
+    /// not fit there.
+    fn place_alert(width: u32, height: u32, room: Room, spot: Spot, w: u32, h: u32, pad: u32) -> Option<(u32, u32)> {
+        let mut y = if room.top_bottom > 0 { room.top_bottom + pad / 2 } else { pad };
+        let mut left = pad;
+        let right = width.checked_sub(pad)?;
+        if room.corner_bottom > y {
+            match spot {
+                Spot::Beside => left = room.corner_right + pad,
+                Spot::Under => y = room.corner_bottom + pad / 2,
+            }
+        }
+        if left + w > right || y + h + pad / 2 > height {
+            return None;
+        }
+        Some((((width - w) / 2).clamp(left, right - w), y))
+    }
+
+    /// The first of [`SPOTS`] where the advisor's panel fits, and its place.
+    fn alert_at(width: u32, height: u32, room: Room, w: u32, h: u32, pad: u32) -> Option<(Spot, u32, u32)> {
+        SPOTS.into_iter().find_map(|spot| place_alert(width, height, room, spot, w, h, pad).map(|(x, y)| (spot, x, y)))
+    }
+
     fn prepare(
         host: &crate::host::Host,
         picture: &Picture,
-        format: DXGI_FORMAT,
+        output: Output,
         texel: Texel,
         inset: u32,
     ) -> Option<Prepared> {
@@ -914,7 +1052,7 @@ mod copy {
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: format,
+                Format: output.format,
                 Width: picture.width,
                 Height: picture.height,
                 Depth: 1,
@@ -922,7 +1060,7 @@ mod copy {
             },
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
-        unsafe { encode(picture, texel, data, pitch as usize) };
+        unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
         Some(Prepared { buffer, footprint, inset })
     }
 
@@ -931,7 +1069,7 @@ mod copy {
         let format = output.format;
         let look = corner_look(panel, output)?;
         let picture = raster(panel, look);
-        prepare(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
+        prepare(host, &picture, output, texel(format)?, look.px(CORNER_INSET))
     }
 
     /// Records into `list` the copies of the panels shown into `back` (in
@@ -948,64 +1086,117 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+        // The settings menu has the advisor's `Limiter:` row itself: no
+        // alert or bar over the game while it shows.
+        let menu = shown(Place::Middle);
+        let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
+        let mut buffers = Vec::new();
+        // All visible panels share one snapshot, even during a live adjustment.
+        let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
+        // In `PLACES`' order: the advisor's panel after those it avoids.
+        for place in PLACES {
+            let visible = match place {
+                Place::Middle => menu,
+                Place::Alert => room.reserve_alert,
+                _ => shown(place),
+            };
+            if !visible {
+                continue;
+            }
+            let output = Output::new(place, width, height, format, hdr_white);
+            let Some((buffer, [x, y, w, h])) = record_one(host, list, back, output, texel, place, room) else {
+                continue;
+            };
+            match place {
+                Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
+                Place::Top => room.top_bottom = y + h,
+                Place::Middle | Place::Alert => {}
+            }
+            buffers.push(buffer);
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
     /// [`record`] for the panel at `place`.
-    #[allow(clippy::too_many_arguments)]
     fn record_one(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
-        format: DXGI_FORMAT,
+        output: Output,
         texel: Texel,
-        width: u32,
-        height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
-        let output = Output::new(place, width, height, format);
+        room: Room,
+    ) -> Option<(ID3D12Resource, [u32; 4])> {
+        let Output { width, height, .. } = output;
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn(output)?;
-            return record_prepared(list, back, width, height, place, &ready);
+            return record_prepared(list, back, width, height, place, room, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
-        }
-        let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
-        let look_of = |panel: &Panel| match place {
-            Place::Middle => {
-                let s = scale(panel, width, height);
-                (s > 0).then(|| Look::menu(s))
-            }
-            Place::Corner | Place::Top => corner_look(panel, output),
-        };
-        if let Some((number, panel)) = changed_panel(place, d.number) {
-            // An unrenderable replacement must not freeze the old panel.
-            // Keep retrying transient upload failures on the next present.
-            d.panel = None;
-            let look = look_of(&panel)?;
-            let picture = raster(&panel, look);
+        let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
+        if d.panel.is_none() {
+            // A panel that fits nowhere returns here until it, the output
+            // or its room changes. A failed upload is tried again at the
+            // next present.
+            let look = d.look?;
+            let picture = raster(&d.source, look);
             let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-            d.panel = Some(prepare(host, &picture, format, texel, inset)?);
-            d.number = number;
+            d.panel = Some(prepare(host, &picture, output, texel, inset)?);
         }
-        record_prepared(list, back, width, height, place, d.panel.as_ref()?)
+        record_prepared(list, back, width, height, place, room, d.panel.as_ref()?)
     }
 
+    /// Cache the generation even when it cannot fit. Changing output or
+    /// available space refits the retained source without cloning it again.
+    fn fit_panel(
+        drawn: &mut Option<Drawn>,
+        place: Place,
+        output: Output,
+        room: Room,
+        changed: impl FnOnce(u64) -> Option<(u64, Panel)>,
+    ) -> Option<&mut Drawn> {
+        let room = if place == Place::Alert { room } else { Room::default() };
+        let number = drawn.as_ref().map_or(0, |d| d.number);
+        if let Some((number, source)) = changed(number) {
+            // Even an unrenderable replacement invalidates the old upload.
+            *drawn = Some(Drawn { output, panel: None, number, source, room, look: None });
+        } else if drawn.as_ref().is_some_and(|d| d.output == output && d.room == room) {
+            return drawn.as_mut();
+        }
+        let d = drawn.as_mut()?;
+        let look = match place {
+            Place::Middle => {
+                let s = scale(&d.source, output.width, output.height);
+                (s > 0).then(|| Look::menu(s))
+            }
+            Place::Corner | Place::Top => corner_look(&d.source, output),
+            Place::Alert => {
+                let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
+                fit_alert(&d.source, output, room, dpi, client_height)
+            }
+        };
+        // Moving an unchanged picture does not require another upload.
+        if d.output != output || d.look != look {
+            d.panel = None;
+        }
+        d.output = output;
+        d.room = room;
+        d.look = look;
+        Some(d)
+    }
+
+    /// Records the copy of `panel` at `place`; the buffer copied from, and
+    /// where it went: x, y, width and height.
     fn record_prepared(
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         width: u32,
         height: u32,
         place: Place,
+        room: Room,
         panel: &Prepared,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<(ID3D12Resource, [u32; 4])> {
         let Prepared { buffer, footprint, inset } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
@@ -1014,8 +1205,9 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1033,7 +1225,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some((buffer.clone(), [x, y, f.Width, f.Height]))
     }
 
     #[cfg(test)]
@@ -1055,17 +1247,66 @@ mod copy {
 
         #[test]
         fn only_f9_uploads_are_invalidated_by_a_panel_scale_change() {
-            let output = |place| Output::new(place, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM);
+            let output = |place| Output::new(place, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, None);
             let original = PLACES.map(output);
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner] = PLACES.map(output);
+                let [menu, corner, banner, alert] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
                 assert_eq!(corner == original[1], kept == 100);
                 assert_eq!(menu, original[0]);
                 assert_eq!(banner, original[2]);
+                assert_eq!(alert, original[3]);
             }
+        }
+
+        #[test]
+        fn sdr_ten_bit_overlay_uses_display_values_without_a_pq_snapshot() {
+            let picture = Picture { width: 1, height: 1, pixels: vec![[255, 128, 0]] };
+            let mut word = 0u32;
+            // SAFETY: one writable R10G10B10A2 texel.
+            unsafe { encode_with_white(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4, None) };
+            assert_eq!(word, 1023 | (513 << 10) | (3 << 30));
+        }
+
+        #[test]
+        fn paper_white_rekeys_all_hdr10_panels_only() {
+            for place in PLACES {
+                let output = |format, white| Output::new(place, 1920, 1080, format, white);
+                let hdr = |white| output(DXGI_FORMAT_R10G10B10A2_UNORM, white);
+                let old = hdr(Some(150.0));
+                let new = hdr(Some(203.0));
+                assert_ne!(old, new);
+                assert_eq!(old.pq_white, Some(150.0f32.to_bits()));
+                assert_eq!(new.pq_white, Some(203.0f32.to_bits()));
+                assert_eq!(hdr(None).pq_white, None);
+                for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+                    assert_eq!(output(format, Some(203.0)).pq_white, None);
+                }
+            }
+        }
+
+        #[test]
+        fn delayed_corner_upload_uses_the_captured_white() {
+            let picture = Picture { width: 1, height: 1, pixels: vec![[255; 3]] };
+            let snapshot = |white| Output::new(Place::Corner, 1920, 1080, DXGI_FORMAT_R10G10B10A2_UNORM, white);
+            let old = snapshot(Some(150.0));
+            // The panel-scale test can change the global scale concurrently.
+            let new = Output { panel_percent: old.panel_percent, ..snapshot(Some(203.0)) };
+            assert!(old.only_white_changed(new));
+            assert!(!old.only_white_changed(snapshot(None)));
+            assert!(!old.only_white_changed(Output { width: 1280, ..new }));
+            assert!(!old.only_white_changed(Output { panel_percent: None, ..new }));
+            let pixel = |output: Output| {
+                let mut word = 0u32;
+                // SAFETY: the single pixel occupies the entire four-byte destination.
+                unsafe { encode_with_white(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4, output.pq_white) };
+                word
+            };
+            assert_eq!(pixel(new), crate::hdr::pq_word([255; 3], 203.0));
+            assert_eq!(pixel(old), crate::hdr::pq_word([255; 3], 150.0));
+            assert_eq!(pixel(snapshot(None)), u32::MAX);
         }
 
         #[test]
@@ -1073,7 +1314,7 @@ mod copy {
             let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
             let panel = Panel { columns: 30, rows: vec![row; 40] };
             let fit = |width, height, dpi, panel_percent| {
-                let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent };
+                let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent, pq_white: None };
                 fit_corner(&panel, output, dpi, height)
             };
             for scale in [0.5, 0.5625, 0.75, 0.9375, 1.125, 1.5] {
@@ -1094,6 +1335,150 @@ mod copy {
             }
             assert!(fit(1280, 720, 192, None).is_none());
             assert!(fit(640, 360, 96, Some(200)).is_none());
+        }
+
+        /// Where the advisor's panel goes beside the F9 panel (at `f9`'s
+        /// size, `None` hidden) and the top's (`top`): its look and its
+        /// place, and the rectangles of F9 and of the top.
+        struct Laid {
+            look: Look,
+            spot: Spot,
+            rect: [u32; 4],
+            f9: Option<[u32; 4]>,
+            top: Option<[u32; 4]>,
+        }
+
+        fn lay_out_alert(
+            alert: &Panel,
+            (width, height, dpi): (u32, u32, u32),
+            f9: Option<(&Panel, u32)>,
+            top: Option<&Panel>,
+        ) -> Laid {
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let mut room = Room::default();
+            let f9 = f9.map(|(panel, percent)| {
+                let output = Output { width, height, format, panel_percent: Some(percent), pq_white: None };
+                let look = fit_corner(panel, output, dpi, height).expect("F9 fits");
+                let (w, h) = size(panel, &look);
+                let inset = look.px(CORNER_INSET);
+                let y = corner_y(width, height, look.px(w), look.px(h), inset, true);
+                let rect = [inset, y, look.px(w), look.px(h)];
+                (room.corner_right, room.corner_bottom) = (rect[0] + rect[2], rect[1] + rect[3]);
+                rect
+            });
+            let top = top.map(|panel| {
+                let output = Output { width, height, format, panel_percent: None, pq_white: None };
+                let look = fit_corner(panel, output, dpi, height).expect("the top fits");
+                let (w, h) = size(panel, &look);
+                let rect = [(width - look.px(w)) / 2, look.px(CORNER_INSET), look.px(w), look.px(h)];
+                room.top_bottom = rect[1] + rect[3];
+                rect
+            });
+            let output = Output { width, height, format, panel_percent: None, pq_white: None };
+            let look = fit_alert(alert, output, room, dpi, height)
+                .unwrap_or_else(|| panic!("the alert fits {width}x{height} {dpi} DPI {room:?}"));
+            let (w, h) = size(alert, &look);
+            let (w, h, pad) = (look.px(w), look.px(h), look.px(CORNER_INSET));
+            let (spot, x, y) = alert_at(width, height, room, w, h, pad).expect("the fitted look has a place");
+            Laid { look, spot, rect: [x, y, w, h], f9, top }
+        }
+
+        #[test]
+        fn the_advisor_panel_shrinks_to_fit_and_never_covers_f9_or_the_top() {
+            use super::super::advisor::{Cause, alert_panel};
+            let alert = alert_panel(Cause::Shaders { left: 999_999 });
+            let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
+            let simple = Panel { columns: 30, rows: vec![row.clone(); 4] };
+            let medium = Panel { columns: 30, rows: vec![row.clone(); 12] };
+            let full = Panel { columns: 30, rows: vec![row; 40] };
+            let progress = Panel { columns: 40, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 3] };
+            let apart = |a: [u32; 4], b: [u32; 4]| {
+                a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]
+            };
+            for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                for dpi in [96, 168, 192] {
+                    for f9 in [None, Some(&simple), Some(&medium), Some(&full)] {
+                        for percent in 100..=200 {
+                            for top in [None, Some(&progress)] {
+                                let at = (width, height, dpi);
+                                let laid = lay_out_alert(&alert, at, f9.map(|p| (p, percent)), top);
+                                let Laid { look, spot, rect, .. } = laid;
+                                let case = format!("{width}x{height} {dpi} DPI F9 {percent}% {spot:?} {look:?} {rect:?}");
+                                assert!(look.scale >= 0.5, "{case}");
+                                assert!(rect[0] + rect[2] <= width && rect[1] + rect[3] <= height, "{case}");
+                                // The startup progress bar is never covered.
+                                assert!(laid.top.is_none_or(|t| apart(rect, t)), "{case} covers the top");
+                                assert!(laid.f9.is_none_or(|f| apart(rect, f)), "{case} covers F9");
+                            }
+                        }
+                    }
+                }
+            }
+            // 1080p at 96 DPI alone: the top's own size, in the middle.
+            let laid = lay_out_alert(&alert, (1920, 1080, 96), None, None);
+            assert_eq!((laid.look.scale, laid.spot), (0.75, Spot::Beside));
+            assert_eq!(laid.rect[0], (1920 - laid.rect[2]) / 2);
+            // At 720p the middle would cover F9: the same size, moved right.
+            let laid = lay_out_alert(&alert, (1280, 720, 96), Some((&full, 100)), None);
+            let f9 = laid.f9.unwrap();
+            assert_eq!((laid.look.scale, laid.spot), (0.75, Spot::Beside));
+            assert!(laid.rect[0] > (1280 - laid.rect[2]) / 2 && laid.rect[0] >= f9[0] + f9[2]);
+            // At 200% desktop DPI and a 200% F9 it gets smaller beside it.
+            let laid = lay_out_alert(&alert, (1920, 1080, 192), Some((&full, 200)), None);
+            assert!(laid.look.scale < scale_for(192, 1080, 1080, 100), "{:?}", laid.look);
+            assert_eq!(laid.spot, Spot::Beside);
+        }
+
+        #[test]
+        fn failed_geometry_keeps_the_generation_until_it_can_fit() {
+            use super::super::advisor::{Cause, alert_panel};
+            let tiny = Output { width: 320, height: 200, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent: None, pq_white: None };
+            let normal = Output { width: 1280, height: 720, ..tiny };
+            let mut drawn = None;
+            let mut snapshots = 0;
+            let mut fit = |generation, output, room| {
+                let d = fit_panel(&mut drawn, Place::Alert, output, room, |seen| {
+                    (seen != generation).then(|| {
+                        snapshots += 1;
+                        (generation, alert_panel(Cause::Shaders { left: 20 }))
+                    })
+                });
+                d.unwrap().look
+            };
+            for _ in 0..100 {
+                assert_eq!(fit(1, tiny, Room::default()), None);
+            }
+            assert!(fit(1, normal, Room::default()).is_some());
+            let blocked = Room { corner_right: 1200, corner_bottom: 720, ..Room::default() };
+            assert_eq!(fit(1, normal, blocked), None);
+            assert!(fit(1, normal, Room::default()).is_some());
+            assert!(fit(2, normal, Room::default()).is_some());
+            assert_eq!(snapshots, 2);
+        }
+
+        #[test]
+        fn the_advisor_panel_goes_under_f9_only_when_it_fits_nowhere_beside() {
+            let alert = Panel { columns: 84, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 3] };
+            let room = Room { corner_right: 900, corner_bottom: 300, ..Room::default() };
+            let output = Output { width: 1280, height: 720, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent: None, pq_white: None };
+            let look = fit_alert(&alert, output, room, 96, 720).unwrap();
+            // Under F9 it keeps the top's own size.
+            assert_eq!(look.scale, 0.75);
+            let (w, h) = size(&alert, &look);
+            let (w, h, pad) = (look.px(w), look.px(h), look.px(CORNER_INSET));
+            assert_eq!(place_alert(1280, 720, room, Spot::Beside, w, h, pad), None);
+            let (spot, _, y) = alert_at(1280, 720, room, w, h, pad).unwrap();
+            assert_eq!(spot, Spot::Under);
+            assert!(y >= room.corner_bottom);
+            // When neither direction fits, never paint over another panel.
+            let room = Room { corner_bottom: 700, ..room };
+            assert_eq!(fit_alert(&alert, output, room, 96, 720), None);
+            // The same F9 upload leaves enough space by moving up 17 px.
+            assert_eq!(corner_y(1280, 720, 864, 648, 36, false), 36);
+            assert_eq!(corner_y(1280, 720, 864, 648, 36, true), 19);
+            // Too small an output fits it nowhere.
+            let tiny = Output { width: 320, height: 200, ..output };
+            assert_eq!(fit_alert(&alert, tiny, Room::default(), 96, 200), None);
         }
     }
 }

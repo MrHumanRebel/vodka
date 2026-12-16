@@ -1,5 +1,7 @@
 //! The Play card uses the same child-scoped evidence as the legacy exit notice.
-use super::{Diagnostics, Kind, StartupError, fault_site, loader_failure_header, trapped_import};
+use super::{
+    Diagnostics, Kind, StartupError, fault_site, loader_failure_header, primary_exception, trapped_import,
+};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -13,8 +15,13 @@ enum Confidence {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Crash {
     pub(super) id: &'static str,
+    /// How the process ended.
     exit_code: Option<u32>,
+    /// The unhandled exception this child reported before it ended with
+    /// another status (0xC0000409 after an access violation), if any.
+    exception_code: Option<u32>,
     faulting_module: Option<String>,
+    faulting_offset: Option<u64>,
     likely_cause: &'static str,
     next_steps: Vec<&'static str>,
     confidence: Confidence,
@@ -116,13 +123,18 @@ pub(super) fn classify(
     // stack frames. fault_site checks only matching unhandled headers.
     let lower = tail.to_ascii_lowercase();
     let lower_header = header.to_ascii_lowercase();
-    let site = fault_site(&lower, hex);
-    let module = site.map(|(name, _)| name).filter(|name| {
+    // Keep the exit status and this child's primary exception apart: rules
+    // about the fault follow the exception, rules about the exit the status.
+    let primary = primary_exception(hex, &lower);
+    let fault = primary.map_or(hex, |(code, _)| code);
+    let site = primary.map_or_else(|| fault_site(&lower, hex), |(_, site)| site);
+    let site = site.filter(|(name, _)| {
         name.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     });
+    let module = site.map(|(name, _)| name);
     let evidence = Evidence {
-        code: hex,
+        code: fault,
         module,
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
         import,
@@ -134,7 +146,7 @@ pub(super) fn classify(
             && ((diagnostics.panic.is_some() && tail.is_empty())
                 || tail.starts_with("larp: panic on thread ")),
         archive: diagnostics.archive_hint(Kind::Play, code).is_some(),
-        watchdog: matches!(hex, ACCESS | 0x8000_0003)
+        watchdog: matches!(fault, ACCESS | 0x8000_0003)
             && site.is_some_and(|(name, offset)| {
                 name.starts_with("larp-image-")
                     && name.ends_with(".dll")
@@ -153,7 +165,9 @@ pub(super) fn classify(
     Crash {
         id,
         exit_code,
+        exception_code: primary.map(|(code, _)| code),
         faulting_module: module.map(str::to_owned),
+        faulting_offset: site.map(|(_, offset)| offset),
         likely_cause,
         next_steps,
         confidence,
@@ -266,6 +280,145 @@ mod tests {
         assert_eq!(value["confidence"], "unknown");
         assert!(value["likelyCause"].is_string());
         assert!(value["nextSteps"].as_array().unwrap().len() >= 2);
+    }
+
+    const FAST_FAIL: u32 = 0xc000_0409;
+    const DRIVER_AV: &str =
+        "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)";
+
+    /// #2624: a first-chance and then an unhandled access violation in the
+    /// driver, its registers and frames, the title's output, then crash
+    /// reporter lines, and the process ends with 0xC0000409.
+    fn issue_2624_stderr() -> Vec<String> {
+        let first = DRIVER_AV.replace("unhandled", "first-chance");
+        let mut lines = vec![first.clone(), "  rax 0x0 rbx 0x444".into()];
+        let frames = ["nvwgf2umx.dll+0x460be7", "nvwgf2umx.dll+0x7c8bc7", "vodka.exe+0x5e6b71", "vodka.exe+0x5e5ab6"];
+        lines.extend(frames.iter().enumerate().map(|(i, f)| format!("  #{i:<2} {f}")));
+        lines.push(DRIVER_AV.into());
+        lines.push("  rax 0x0 rbx 0x444".into());
+        lines.extend(frames.iter().enumerate().map(|(i, f)| format!("  #{i:<2} {f}")));
+        lines.push("  title said: frame 1234".into());
+        lines.push("crash reporter: writing a minidump".into());
+        lines.push("larp: crash reporter finished, unhandled exception reports: 1".into());
+        lines.push("thread 'main' panicked at the crash reporter".into());
+        lines
+    }
+
+    #[test]
+    fn fail_fast_after_a_driver_fault_reports_both_codes_and_the_site() {
+        let lines = issue_2624_stderr();
+        let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+        let crash = card(FAST_FAIL, &lines, Some(0x10de));
+        assert_eq!(crash.id, "frame-gen");
+        assert_eq!(crash.exit_code, Some(FAST_FAIL));
+        assert_eq!(crash.exception_code, Some(ACCESS));
+        assert_eq!(crash.faulting_module.as_deref(), Some("nvwgf2umx.dll"));
+        assert_eq!(crash.faulting_offset, Some(0x460be7));
+        let value = serde_json::to_value(&crash).unwrap();
+        assert_eq!(value["exitCode"], FAST_FAIL);
+        assert_eq!(value["exceptionCode"], ACCESS);
+        assert_eq!(value["faultingOffset"], 0x460be7);
+
+        // The same child's crash file record: registers, frames, title output.
+        let record = format!(
+            "unix time 19, process 42\n{DRIVER_AV}\n  rax 0x0\n  #0  nvwgf2umx.dll+0x460be7\n  #1  nvwgf2umx.dll+0x7c8bc7\n  \
+             title said: frame 1234\nunix time 20, process 142\nlarp: host GPU failure: unrelated\n"
+        );
+        let tail = super::super::latest_crash_record(&record, 42, 17).unwrap();
+        let from_file = classify(Some(FAST_FAIL as i32), &Diagnostics::default(), tail, None, None);
+        assert_eq!((from_file.id, from_file.exception_code), ("frame-gen", Some(ACCESS)));
+        assert_eq!(from_file.faulting_module.as_deref(), Some("nvwgf2umx.dll"));
+
+        // The message is the one for the fault itself, as translated.
+        let message = super::super::diagnose_run(Kind::Play, Some(FAST_FAIL as i32), None, tail);
+        assert_eq!(message, super::super::diagnose_run(Kind::Play, Some(ACCESS as i32), None, tail));
+        assert!(message.contains("NVIDIA / Frame Gen driver") && !message.contains("This code alone"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fail_fast_exit_uses_the_latest_matching_child_record() {
+        use crate::process::{RunReport, diagnose_exit};
+        use std::{fs, os::windows::process::ExitStatusExt, process::ExitStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("7952987A");
+        fs::create_dir(&data).unwrap();
+        let other = "larp: unhandled exception 0xc0000005 at other.dll+0x12";
+        let records = format!(
+            "unix time 16, process 42\n{other}\nunix time 18, process 42\n{other}\n\
+             unix time 19, process 42\n{DRIVER_AV}\n  #0  other.dll+0x21\n\
+             unix time 20, process 142\n{other}\n"
+        );
+        fs::write(data.join("crashes.log"), records).unwrap();
+        let report = RunReport {
+            exit: ExitStatus::from_raw(FAST_FAIL),
+            pid: 42,
+            started: 17,
+            unknown_prepare: false,
+            compatibility_mode: false,
+            diagnostics: Diagnostics::default(),
+        };
+        let (message, startup, crash) = diagnose_exit(Kind::Play, &report, temp.path(), temp.path(), None);
+        let crash = crash.unwrap();
+        assert_eq!(startup, None);
+        assert!(message.contains("NVIDIA / Frame Gen driver"));
+        assert_eq!((crash.exit_code, crash.exception_code), (Some(FAST_FAIL), Some(ACCESS)));
+        assert_eq!(crash.faulting_module.as_deref(), Some("nvwgf2umx.dll"));
+        assert_eq!(crash.faulting_offset, Some(0x460be7));
+    }
+
+    #[test]
+    fn fail_fast_after_a_watchdog_fault_keeps_the_watchdog_rule() {
+        let av = "larp: unhandled exception 0xc0000005 at larp-image-abc.dll+0x23cf683";
+        let crash = card(FAST_FAIL, &[av], None);
+        assert_eq!((crash.id, crash.exit_code, crash.exception_code), ("watchdog", Some(FAST_FAIL), Some(ACCESS)));
+        // A fault without a site still names the primary code.
+        let crash = card(FAST_FAIL, &["larp: unhandled exception 0xc0000005 at 0x7ff612340000"], None);
+        assert_eq!((crash.id, crash.exception_code, crash.faulting_module), ("access", Some(ACCESS), None));
+    }
+
+    #[test]
+    fn lone_fail_fast_and_handled_exceptions_name_nothing() {
+        for lines in [
+            &[][..],
+            &["larp: first-chance exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)"],
+            &["larp: first-chance exception 0x80000003 at larp-image-abc.dll+0x2219650", "  #0  nvwgf2umx.dll+0x1"],
+            &["  title said: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7"],
+        ] {
+            let crash = card(FAST_FAIL, lines, Some(0x10de));
+            assert_eq!(crash.id, "unknown", "{lines:?}");
+            assert_eq!((crash.exception_code, crash.faulting_module, crash.faulting_offset), (None, None, None));
+            let tail = lines.join("\n");
+            let message = super::super::diagnose_run(Kind::Play, Some(FAST_FAIL as i32), None, &tail);
+            assert!(message.contains("This code alone"), "{message}");
+        }
+        // A fail-fast reported as the unhandled exception itself is one code.
+        let own = card(FAST_FAIL, &["larp: unhandled exception 0xc0000409 at other.dll+0x1234"], None);
+        assert_eq!((own.exception_code, own.faulting_module.as_deref()), (None, Some("other.dll")));
+        // Another exit status never borrows an earlier fault.
+        let crash = card(1, &[DRIVER_AV], None);
+        assert_eq!((crash.exception_code, crash.faulting_module), (None, None));
+    }
+
+    #[test]
+    fn earlier_children_never_supply_the_primary_fault() {
+        let earlier = format!(
+            "unix time 16, process 42\n{DRIVER_AV}\n  #0  nvwgf2umx.dll+0x460be7\n\
+             unix time 18, process 41\n{DRIVER_AV}\n  #0  nvwgf2umx.dll+0x460be7\n"
+        );
+        // The same process ID from an earlier launch, and another process.
+        assert_eq!(super::super::latest_crash_record(&earlier, 42, 17), None);
+        // This child's own later record without a fault replaces nothing.
+        let later = format!("{earlier}unix time 19, process 42\nlarp: panic on thread \"main\": stopped\n");
+        let tail = super::super::latest_crash_record(&later, 42, 17).unwrap();
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.panic = Some("panicked at stopped".into());
+        let crash = classify(Some(FAST_FAIL as i32), &diagnostics, tail, None, None);
+        assert_eq!((crash.id, crash.exception_code, crash.faulting_module), ("panic", None, None));
+        // On stderr a later fault replaces an earlier one of the same child.
+        let crash = card(FAST_FAIL, &[DRIVER_AV, "larp: unhandled exception 0xc0000409 at vodka.exe+0x10"], None);
+        assert_eq!((crash.exception_code, crash.faulting_module.as_deref()), (None, Some("vodka.exe")));
     }
 
     #[test]

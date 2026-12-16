@@ -2197,7 +2197,10 @@ fn eval_pad(
     // while keeping steering, throttle and brake available.
     let driving_buttons = driving && !radial_wheel;
     let driving_shortcuts = driving_buttons && !cinematic && !quick_nav_held;
-    let horn_active = driving_shortcuts && b.horn != 0;
+    // Keep Horn active in scripted / cinematic vehicle cameras so mission
+    // prompts (e.g., honking to signal a passenger) remain reachable while
+    // Ctrl stays reserved for leaning. Still yield to radial wheel and Quick Nav.
+    let horn_active = driving_buttons && !quick_nav_held && b.horn != 0;
     let handbrake_active = driving_shortcuts && seat == Seat::Driver && b.handbrake != 0;
     let piloting = flying && !quick_nav_held;
     let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
@@ -2316,6 +2319,10 @@ fn eval_pad(
         // VehicleAim is handled separately from the brake. Cinematic cameras
         // keep the original triggers for the speed prompts.
         if cinematic {
+            if vehicle_actions != 0 {
+                let (mapped, _, _) = gameplay_controls.route(vehicle_actions, 0.0, 0.0);
+                buttons |= mapped;
+            }
             left_trigger = left_trigger.max(move_down);
             right_trigger = right_trigger.max(move_up);
         } else {
@@ -4571,6 +4578,30 @@ mod tests {
         }
         let numpad = parse("LS = Num2\n").unwrap();
         assert_eq!(press(&numpad, 0x62).buttons, LEFT_STICK);
+    }
+
+    #[test]
+    fn cinematic_horn_yields_to_navigation_wheels_and_passenger_bindings() {
+        let press = |b: &Bindings, seat, cinematic, wheel, keys: &[KeyState]| {
+            eval_pad(
+                b, |vk| key_held(keys, vk), keys, seat, cinematic, wheel,
+                UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+            )
+        };
+        let stock = stock_bindings();
+        let pad = press(&stock, Seat::Driver, true, false, &[ks(b'N'), ks(b'W'), ks(0xA2)]);
+        assert_eq!(pad.buttons, LEFT_STICK);
+        assert_eq!((pad.right_trigger, pad.left_y), (1.0, -1.0));
+
+        let shared = parse("Horn = E\nDpadRight = E, Right\nDpadDown = Down\n").unwrap();
+        let e = [ks(b'E')];
+        for cinematic in [false, true] {
+            assert_eq!(press(&shared, Seat::Driver, cinematic, false, &e).buttons, LEFT_STICK);
+            assert_eq!(press(&shared, Seat::Driver, cinematic, true, &e).buttons, RIGHT);
+            assert_eq!(press(&shared, Seat::Passenger, cinematic, false, &e).buttons, RIGHT);
+            let nav = press(&shared, Seat::Driver, cinematic, false, &[ks(b'E'), ks(40)]);
+            assert_eq!(nav.buttons, DOWN | RIGHT);
+        }
     }
 
     #[test]

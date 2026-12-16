@@ -1563,6 +1563,7 @@ impl Views {
 }
 
 /// The title released `resource`: the views naming it go stale.
+/// Run after `poolheap::gone`, which still needs the resource's view keys.
 pub(crate) fn forget(resource: usize) {
     WAITING
         .lock()
@@ -1575,6 +1576,7 @@ pub(crate) fn forget(resource: usize) {
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut staged = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1595,8 +1597,15 @@ pub(crate) fn forget(resource: usize) {
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
-        stage::forgot(i, generation);
+        if stage::forgot(i, generation) {
+            staged.push((i, generation));
+        }
     }
+    // `take_kept` may hold `e.kept` while locking `VIEWS` in `view_at`, so
+    // entry retirement must happen after dropping `VIEWS`.
+    drop(ended);
+    drop(views);
+    stage::retire_released(&staged);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold

@@ -164,7 +164,8 @@ async function refreshSettings(report = false): Promise<void> {
   try {
     const snapshot = await invoke<Values>('load_settings', { dataDir: state.config.paths.dataDir })
     if (request !== state.settingsRequest) return
-    const changed = JSON.stringify(snapshot) !== JSON.stringify(state.values)
+    const changed = !state.settingsLoaded || JSON.stringify(snapshot) !== JSON.stringify(state.values)
+    state.settingsLoaded = true
     state.values = snapshot
     if (changed) {
       if (state.tab === 'Play') views.updateQuickGraphics()

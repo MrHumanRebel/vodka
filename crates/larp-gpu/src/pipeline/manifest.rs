@@ -78,7 +78,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEX_BLOCK_MB",
     "LARP_RECORD_PRIORITY",
     "LARP_TITLE_PRIORITY_MAX",
+    "LARP_CORES",
+    "LARP_AUDIO_CORES",
     "LARP_AUDIO_LOGICAL_CAP",
+    "LARP_AUDIO_MMCSS",
     "LARP_AUDIO_TIMING",
     "LARP_MIXER_CADENCE",
     "LARP_THIN_PRIORITY",
@@ -87,6 +90,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_RECORD_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
+    "LARP_THIN_STREAM_YIELD",
     "LARP_THIN_TRACE_MS",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
@@ -95,6 +99,13 @@ const RUNTIME_ONLY: &[&str] = &[
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
     "LARP_PIPELINE_RECOVERY",
+    // How a submission is split for the queue (`host::sendprep`).
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_DEFER_CLOSE",
+    "VODKA_BATCH_DETILE",
+    "LARP_SYNC_LOG",
     "LARP_NV_COMPILER_PRIO",
     "LARP_LAZY_PIPELINES",
     "LARP_LAZY_DRAWN_REPLAY",
@@ -109,7 +120,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
-    "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS",
+    "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -151,6 +162,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_HDR_MAX_NITS",
+    "LARP_HDR_REFRESH",
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
@@ -186,6 +200,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRANSITION_RUNS",
     "LARP_COALESCE_LIST_BARRIERS",
     "LARP_STRIPED_SWEEP",
+    "LARP_VIEW_STRIPES",
     "LARP_UPLOAD_TAILS",
     "LARP_SHED_DXIL",
     "LARP_COMPACT_TEXTURES",
@@ -926,6 +941,21 @@ mod tests {
     }
 
     #[test]
+    fn view_stripes_only_changes_runtime_locking() {
+        let base = parts();
+        let with = |key: &str, value: &str| {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            changed.identity()
+        };
+        let absent = base.identity();
+        assert_eq!(with("LARP_VIEW_STRIPES", "0"), absent);
+        assert_eq!(with("LARP_VIEW_STRIPES", "1"), absent);
+        assert_eq!(with("Larp_View_Stripes", "1"), absent);
+        assert_ne!(with("LARP_VIEW_STRIPES_EXTRA", "1"), absent);
+    }
+
+    #[test]
     fn runtime_changes_reuse_entries_but_description_inputs_do_not() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
@@ -935,21 +965,23 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
+            "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
-            "LARP_TITLE_PRIORITY_MAX", "LARP_AUDIO_LOGICAL_CAP", "LARP_AUDIO_TIMING",
+            "LARP_TITLE_PRIORITY_MAX", "LARP_CORES", "LARP_AUDIO_CORES", "LARP_AUDIO_LOGICAL_CAP",
+            "LARP_AUDIO_MMCSS", "LARP_AUDIO_TIMING",
             "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX",
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
-            "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS",
+            "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
-            "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
+            "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
             "LARP_CAPTURE_FRAMES",
@@ -968,6 +1000,7 @@ mod tests {
             "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
+            "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -980,6 +1013,7 @@ mod tests {
             "LARP_FSR_PATH_EXTRA",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
+            "LARP_SEND_AS_PREPARED_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");

@@ -7,6 +7,7 @@ pub(crate) use detect as for_diagnostics;
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    pub arch: String,
     pub vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
     pub logical_cores: usize,
@@ -14,9 +15,97 @@ pub struct Hardware {
     pub driver: Option<String>,
 }
 
+pub(crate) fn architecture(name: Option<&str>) -> String {
+    adapter_family(name.unwrap_or_default()).into()
+}
+
+// Keep this classifier in sync with larp-gpu's overlay/advisor.rs.
+fn adapter_family(adapter: &str) -> &'static str {
+    let lower = adapter.trim_end_matches('\0').to_ascii_lowercase();
+    // Workstation model numbers overlap multiple GeForce generations.
+    if lower.contains("rtx") {
+        for word in lower.split_ascii_whitespace() {
+            match word {
+                "blackwell" => return "blackwell",
+                "ada" => return "ada",
+                "quadro" => return "turing",
+                _ => {}
+            }
+        }
+    }
+    if let Some((_, suffix)) = lower.split_once("rx") {
+        let model = suffix.trim_start().as_bytes();
+        if model.iter().take_while(|b| b.is_ascii_digit()).count() == 4 {
+            return match model[0] {
+                b'6' => "rdna2",
+                b'7' => "rdna3",
+                b'9' => "rdna4",
+                _ => "unknown",
+            };
+        }
+    }
+    let name = lower.replace(' ', "");
+    for (model, arch) in [
+        ("titanrtx", "turing"),
+        ("rtxa", "ampere"),
+        ("rtx2050", "ampere"),
+        ("rtx20", "turing"),
+        ("gtx16", "turing"),
+        ("rtx30", "ampere"),
+        ("rtx40", "ada"),
+        ("rtx50", "blackwell"),
+        ("intel(r)arc", "arc"),
+        ("intelarc", "arc"),
+    ] {
+        if name.contains(model) {
+            return arch;
+        }
+    }
+    "unknown"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_names_identify_only_known_families() {
+        for (name, arch) in [
+            ("GeForce RTX 2080 Ti", "turing"),
+            ("card0 NVIDIA GeForce RTX 3070 Laptop GPU", "ampere"),
+            ("rtx4060ti", "ada"),
+            ("NVIDIA GeForce RTX 5090 D", "blackwell"),
+            ("AMD Radeon RX 6700 XT", "rdna2"),
+            ("Radeon RX 7900XTX", "rdna3"),
+            ("RX 9070 XT", "rdna4"),
+            ("Intel(R) Arc(TM) A770 Graphics", "arc"),
+            ("Intel Arc B580", "arc"),
+            ("Intel UHD Graphics", "unknown"),
+            ("GeForce GTX 1660 SUPER", "turing"),
+            ("NVIDIA TITAN RTX", "turing"),
+            ("Quadro RTX 5000", "turing"),
+            ("RTX 2050", "ampere"),
+            ("RTX A4000", "ampere"),
+            ("RTX A5000", "ampere"),
+            ("RTX A6000", "ampere"),
+            ("RTX 2000 Ada", "ada"),
+            ("NVIDIA RTX 5000 Ada Generation", "ada"),
+            (
+                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+                "blackwell",
+            ),
+            ("AMD Radeon RX 640", "unknown"),
+            ("Radeon RX 640 4GB", "unknown"),
+            ("Radeon RX 790", "unknown"),
+            ("Radeon RX7900XTX", "rdna3"),
+            ("AMD Radeon RX 67000", "unknown"),
+            ("AMD Radeon RX 580", "unknown"),
+            ("Microsoft Basic Display Adapter", "unknown"),
+        ] {
+            assert_eq!(architecture(Some(name)), arch, "{name}");
+        }
+        assert_eq!(architecture(None), "unknown");
+    }
 
     #[test]
     fn neural_rendering_receives_the_adapter_name_and_pci_vendor_even_without_a_driver_version() {
@@ -30,6 +119,7 @@ mod tests {
             (None, None),
         ] {
             let hardware = Hardware {
+                arch: architecture(name),
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,
                 vram_bytes: None,
@@ -39,6 +129,7 @@ mod tests {
             };
             let json = serde_json::to_value(hardware).unwrap();
             assert_eq!(json["gpu"].as_str(), name);
+            assert_eq!(json["arch"], architecture(name));
             assert_eq!(json["vendorId"].as_u64(), vendor.map(u64::from));
         }
     }

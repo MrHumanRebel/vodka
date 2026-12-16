@@ -2041,8 +2041,8 @@ extern "system" fn reset_sizes() {
 /// Series S the function gives the output size, which no state of the
 /// title's own renders at (its own upscaler renders at 0.6667 of the output
 /// on both consoles, its Series S branch here too).
-/// Scaled sizes use whole 16-pixel tiles. Native DLAA uses the exact
-/// output size (see `larp_gpu::dlss::render_size`).
+/// Host sizes follow `larp_gpu::dlss::render_size`. Leave both results and
+/// the return value alone when the title handles upscaling.
 /// Series S DLAA is gated on the confirmed render pools and output above.
 /// A break at +0x2219650 can also happen at lower scales (issue #485).
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
@@ -2050,7 +2050,10 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
+    let result = original(fsr, width, height, out_width, out_height);
+    if !larp_hle::dlss::answers() {
+        return result;
+    }
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {
@@ -2058,6 +2061,27 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
+}
+
+#[test]
+fn taau_keeps_the_original_render_size_and_return_value() {
+    extern "system" fn original(_: usize, width: *mut i32, height: *mut i32, _: i32, _: i32) -> i32 {
+        // SAFETY: the test passes two live, distinct integers.
+        unsafe {
+            width.write(1280);
+            height.write(720);
+        }
+        42
+    }
+    let previous = FSR_RENDER_SIZE.swap(original as *const () as usize, Ordering::AcqRel);
+    larp_hle::dlss::ask_upscaler(Some(larp_hle::dlss::OWN));
+    larp_hle::dlss::ask_scale(Some(0.5));
+    let (mut w, mut h) = (0, 0);
+    let result = fsr_render_size(0, &mut w, &mut h, 1920, 1080);
+    FSR_RENDER_SIZE.store(previous, Ordering::Release);
+    larp_hle::dlss::ask_scale(None);
+    larp_hle::dlss::ask_upscaler(None);
+    assert_eq!((result, w, h), (42, 1280, 720));
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the

@@ -7,8 +7,8 @@ import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff,
-  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
-  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, autoPadLayoutControl, pathsReady,
+  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
+  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
@@ -70,7 +70,7 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   for (const profile of ['series-s', 'series-x']) {
     for (const [mode, size] of Object.entries({
       native: '1920×1080', 'ultra quality': '1472×832', quality: '1280×720',
-      balanced: '1120×624', performance: '960×544', 'ultra performance': '640×368', default: '960×544',
+      balanced: '1120×624', performance: '960×544', 'ultra performance': '640×368',
     })) assert.equal(renderDimensions(profile, '1920x1080', mode, 'dlss', true), size)
   }
   assert.equal(renderDimensions('series-s', '3440x1440', 'balanced', 'dlss', true), '2000×832')
@@ -86,6 +86,66 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'off', true), '')
 })
 
+test('Auto follows the console for all host backends while explicit Performance and TAAU stay separate', () => {
+  for (const [backend, nvidia] of [['dlss', true], ['fsr', false], ['xess', false], ['default', true], ['default', false]]) {
+    for (const profile of ['series-x', 'series-s', 'series-x']) {
+      const seriesS = profile === 'series-s'
+      const preview = (resolution, mode) => renderDimensions(profile, resolution, mode, backend, nvidia)
+      for (const mode of ['default', 'auto']) {
+        assert.equal(preview('default', mode), seriesS ? '1280×720' : '1920×1088')
+        assert.equal(preview('1920x1080', mode), seriesS ? '1280×720' : '960×544')
+        assert.equal(preview('3840x2160', mode), seriesS ? '2560×1440' : '1920×1088')
+        assert.equal(renderDimensions(profile, '1920x1080', mode, 'off', nvidia), '')
+      }
+      assert.equal(preview('1920x1080', 'performance'), '960×544')
+      assert.equal(preview('1920x1080', 'quality'), '1280×720')
+      assert.equal(preview('3440x1440', 'performance'), '1728×720')
+    }
+  }
+})
+
+test('localized Auto selection follows profile changes without overwriting the saved choice', async () => {
+  const names = ['renderUpscalerModeSelectHtml', 'displayChoice', 'choicesFor', 'nativeAvailable',
+    'formatChoiceLabel', 'settingValue', 'setLaunchOptionValue', 'launchChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const cases = statements.find(node => ts.isVariableStatement(node) && node.declarationList.declarations[0].name.getText() === 'TITLE_CASE')
+  const launch = { console: 'series-x', resolution: '1920x1080' }
+  const values = { upscaler: 'dlss' }
+  let html
+  const state = {
+    config: { launch }, values, definitions: new Map(), pendingSettingWrites: {}, launchFields,
+    t, esc, tx: (...args) => esc(t(...args)), icons: {}, getLanguage, isNvidiaGpu: () => true,
+    allowsNative, defaultUpscalerMode, renderDimensions, saveConfig: async () => {},
+    refreshSettingsViewPreservingFocus() { html = state.renderUpscalerModeSelectHtml('quick-upscaler-mode') },
+  }
+  runInNewContext(launcherScript([cases, ...functions].map(node => node.getText()).join('\n')), state)
+  assert.equal(languages.length, 13)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const hint = t(friendlyDescriptions.upscaler_mode)
+    if (code !== 'en') assert.notEqual(hint, friendlyDescriptions.upscaler_mode, code)
+    assert.ok(hint.includes('Series S') && hint.includes('Series X'), code)
+    for (const profile of ['series-x', 'series-s', 'series-x']) {
+      state.setLaunchOptionValue('console', profile)
+      const seriesS = profile === 'series-s'
+      const label = t('Auto ({0})', t(seriesS ? 'Quality' : 'Performance'))
+      const size = seriesS ? '1280×720' : '960×544'
+      assert.ok(html.includes(`value="default" selected>${esc(label)} · \u2066${size}\u2069</option>`), code)
+      assert.equal(values.upscaler_mode, undefined)
+    }
+    values.upscaler_mode = 'performance'
+    state.setLaunchOptionValue('console', 'series-s')
+    assert.ok(html.includes(`value="performance" selected>${esc(t('Performance'))} · \u2066960×544\u2069`), code)
+    assert.equal(values.upscaler_mode, 'performance')
+    delete values.upscaler_mode
+    values.upscaler = 'off'
+    const disabled = state.renderUpscalerModeSelectHtml('setting-upscaler_mode', true)
+    assert.ok(disabled.includes('disabled') && !disabled.includes('×'), code)
+    values.upscaler = 'dlss'
+  }
+  await setLanguage('en', null)
+})
+
 test('rendering thread choices save numeric overrides and return to Auto', async () => {
   const key = 'subrenderWorkers'
   const field = launchFields.find(f => f.key === key)
@@ -95,7 +155,7 @@ test('rendering thread choices save numeric overrides and return to Auto', async
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const config = { launch: { [key]: 0 } }
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields,
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
     isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
     saveConfig: async () => {},
@@ -128,7 +188,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
   let notice
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields,
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, renderSwitch,
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     packages: [sdl], runtimesChecked: true, refreshSettingsViewPreservingFocus() {},
@@ -182,6 +242,26 @@ test('Graphics groups the F9 size with its switch and translates both the label 
   }
 })
 
+test('Perf Alerts follows overlay size and localizes the native F11 hint and all three modes', async () => {
+  const key = 'perf_alerts'
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('panel_scale') + 1], key)
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  const [, label, about] = settings.match(/key: "perf_alerts",\s*page: Page::Picture,\s*label: "([^"]+)",\s*about: "([^"]+)"/)
+  const options = segmentedTitleControls[key]
+  assert.deepEqual(options.map(o => o.value), ['auto', 'always', 'off'])
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.notEqual(t(label), label, code)
+    assert.notEqual(t(about), about, code)
+    assert.ok(t(about).includes('F11'), code)
+    for (const current of ['default', 'auto', 'always', 'off']) {
+      const html = renderChoices('setting', key, label, current, options)
+      const checked = [...html.matchAll(/data-seg-value="([^"]+)"\s+aria-checked="true"/g)]
+      assert.deepEqual(checked.map(m => m[1]), [current === 'default' ? 'auto' : current], code)
+    }
+  }
+})
+
 test('Frame Warp and reach show localized requirements and preserve degree choices', async () => {
   const warp = { key: 'frame_warp', label: 'Reflex 2 Frame Warp' }
   const reach = { key: 'frame_warp_reach', label: 'Frame Warp reach', defaultDetail: '1.9', choices: ['1.0', '1.5', '1.9', '2.5', '3.0', '4.0'] }
@@ -193,7 +273,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   const state = {
     config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
     isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
-    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, TITLE_CASE: {}, icons: {},
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, hdrSliderFields, TITLE_CASE: {}, icons: {},
     t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
@@ -602,7 +682,7 @@ test('startup recovery renders localized notices and opens only the relevant des
 test('GPU removal preserves the verified reason and reserves memory advice for VRAM', async () => {
   const refine = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
   const state = {
-    t, launchFields, config: { launch: { gpuCrashDiagnostics: false, console: 'series-x' } },
+    t, launchFields, defaultUpscalerMode, config: { launch: { gpuCrashDiagnostics: false, console: 'series-x' } },
     setupChecks: [{ title: 'Pagefile', fix: true }], isBulkSetupFix: () => true, settingValue: () => 'default',
   }
   runInNewContext(launcherScript(refine.getText()), state)
@@ -637,6 +717,11 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   assert.equal(notice(prefix + hung + '.').text, 'GPU failure (0x887A0005) · ' + hung)
   assert.match(notice('Out of VRAM').text, /To reduce GPU memory pressure: .*Texture Detail/)
   assert.equal(notice('Out of VRAM').actions[0].action, 'notice-open-graphics')
+  assert.doesNotMatch(notice('Out of VRAM').text, /lower Upscaler Mode/)
+  state.config.launch.console = 'series-s'
+  assert.match(notice('Out of VRAM').text, /lower Upscaler Mode/)
+  state.settingValue = key => key === 'upscaler' ? 'off' : 'quality'
+  assert.doesNotMatch(notice('Out of VRAM').text, /lower Upscaler Mode/)
 })
 
 test('save import results and option changes render localized, escaped labels', async () => {

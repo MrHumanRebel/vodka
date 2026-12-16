@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_warning_lists_only_files_still_missing_after_sidecar_repair() {
+    fn bundled_warning_lists_missing_files_and_why_none_were_restored() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
         fs::create_dir(&dir).unwrap();
@@ -230,16 +230,20 @@ mod tests {
         let stem = "2dc364df5d3278b8.compute.";
         fs::write(dir.join(format!("{stem}dxil")), b"fixture").unwrap();
 
+        // No identifiable runtime and a partial pack: nothing is written.
         let check = crate::pcsetup::check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Warn);
         assert!(check.fix.is_none());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let missing: Vec<_> = RELEASE_SHADERS
             .iter()
             .copied()
             .filter(|name| !dir.join(name).is_file())
             .collect();
-        assert!(!missing.iter().any(|name| name.starts_with(stem)));
-        assert!(check.detail.ends_with(&format!("Missing files: {}", missing.join(", "))));
+        assert!(missing.iter().any(|name| name.starts_with(stem)));
+        let listed = format!("Missing files: {}.", missing.join(", "));
+        assert!(check.detail.contains(&listed), "{}", check.detail);
+        assert!(check.detail.contains("were not restored"), "{}", check.detail);
     }
 
     #[test]

@@ -1952,8 +1952,9 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .quick-card .section-head { min-height: 36px; align-items: center; }
 .quick-card .sync-pill { flex: 1; justify-content: end; }
 .quick-pair .generator-select { width: 132px; }
-.quick-pair .select-wrap:has(#quick-upscaler-mode) { width: 230px; }
-html[dir="rtl"] .quick-pair .select-wrap:has(#quick-upscaler-mode) { width: 280px; }
+/* Leave room for the localized Auto mode and its render dimensions. */
+.quick-pair .select-wrap:has(#quick-upscaler-mode) { width: max-content; min-width: min(230px, 100%); }
+.setting-control-cell.wide:has(#setting-upscaler_mode) { width: max-content; min-width: min(300px, 100%); }
 .quick-pair .seg-btn { padding-inline: 8px; }
 .quick-item:has(#quick-upscaler-mode) { column-gap: 10px; }
 .quick-item:has(#quick-upscaler-mode) .quick-copy { flex-basis: 94px; }

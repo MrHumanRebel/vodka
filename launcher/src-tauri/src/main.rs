@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
+mod budget;
 mod config;
 mod cpu;
 mod diagnostics;

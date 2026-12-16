@@ -251,6 +251,13 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    struct LogFlushGuard;
+    impl Drop for LogFlushGuard {
+        fn drop(&mut self) {
+            larp_core::logging::flush();
+        }
+    }
+    let _log_flush = LogFlushGuard;
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
@@ -268,10 +275,17 @@ fn main() -> Result<()> {
     ))]
     std::hint::black_box("VODKA-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build = std::hint::black_box(BUILD_ID),
+        "vodka build"
+    );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        larp_core::logging::flush();
+        error.exit()
+    });
     match cli.command {
         #[cfg(feature = "replay")]
         Command::ReplayTables { capture, out, iterations, workers } => {
@@ -346,7 +360,11 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Nvprofile => {
+            let status = larp_hle::nvprofile::command();
+            larp_core::logging::flush();
+            std::process::exit(status)
+        }
     }
 }
 

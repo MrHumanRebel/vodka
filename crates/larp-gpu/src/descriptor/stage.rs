@@ -691,6 +691,18 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// concurrent making to be retried, never clear a published unrelated view.
 static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 
+/// An unmade view may become available without moving a staged slot.
+/// Retry placeholders without invalidating unrelated buffer or texture views.
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn published() -> u64 {
+    PUBLISHED.load(Acquire)
+}
+
+pub(crate) fn note_published() {
+    PUBLISHED.fetch_add(1, Release);
+}
+
 fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
 }
@@ -727,6 +739,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
+    note_published();
 }
 
 fn clear_answer(entry: Option<&Entry>, generation: u32) {
@@ -2369,16 +2382,57 @@ impl Mine {
 
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked. Returns whether the page exists so
+/// the caller can retire any kept view after dropping `VIEWS`.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let entry = entry_made(i);
+    clear_answer(entry, generation);
+    entry.is_some()
+}
+
+/// Retires table entry `i`'s kept view for `generation` after `VIEWS` has
+/// been dropped. Rechecks `held`'s generation under `e.kept` so a reused
+/// slot of a newer generation is preserved, clears any key published
+/// between `VIEWS` unlock and `e.kept` acquisition before clearing `e.view`,
+/// and updates the page's live count.
+fn forgot_in(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    i: u32,
+    generation: u32,
+) -> Option<Ended> {
+    let (page, e) = table.made_with_page(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
     }
+    clear_answer(Some(e), generation);
+    e.used.store(0, Relaxed);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    page.live.fetch_sub(1, AcqRel);
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// Retires any kept views for `(entry, generation)` pairs collected while
+/// `VIEWS` was held, batching them through [`retire_all`] once `VIEWS` has
+/// been dropped.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let retired: Vec<Ended> = entries
+        .iter()
+        .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
+        .collect();
+    retire_all(retired);
 }
 
 /// Whether `view` is one the title made of no resource: a null view of its
@@ -3202,9 +3256,11 @@ mod tests {
     fn mip_exchange_catches_concurrent_making_without_flushing_buffer_history() {
         let handle = crate::mips::HANDLE | (1 << 24) | 37;
         let stamp = seq();
+        let publication = published();
         let before = mip_version(handle).load(SeqCst);
         let neighbor = mip_version(handle + 1).load(SeqCst);
         mips_changed(&[handle]);
+        assert_ne!(published(), publication);
         assert_eq!(seq(), stamp);
         assert!(met_while_made((handle, handle + 1), stamp, before));
         assert!(!met_while_made((handle + 1, handle + 2), stamp, neighbor));
@@ -3354,6 +3410,262 @@ mod tests {
             .count();
         assert_eq!(checked, n, "every iteration must race after stamp");
         assert_eq!(leaked, 0, "{leaked} of {checked} slots missed invalidation under concurrent record/changed");
+    }
+
+    fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view: View::Shader(0, None),
+            key,
+            range,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            is_texture: false,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn put_entry(
+        table: &Table,
+        ranged: &Mutex<Option<Ranged<u32, u32>>>,
+        idx: u32,
+        used: u64,
+        key_val: u64,
+        range: Option<(u64, u64)>,
+    ) {
+        let (page, e) = table.entry_with_page(idx).expect("valid page index");
+        e.used.store(used, Relaxed);
+        if let Some((a, b)) = range {
+            ranged
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Ranged::default)
+                .insert(idx, (key_val >> 32) as u32, a, b);
+        }
+        let kept = fake_kept(key_val, range);
+        // Write order matches `put_kept`: held entry, then `view`, then `key`.
+        let view_ptr = Arc::as_ptr(&kept).cast_mut();
+        if e.kept.lock().unwrap().replace(kept).is_none() {
+            page.live.fetch_add(1, AcqRel);
+        }
+        e.view.store(view_ptr, Release);
+        e.key.store(key_val, Release);
+    }
+
+    #[test]
+    fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
+        // Production table, range index, and list order are process globals.
+        const CHILD: &str = "TEST_LARP_FORGET_CHANGED_VIEW";
+        if std::env::var_os(CHILD).is_none() {
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+            use std::time::{Duration, Instant};
+
+            fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+                std::thread::spawn(move || {
+                    let mut out = Vec::new();
+                    let _ = pipe.read_to_end(&mut out);
+                    out
+                })
+            }
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "descriptor::stage::tests::forget_retires_a_changed_view_outside_views_lock_after_last_live_list",
+                ])
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("isolated GPU test subprocess started");
+            let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));
+            let read_stderr = drain_pipe(child.stderr.take().expect("piped child stderr"));
+            let timeout = Duration::from_secs(20);
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(Some(status)),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Ok(None);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(err);
+                    }
+                }
+            };
+            let stdout_bytes = read_stdout.join().unwrap_or_default();
+            let stderr_bytes = read_stderr.join().unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            match status {
+                Ok(Some(status)) => assert!(
+                    status.success() && (stdout.contains("1 passed;") || stderr.contains("1 passed;")),
+                    "isolated GPU test subprocess failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+                Ok(None) => panic!(
+                    "isolated GPU test subprocess timed out after {}s\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    timeout.as_secs()
+                ),
+                Err(err) => panic!(
+                    "waiting on isolated GPU test subprocess failed: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+            }
+            return;
+        }
+
+        let token = Box::new(1u8);
+        let resource = std::ptr::from_ref(token.as_ref()) as usize;
+        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        // The alias pool needs these keys before resource release calls forget.
+        let key = u64::from(generation) << 32 | u64::from(idx);
+        assert_eq!(super::super::pool_view_keys(resource), [key]);
+        let range = (0x2000, 0x2100);
+        let mut live = Live::default();
+        live.begin();
+        put_entry(&TABLE, &RANGED, idx, 1, u64::from(generation) << 32, Some(range));
+        let (page, e) = TABLE.made_with_page(idx).unwrap();
+        assert_eq!(page.live.load(Acquire), 1);
+        let held = Arc::downgrade(e.kept.lock().unwrap().as_ref().unwrap());
+
+        changed(range.0, range.1);
+        assert_eq!(e.key.load(Acquire), 0);
+        let old_count = super::super::ended_count();
+        std::thread::scope(|scope| {
+            let maker = e.kept.lock().unwrap();
+            let release = scope.spawn(|| super::super::forget(resource));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // A concurrent maker holding `e.kept` must still be able to lock `VIEWS`
+            // while release retires the staged entry.
+            let table_unlocked = loop {
+                if super::super::ended_count() != old_count
+                    && let Ok(views) = super::super::VIEWS.try_lock()
+                {
+                    break views.list[idx as usize].1 != generation;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(maker);
+            release.join().unwrap();
+            assert!(table_unlocked, "release held VIEWS while waiting for staged entry lock");
+        });
+
+        assert!(matches!(take_kept(idx, generation), Got::Gone));
+        assert!(super::super::pool_view_keys(resource).is_empty());
+        assert!(e.view.load(Acquire).is_null(), "released view pointer must be cleared");
+        assert!(e.kept.lock().unwrap().is_none(), "released kept view must retire immediately, not wait for sweep");
+        assert_eq!(page.live.load(Acquire), 0, "page live count must return to zero on retirement");
+        assert!(!RANGED.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
+        assert!(held.upgrade().is_some(), "kept view must remain alive while a list is live");
+        live.end();
+        assert!(held.upgrade().is_none(), "kept view must drop once the last live list ends");
+    }
+
+    #[test]
+    fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 7u32;
+        let generation = 3u32;
+        let key_val = u64::from(generation) << 32;
+        put_entry(&table, &ranged, idx, 10, key_val, Some((0x2000, 0x2100)));
+        let (page, e) = table.made_with_page(idx).expect("page just initialized");
+        assert_eq!(page.live.load(Acquire), 1);
+        assert!(!e.view.load(Acquire).is_null(), "put_entry must leave a view in place");
+
+        // Wrong generation leaves the entry, page live count, and range index intact.
+        assert!(forgot_in(&table, &ranged, idx, generation + 1).is_none());
+        assert_eq!(e.key.load(Acquire), key_val);
+        assert_eq!(e.used.load(Relaxed), 10);
+        assert_eq!(page.live.load(Acquire), 1);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_some());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 1);
+
+        // Matching release retires the kept view immediately instead of waiting for sweep.
+        let ended = forgot_in(&table, &ranged, idx, generation)
+            .expect("matching generation should retire its kept view immediately");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert_eq!(page.live.load(Acquire), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+
+        // Idempotent once already retired.
+        assert!(forgot_in(&table, &ranged, idx, generation).is_none());
+        assert_eq!(page.live.load(Acquire), 0);
+
+        // An entry whose published key was already cleared still retires its kept view.
+        let idx2 = 8u32;
+        put_entry(&table, &ranged, idx2, 12, key_val, Some((0x3000, 0x3100)));
+        let (page2, e2) = table.made_with_page(idx2).expect("page already initialized");
+        assert_eq!(page2.live.load(Acquire), 1);
+        e2.key.store(0, Release);
+        let ended2 = forgot_in(&table, &ranged, idx2, generation)
+            .expect("cleared key must still retire held kept view");
+        assert!(matches!(ended2, Ended::Kept(_)));
+        assert_eq!(e2.used.load(Relaxed), 0);
+        assert_eq!(page2.live.load(Acquire), 0);
+        assert!(e2.view.load(Acquire).is_null());
+        assert!(e2.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+    }
+
+    #[test]
+    fn forgot_preserves_reused_entry_of_newer_generation() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 9u32;
+        let old_gen = 3u32;
+        let new_gen = 4u32;
+        let new_key = u64::from(new_gen) << 32;
+        // Simulate slot `idx` already reused at `new_gen` before the stale `old_gen` retirement runs.
+        put_entry(&table, &ranged, idx, 25, new_key, Some((0x4000, 0x4100)));
+        let (page, e) = table.made_with_page(idx).expect("page just initialized");
+        assert_eq!(page.live.load(Acquire), 1);
+
+        assert!(forgot_in(&table, &ranged, idx, old_gen).is_none());
+        assert_eq!(e.key.load(Acquire), new_key, "newer generation key must stay published");
+        assert_eq!(e.used.load(Relaxed), 25, "newer generation used stamp must stay intact");
+        assert_eq!(page.live.load(Acquire), 1, "newer generation live count must stay intact");
+        assert!(!e.view.load(Acquire).is_null(), "newer generation view pointer must stay intact");
+        assert!(
+            e.kept.lock().unwrap().as_ref().is_some_and(|k| (k.key >> 32) as u32 == new_gen),
+            "newer generation kept view must remain installed"
+        );
+        assert!(
+            ranged.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)),
+            "newer generation range entry must stay indexed"
+        );
+
+        // Positive control: retiring the newer generation itself clears and returns it.
+        let ended = forgot_in(&table, &ranged, idx, new_gen)
+            .expect("matching newer generation must retire");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert_eq!(page.live.load(Acquire), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert!(!ranged.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
     }
 
     #[test]

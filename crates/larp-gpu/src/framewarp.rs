@@ -21,7 +21,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -193,7 +193,7 @@ impl WarpState {
 }
 
 static STATE: AtomicU8 = AtomicU8::new(WarpState::Ready as u8);
-/// NGX allocation, feature creation or evaluation failed on the main path.
+/// NGX allocation failed, or feature creation/evaluation failed on the main path.
 static NGX_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Records why the last frame was (not) warped. Ignored while Frame Warp is off.
@@ -213,13 +213,20 @@ pub(crate) fn clear_field_refused() {
     );
 }
 
+fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
+    if !dll_present {
+        Some(WarpState::MissingDll)
+    } else if failed {
+        Some(WarpState::NgxFailed)
+    } else {
+        None
+    }
+}
+
 /// The reason with the conditions that hold regardless of the last frame.
 fn current_state() -> WarpState {
-    if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
-        return WarpState::MissingDll;
-    }
-    if NGX_FAILED.load(Ordering::Relaxed) {
-        return WarpState::NgxFailed;
+    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+        return reason;
     }
     if crate::xefg::presents() {
         return WarpState::BlockedByFg;
@@ -250,8 +257,6 @@ fn look_locked() -> bool {
 static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
 static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
 static LAST_WARP_DEG_X100: AtomicU32 = AtomicU32::new(0);
-/// `0` = idle/armed, `1` = NVIDIA Reflex 2 (NGX) active.
-static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
 static WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -304,7 +309,6 @@ pub fn set_mode(mode: Mode) {
         // Each frame states its own reason again; sticky failures stay.
         STATE.store(WarpState::Ready as u8, Ordering::Relaxed);
         if mode == Mode::Off {
-            ACTIVE_BACKEND.store(0, Ordering::Relaxed);
             WARPED_FRAMES.store(0, Ordering::Relaxed);
             SKIPPED_FRAMES.store(0, Ordering::Relaxed);
             LAST_GPU_US.store(0, Ordering::Relaxed);
@@ -330,7 +334,7 @@ pub fn active() -> bool {
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
 #[inline]
 pub(crate) fn wants_inputs() -> bool {
-    active()
+    active() && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
 }
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
@@ -422,7 +426,7 @@ impl OverlayStats {
     /// The F10 status line.
     fn status(&self) -> String {
         match self.state {
-            WarpState::MissingDll => "nvngx_latewarp.dll not found (install via Launcher -> Get Runtimes or place in dlss/)".to_owned(),
+            WarpState::MissingDll => "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)".to_owned(),
             WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
             WarpState::BlockedByFg if !self.with_fg => {
                 "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
@@ -459,9 +463,8 @@ pub fn status() -> String {
 /// Fixed-point scale for integrated controller stick units (`sx * dt`, 1e-6 precision).
 const STICK_SCALE: f64 = 1_000_000.0;
 
-/// Monotonic cumulative shaped right-stick integral (`sx * dt`, `sy * dt` * `STICK_SCALE`).
-static LIVE_STICK_X: AtomicI64 = AtomicI64::new(0);
-static LIVE_STICK_Y: AtomicI64 = AtomicI64::new(0);
+/// The longest interval over which one poll can stand for the held stick.
+const STICK_FRESH_NS: u64 = 50_000_000;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -476,6 +479,8 @@ fn now_ns() -> u64 {
 pub(crate) struct ConsumedInput {
     mouse_ts: u64,
     stick_ts: u64,
+    /// Changes when a poll seeds a new continuous run of stick reports.
+    stick_epoch: u64,
     scale: [f64; 2],
     generation: u64,
     first: bool,
@@ -560,12 +565,11 @@ pub fn record_stick(rx: f32, ry: f32) {
     if !active() || look_locked() {
         return;
     }
-    let ts = now_ns();
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (sx, sy) = tracker.integrate_stick(ts, rx, ry);
-    tracker.consumed.stick_x = sx;
-    tracker.consumed.stick_y = sy;
-    tracker.consumed.stick_ts = ts;
+    if active() && !look_locked() {
+        let generation = GENERATION.load(Ordering::Acquire);
+        tracker.integrate_stick(now_ns(), generation, rx, ry);
+    }
 }
 
 /// Radial deadzone + gentle quadratic curve for analog stick input.
@@ -733,7 +737,7 @@ struct PoseTracker {
     latest: Option<(View, ConsumedInput)>,
     budget: f64,
     mouse_history: VecDeque<MouseSample>,
-    stick_last_ts_ns: u64,
+    stick_generation: u64,
     stick_rx: f32,
     stick_ry: f32,
     /// Online calibrators for raw mouse counts (yaw from dx, pitch from dy).
@@ -772,7 +776,7 @@ impl PoseTracker {
             latest: None,
             budget: 0.7,
             mouse_history: VecDeque::with_capacity(512),
-            stick_last_ts_ns: 0,
+            stick_generation: 0,
             stick_rx: 0.0,
             stick_ry: 0.0,
             mouse_yaw: AxisCalibrator::new(6.0, 4000.0, 2e-5),
@@ -807,34 +811,27 @@ impl PoseTracker {
             .map_or((base.mouse_x, base.mouse_y), |s| (s.x, s.y))
     }
 
-    fn integrate_stick(&mut self, ts_ns: u64, rx: f32, ry: f32) -> (i64, i64) {
-        let prev_ts = self.stick_last_ts_ns;
-        self.stick_last_ts_ns = ts_ns;
-        let prev_rx = self.stick_rx;
-        let prev_ry = self.stick_ry;
+    /// The previous report holds until this poll. POSE owns the timestamp,
+    /// direction and both cumulative totals, so a snapshot sees them together.
+    fn integrate_stick(&mut self, ts_ns: u64, generation: u64, rx: f32, ry: f32) {
+        let prev_ts = self.consumed.stick_ts;
+        if ts_ns == 0 || ts_ns < prev_ts {
+            return;
+        }
+        let elapsed = ts_ns - prev_ts;
+        if prev_ts == 0 || generation != self.stick_generation || elapsed > STICK_FRESH_NS {
+            // Never charge the old direction across a pause or a look lock.
+            self.consumed.stick_epoch = self.consumed.stick_epoch.wrapping_add(1);
+        } else if elapsed != 0 {
+            let dt = elapsed as f64 * 1e-9;
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            self.consumed.stick_x += (sx * dt * STICK_SCALE).round() as i64;
+            self.consumed.stick_y += (sy * dt * STICK_SCALE).round() as i64;
+        }
+        self.consumed.stick_ts = ts_ns;
+        self.stick_generation = generation;
         self.stick_rx = rx;
         self.stick_ry = ry;
-        if prev_ts == 0 || ts_ns <= prev_ts {
-            return (
-                LIVE_STICK_X.load(Ordering::Acquire),
-                LIVE_STICK_Y.load(Ordering::Acquire),
-            );
-        }
-        let dt = ((ts_ns - prev_ts) as f64 * 1e-9).min(0.05);
-        let (sx, sy) = stick_curve(prev_rx, prev_ry);
-        let dx = (sx * dt * STICK_SCALE).round() as i64;
-        let dy = (sy * dt * STICK_SCALE).round() as i64;
-        let nx = if dx != 0 {
-            LIVE_STICK_X.fetch_add(dx, Ordering::AcqRel) + dx
-        } else {
-            LIVE_STICK_X.load(Ordering::Acquire)
-        };
-        let ny = if dy != 0 {
-            LIVE_STICK_Y.fetch_add(dy, Ordering::AcqRel) + dy
-        } else {
-            LIVE_STICK_Y.load(Ordering::Acquire)
-        };
-        (nx, ny)
     }
 
     /// Forgets everything learned from the camera's recent motion. Unlike
@@ -906,8 +903,8 @@ impl PoseTracker {
     /// one pushed further predicts up to 25% more. A stick report older than
     /// 50 ms or a camera rate older than 150 ms predicts nothing.
     fn stick_rate(&self, now: u64) -> [f64; 2] {
-        if self.stick_last_ts_ns == 0
-            || now.saturating_sub(self.stick_last_ts_ns) >= 50_000_000
+        if self.consumed.stick_ts == 0
+            || now.saturating_sub(self.consumed.stick_ts) >= STICK_FRESH_NS
             || self.cam_rate_ns == 0
             || now.saturating_sub(self.cam_rate_ns) >= 150_000_000
         {
@@ -967,13 +964,31 @@ impl PoseTracker {
         let quick = ((speed - 4.0) / 36.0).clamp(0.0, 1.0);
         let follow = if fresh { 1.0 - (-seconds / (0.27 - 0.233 * quick)).exp() } else { 1.0 };
         let prev_stick_mean = self.stick_mean;
-        let new_stick_mean = [stick[0] / seconds, stick[1] / seconds];
+        // A frame can span two polls one time and three the next. Only the
+        // mean uses report time. Camera motion still uses the frame interval.
+        let continuous = c.stick_epoch == p.stick_epoch && p.stick_ts != 0;
+        let sampled = continuous && c.stick_ts > p.stick_ts;
+        let unchanged = continuous && c.stick_ts == p.stick_ts && stick == [0.0; 2]
+            && now.saturating_sub(c.stick_ts) < STICK_FRESH_NS;
+        let new_stick_mean = if sampled {
+            let stick_s = (c.stick_ts - p.stick_ts) as f64 * 1e-9;
+            stick.map(|axis| axis / stick_s)
+        } else if unchanged {
+            // No new integral is not a release. Keep the last direction for
+            // reversal suppression, but do not extrapolate it again below.
+            prev_stick_mean
+        } else if p.stick_ts == 0 && c.stick_ts == 0 {
+            stick.map(|axis| axis / seconds)
+        } else {
+            // First poll, regressed clock, stale report or a broken span.
+            [0.0; 2]
+        };
         for i in 0..2 {
             let stick_reversed = prev_stick_mean[i] * new_stick_mean[i] < 0.0;
             if self.suppressed_cam_sign[i] != 0.0 {
                 if new_stick_mean[i].abs() < 0.02 || stick_reversed {
                     self.suppressed_cam_sign[i] = 0.0;
-                } else if seen[i] * self.suppressed_cam_sign[i] > 0.0 {
+                } else if seen[i] * self.suppressed_cam_sign[i] > 0.0 || (unchanged && seen[i] == 0.0) {
                     // Camera inertia is still turning in the old pre-reversal
                     // direction; keep velocity suppressed across consecutive frames.
                     self.cam_rate[i] = 0.0;
@@ -1027,8 +1042,8 @@ impl PoseTracker {
         // stick still drives the camera, not how far it turns it.
         let mut pad = [(self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
                        (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE];
-        let elapsed = now.saturating_sub(self.stick_last_ts_ns);
-        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+        let elapsed = now.saturating_sub(self.consumed.stick_ts);
+        if self.consumed.stick_ts != 0 && elapsed < STICK_FRESH_NS {
             let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
             let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
             pad[0] += sx * seconds;
@@ -1069,7 +1084,7 @@ impl PoseTracker {
                 });
                 let part = if reach > 0.0 { slow_fade(turn[0].hypot(turn[1]) / reach) } else { 1.0 };
                 turn.map(|t| t * part)
-            } else if pad != [0.0; 2] {
+            } else if pad != [0.0; 2] && sampled && self.consumed.stick_epoch == c.stick_epoch {
                 self.stick_rate(now).map(|r| r * reach)
             } else {
                 [0.0; 2]
@@ -1358,6 +1373,10 @@ fn to_f32_16(m: &[[f64; 4]; 4]) -> [f32; 16] {
 
 /// Searches standard VODKA and NVIDIA NGX folders for `nvngx_latewarp.dll`.
 pub fn latewarp_dll_path() -> Option<PathBuf> {
+    latewarp_dll().map(Path::to_path_buf)
+}
+
+fn latewarp_dll() -> Option<&'static Path> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
@@ -1389,7 +1408,7 @@ pub fn latewarp_dll_path() -> Option<PathBuf> {
             }
             None
         })
-        .clone()
+        .as_deref()
 }
 
 fn find_file_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<PathBuf> {
@@ -1434,11 +1453,26 @@ struct NgxLatewarpState {
 // SAFETY: Accessed strictly under `ENGINE` mutex and `dlss::lock()`.
 unsafe impl Send for NgxLatewarpState {}
 
+// Both paths allocate the same NGX parameters. Distinguish allocation
+// failure from unsupported margin layouts before considering a fallback.
+fn init_backend<T>(
+    dll: Option<&Path>,
+    failed: &AtomicBool,
+    allocate: impl FnOnce(&Path) -> Option<T>,
+) -> Option<T> {
+    let state = allocate(dll?);
+    if state.is_none() {
+        failed.store(true, Ordering::Relaxed);
+    }
+    state
+}
+
 impl NgxLatewarpState {
     fn new() -> Option<Self> {
-        if latewarp_dll_path().is_none() {
-            return None;
-        }
+        init_backend(latewarp_dll(), &NGX_FAILED, Self::allocate)
+    }
+
+    fn allocate(dll: &Path) -> Option<Self> {
         let ngx = crate::dlss::ngx()?;
         let _guard = crate::dlss::lock();
         let mut params = std::ptr::null_mut();
@@ -1452,7 +1486,7 @@ impl NgxLatewarpState {
             return None;
         }
         tracing::info!(
-            dll = %latewarp_dll_path().unwrap_or_default().display(),
+            dll = %dll.display(),
             "frame warp: NVIDIA Reflex 2 NGX backend initialized (feature 15, 4-matrix gather path)"
         );
         Some(Self {
@@ -1765,7 +1799,6 @@ pub(crate) struct WarpWork {
 struct FrameWarpEngine {
     margin: margin::Margin,
     ngx: Option<NgxLatewarpState>,
-    ngx_tried: bool,
     output: Option<ID3D12Resource>,
     out_size: [u32; 2],
     out_fmt: DXGI_FORMAT,
@@ -1782,7 +1815,6 @@ impl FrameWarpEngine {
         Self {
             margin: margin::Margin::default(),
             ngx: None,
-            ngx_tried: false,
             output: None,
             out_size: [0, 0],
             out_fmt: DXGI_FORMAT_UNKNOWN,
@@ -1886,6 +1918,35 @@ fn transition(
     }
 }
 
+/// A recorded margin pass owns the list even on failure. Only a pass that
+/// recorded nothing can fall back this frame. Keep the main handle lazy.
+fn evaluate_with_fallback<T>(
+    padded: Option<bool>,
+    main: &mut Option<T>,
+    failed: &AtomicBool,
+    init: impl FnOnce() -> Option<T>,
+    evaluate: impl FnOnce(&mut T) -> bool,
+) -> bool {
+    if let Some(ok) = padded {
+        return ok;
+    }
+    if failed.load(Ordering::Relaxed) {
+        return false;
+    }
+    let main = match main {
+        Some(state) => state,
+        None => {
+            let Some(state) = init() else { return false };
+            main.insert(state)
+        }
+    };
+    let ok = evaluate(main);
+    if !ok {
+        failed.store(true, Ordering::Relaxed);
+    }
+    ok
+}
+
 /// Records NVIDIA Reflex 2 Frame Warp on `list`, warping the HUDless 3D scene
 /// (original layouts restored on exit) into a UAV output
 /// texture left in `COPY_SOURCE` for the caller to copy to the swapchain back
@@ -1948,17 +2009,8 @@ pub(crate) fn record_warp(
     }
 
     let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
-    if !eng.ngx_tried {
-        eng.ngx_tried = true;
-        eng.ngx = NgxLatewarpState::new();
-    }
-    if eng.ngx.is_none() {
-        if latewarp_dll_path().is_some() {
-            NGX_FAILED.store(true, Ordering::Relaxed);
-            note(WarpState::NgxFailed);
-        } else {
-            note(WarpState::MissingDll);
-        }
+    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+        note(reason);
         return None;
     }
     if !eng.ensure_output(&host.device, out_size, color_fmt) {
@@ -2002,11 +2054,16 @@ pub(crate) fn record_warp(
     } else {
         eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
     };
-    let ok = if let Some((ok, hold)) = padded {
+    let padded = padded.map(|(ok, hold)| {
         work.margin = Some(hold);
         ok
-    } else if let Some(ngx) = eng.ngx.as_mut() {
-        ngx.evaluate(
+    });
+    let ok = evaluate_with_fallback(
+        padded,
+        &mut eng.ngx,
+        &NGX_FAILED,
+        NgxLatewarpState::new,
+        |ngx| ngx.evaluate(
             list,
             hudless_tex,
             &inputs.depth,
@@ -2016,10 +2073,8 @@ pub(crate) fn record_warp(
             inputs.depth_inverted,
             &target_view,
             &inputs.view,
-        )
-    } else {
-        false
-    };
+        ),
+    );
 
     // SAFETY: restore the output to its resting copy state on either result.
     unsafe {
@@ -2036,16 +2091,12 @@ pub(crate) fn record_warp(
 
     if !ok {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
-        // A failed margin pass falls back to the main path next frame. A
-        // failed main path stays failed for the session.
-        if eng.ngx.as_ref().is_some_and(|n| n.failed) {
-            NGX_FAILED.store(true, Ordering::Relaxed);
+        if NGX_FAILED.load(Ordering::Relaxed) {
             note(WarpState::NgxFailed);
         }
         return None;
     }
 
-    ACTIVE_BACKEND.store(1, Ordering::Relaxed);
     note(WarpState::Active);
     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let should_log = eng

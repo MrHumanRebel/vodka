@@ -1296,7 +1296,7 @@ fn evaluate(
         same_size: u32::from(work == size),
         src: size,
         work,
-        white: crate::hdr::paper_white(),
+        white: crate::hdr::scene_paper_white(),
         max_ratio: MAX_RATIO,
         pad: [0.0; 2],
     };

@@ -3,13 +3,14 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { friendlyDescriptions, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
+  'formatSliderReadout',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -28,7 +29,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -60,7 +61,7 @@ function detecting(tab, saved) {
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
     percentageKeys: new Set(), displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
-    renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '',
+    renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '', renderFitHint: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()
@@ -182,6 +183,31 @@ test('switching HDR off confirms Off, the label of the switch position', () => {
   const app = launcher(nvidia, { hdr: 'on' })
   app.saveTitleSetting('hdr', titleSwitchOff.hdr)
   assert.deepEqual(app.flashes, ['HDR: Off'])
+})
+
+test('HDR controls remain gated and use the runtime choices in the split renderer', () => {
+  const app = launcher(nvidia, { hdr: 'default' })
+  Object.assign(app, {
+    config: { launch: {} }, fovSlider, percentageKeys,
+    t: (text, ...args) => text.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
+  })
+  for (const [key, choices, expected] of [
+    ['hdr_peak_brightness', ['400', '1000', '4000'], '1000 nits'],
+    ['hdr_black_level', ['0', '5', '10'], '5'],
+    ['hdr_brightness', ['0', '50', '100'], '50'],
+    ['hdr_paper_white', ['80', '200', '400'], '200 nits'],
+  ]) {
+    app.definitions.set(key, { choices, defaultDetail: choices[1] })
+    for (const hdr of ['default', 'off', 'on']) {
+      app.values.hdr = hdr
+      assert.equal(app.getFieldDimState(key).disabled, hdr !== 'on', `${key}: ${hdr}`)
+    }
+    assert.equal(app.formatSliderReadout(key, choices[1]).text, expected)
+    const reset = app.formatSliderReadout(key, 'default')
+    assert.equal(reset.index, 0)
+    assert.equal(reset.text, `Auto (${expected})`)
+    assert.equal(app.formatSliderReadout(key, choices[0]).index, 1)
+  }
 })
 
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {

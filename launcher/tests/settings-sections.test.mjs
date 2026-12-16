@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { launchFields, pathFields, percentageKeys, percentageSlider } from '../src/controls.ts'
-import { setLanguage, t } from '../src/i18n.ts'
+import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
   actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
 } from '../src/pages/settings/bindings.ts'
@@ -93,6 +93,28 @@ test('search combines translated and source hints, keys, raw settings, and safel
   assert.equal(highlighted('A+B <b> a+b', searchTerms('a+b')), '<mark>A+B</mark> &lt;b&gt; <mark>a+b</mark>')
   assert.equal(highlighted('<script>', searchTerms('<')), '<mark>&lt;</mark>script&gt;')
   await setLanguage('en', null)
+})
+
+test('both DLSS 5 spellings find neural rendering and its resolution in every language', async () => {
+  globalThis.document = { documentElement: {} }
+  const scale = { label: 'Neural Rendering resolution' }
+  try {
+    for (const [language] of LAUNCHER_LANGUAGES) {
+      if (language === 'auto') continue
+      await setLanguage(language, null)
+      for (const query of ['DLSS5', 'dlss5', 'DLSS 5']) {
+        for (const key of ['neural_rendering', 'neural_rendering_scale']) {
+          assert.ok(matchesTerms(searchAliases(key), searchTerms(query)), [language, key, query].join(' '))
+        }
+      }
+      const aliases = searchAliases('neural_rendering_scale', scale)
+      assert.ok(matchesTerms(aliases, searchTerms('DLSS5 resolution')))
+      assert.ok(matchesTerms(aliases, searchTerms('DLSS 5 ' + t(scale.label))))
+      assert.ok(!matchesTerms(searchAliases('frame_generation'), searchTerms('DLSS5')))
+    }
+  } finally {
+    await setLanguage('en', null)
+  }
 })
 
 test('binding row defaults exactly match Rust, with the non-editable enabled flag left untouched', () => {

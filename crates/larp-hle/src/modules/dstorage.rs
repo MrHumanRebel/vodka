@@ -526,7 +526,7 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
-    boost: bool,
+    boost: ReadBoost,
 }
 
 // SAFETY: as for `Lane`.
@@ -669,7 +669,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 .name(name)
                 .spawn(move || {
                     READER_SLOT.set(reader);
-                    work(scheduler, helper, reader.0 < 2);
+                    work(scheduler, helper, reader.0);
                 })
                 .is_ok();
             slot += usize::from(started);
@@ -731,20 +731,35 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-// Overflow workers have already passed burst_needed(). Let them compete
-// at normal priority. Limit matching frame-thread priority to two primaries
-// on >16T hosts so <=8C/16T CPUs do not let I/O decompression preempt
-// Host::submit, thin translators, or audio. An explicit priority keeps the
-// existing fixed policy, including translator matching.
-fn active_priority(base: i32, burst: bool, adaptive: bool, boost: bool, allow_above_normal: bool) -> i32 {
-    if adaptive && boost {
-        base.max(if !burst && allow_above_normal {
-            THREAD_PRIORITY_ABOVE_NORMAL
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadBoost {
+    None,
+    Normal,
+    Urgent,
+}
+
+impl ReadBoost {
+    fn for_read(burst: bool, waiting: usize, class: usize, age: Duration, stream_yield: bool) -> Self {
+        if stream_yield && (age >= Duration::from_millis(30) || class >= 2 && age >= Duration::from_millis(10)) {
+            Self::Urgent
+        } else if burst || waiting >= 8 || age >= Duration::from_millis(4) {
+            Self::Normal
         } else {
-            THREAD_PRIORITY_NORMAL
-        })
+            Self::None
+        }
+    }
+}
+
+// On shared CPUs only reader zero may match the frame threads, and only
+// for an aged read. Preserve the two leading primaries on larger hosts.
+fn active_priority(base: i32, burst: bool, adaptive: bool, boost: ReadBoost, large: bool, reader: usize) -> i32 {
+    if !adaptive || boost == ReadBoost::None {
+        return base;
+    }
+    if !burst && (large && reader < 2 || reader == 0 && boost == ReadBoost::Urgent) {
+        base.max(THREAD_PRIORITY_ABOVE_NORMAL)
     } else {
-        base
+        base.max(THREAD_PRIORITY_NORMAL)
     }
 }
 
@@ -761,7 +776,7 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
 }
 
 /// Run the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
+fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     crate::modules::placement::bind_background_ecores(true);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
@@ -776,7 +791,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
     } else {
         primary
     };
-    let adaptive = auto && (burst || leading);
+    let adaptive = auto && (burst || reader < 2);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let mut current = base;
     let _ = set_worker_priority(base, burst);
@@ -810,12 +825,19 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
             }
         };
         drop(lanes);
-        let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal);
+        let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
         if priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // Only the shared-core starvation escape ends here. On larger hosts
+        // both leading primaries keep their boost through staging and landing.
+        if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL
+            && set_worker_priority(base, burst)
+        {
+            current = base;
+        }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -929,6 +951,7 @@ impl Lanes {
                     stats::capped_probe();
                 }
                 self.starved = true;
+                self.publish_pressure();
                 stats::refused();
                 return None;
             };
@@ -960,6 +983,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        let (_, stream_yield) = self.publish_pressure();
         Some(Job {
             lane: id,
             seq,
@@ -968,7 +992,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: burst || waiting >= 8 || submitted.at.elapsed() >= Duration::from_millis(4),
+            boost: ReadBoost::for_read(burst, waiting, class, submitted.at.elapsed(), stream_yield),
         })
     }
 
@@ -988,6 +1012,7 @@ impl Lanes {
             }
             lane.flush();
         }
+        self.publish_pressure();
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -1034,7 +1059,26 @@ impl Lanes {
         batch.limit = lane.room();
         drop(batch);
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        stats::depth(self.publish_pressure().0);
+    }
+
+    // The scheduler lock already serializes lane fronts. Publish only scalars,
+    // never call into the GPU device or take a second queue lock here.
+    // Return queue depth and the GPU scheduler's cached opt-in together so
+    // readers and translators always use the same streaming policy.
+    fn publish_pressure(&self) -> (usize, bool) {
+        let mut waiting = 0;
+        let mut oldest = None;
+        let mut urgent = false;
+        for lane in self.lanes.values() {
+            if let Some((_, _, submitted, _)) = lane.reads.front() {
+                waiting += lane.reads.len();
+                oldest = Some(submitted.at.min(oldest.unwrap_or(submitted.at)));
+                urgent |= lane.class >= 2;
+            }
+        }
+        let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
+        (waiting, enabled)
     }
 }
 
@@ -1149,6 +1193,7 @@ impl Scheduler {
         }
         lane.statuses.clear(); // releases their arrays
         if had_reads {
+            lanes.publish_pressure();
             // A removed front may have been holding back other lanes. Wake
             // them before waiting for this lane's own outstanding reads.
             self.wake_staging(&mut lanes);
@@ -1851,11 +1896,34 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), inflate_cache::release_decoded)
+}
+
+// Recovery and regression cases adapted from Elijah-J, vodka PR #2619.
+#[inline]
+fn read_exact_with(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+) -> Result<(), (usize, HRESULT)> {
+    use windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES;
+
     let mut done = 0;
+    let mut reclaim = Some(release);
     while done < out.len() {
-        match file.seek_read(&mut out[done..], offset + done as u64) {
+        match read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
+            // Even sub-KiB archive reads can fail at the Windows commit
+            // limit. Shed the decoded cache once and resume at the first
+            // unread byte. A second failure still completes the request.
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES as i32) => {
+                let Some(release) = reclaim.take() else {
+                    return Err((done, from_win32(&error)));
+                };
+                release();
+            }
             Err(error) => return Err((done, from_win32(&error))),
         }
     }
@@ -2005,6 +2073,23 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn streaming_keeps_the_full_ram_tier_above_twelve_threads() {
+        let pool = |ram, threads, ecores| {
+            let base = dstorage_workers_for(Some(ram), threads);
+            let primary = streaming_workers(base, threads, ecores);
+            (primary, burst_workers_for(base, primary, ecores))
+        };
+        assert_eq!(pool(32, 12, 0), (2, 2));
+        assert_eq!(pool(32, 13, 0), (12, 0));
+        assert_eq!(pool(32, 15, 0), (12, 0));
+        assert_eq!(pool(32, 16, 0), (12, 0));
+        assert_eq!(pool(64, 16, 0), (16, 0));
+        assert_eq!(pool(16, 16, 0), (4, 0));
+        assert_eq!(pool(32, 16, 6), (6, 0));
+        assert_eq!(pool(32, 17, 0), (12, 0));
     }
 
     fn test_lanes(staging: u64) -> Lanes {
@@ -2215,6 +2300,32 @@ mod queue_tests {
     }
 
     #[test]
+    fn only_the_first_primary_escapes_starvation_on_shared_cores() {
+        for (class, ms, urgent) in [(1, 5, false), (1, 29, false), (1, 30, true),
+            (2, 9, false), (2, 10, true), (3, 12, true), (0, 35, true)]
+        {
+            let boost = ReadBoost::for_read(false, 32, class, Duration::from_millis(ms), true);
+            assert_eq!(boost == ReadBoost::Urgent, urgent);
+            assert_eq!(active_priority(0, false, true, boost, false, 0), i32::from(urgent));
+            assert_eq!(active_priority(0, false, true, boost, false, 1), 0);
+            assert_eq!(active_priority(-1, true, true, boost, false, 2), 0);
+            assert_eq!(active_priority(-1, false, false, boost, false, 0), -1);
+        }
+    }
+
+    #[test]
+    fn disabling_stream_yield_keeps_only_the_original_large_host_boost() {
+        for (class, ms) in [(1, 30), (2, 10), (3, 40)] {
+            let boost = ReadBoost::for_read(false, 1, class, Duration::from_millis(ms), false);
+            assert_eq!(boost, ReadBoost::Normal);
+            for reader in 0..3 {
+                assert_eq!(active_priority(0, false, true, boost, false, reader), 0);
+                assert_eq!(active_priority(0, false, true, boost, true, reader), i32::from(reader < 2));
+            }
+        }
+    }
+
+    #[test]
     fn priority_boost_is_bounded_by_work_and_explicit_settings() {
         let mut lanes = test_lanes(STAGING);
         lanes.lanes.insert(1, Lane::new(0, 16));
@@ -2222,22 +2333,22 @@ mod queue_tests {
             push_read(&mut lanes, 1, 4096);
         }
         let first = lanes.start().unwrap();
-        assert!(first.boost);
-        assert_eq!(active_priority(0, false, true, first.boost, true), 1);
-        assert_eq!(active_priority(0, false, true, first.boost, false), 0);
-        assert_eq!(active_priority(0, false, false, first.boost, true), 0);
-        assert_eq!(active_priority(2, false, false, first.boost, true), 2);
+        assert_ne!(first.boost, ReadBoost::None);
+        assert_eq!(active_priority(0, false, true, first.boost, true, 1), 1);
+        assert_eq!(active_priority(0, false, true, first.boost, false, 1), 0);
+        assert_eq!(active_priority(0, false, false, first.boost, true, 1), 0);
+        assert_eq!(active_priority(2, false, false, first.boost, true, 1), 2);
         let helper = lanes.start_for(true, &Condvar::new()).unwrap();
-        assert_eq!(active_priority(-1, true, true, helper.boost, true), 0);
-        assert_eq!(active_priority(-1, true, true, helper.boost, false), 0);
-        assert_eq!(active_priority(-1, true, false, helper.boost, true), -1);
+        assert_eq!(active_priority(-1, true, true, helper.boost, true, 2), 0);
+        assert_eq!(active_priority(-1, true, true, helper.boost, false, 2), 0);
+        assert_eq!(active_priority(-1, true, false, helper.boost, true, 2), -1);
         lanes.finish(&helper, Ok(()));
         lanes.finish(&first, Ok(()));
         let front = lanes.lanes.get_mut(&1).unwrap().reads.front_mut().unwrap();
         front.2.at -= Duration::from_millis(5);
-        assert!(lanes.start().unwrap().boost);
-        assert_eq!(active_priority(-1, true, true, false, true), -1);
-        assert_eq!(active_priority(0, false, true, false, true), 0);
+        assert_ne!(lanes.start().unwrap().boost, ReadBoost::None);
+        assert_eq!(active_priority(-1, true, true, ReadBoost::None, true, 2), -1);
+        assert_eq!(active_priority(0, false, true, ReadBoost::None, true, 0), 0);
     }
 
     #[test]
@@ -2920,6 +3031,67 @@ mod queue_tests {
         assert_eq!(&out, b"llo\xa5\xa5\xa5\xa5\xa5");
         release::<File>(file.cast());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn archive_pressure_reclaims_once_and_resumes_at_the_unread_suffix() {
+        let released = std::cell::Cell::new(false);
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let result = read_exact_with(&mut out, 17, |buf, at| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(at, 17);
+                    buf[..2].copy_from_slice(b"ab");
+                    Ok(2)
+                }
+                2 => Err(std::io::Error::from_raw_os_error(1450)),
+                3 => {
+                    assert!(released.get());
+                    assert_eq!(at, 19);
+                    buf.copy_from_slice(b"cd");
+                    Ok(2)
+                }
+                _ => unreachable!(),
+            }
+        }, || released.set(true));
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+    }
+
+    #[test]
+    fn archive_pressure_is_bounded_and_other_errors_pass_through() {
+        let pressure = 0x8007_05aau32 as i32;
+        let denied = 0x8007_0005u32 as i32;
+        for (first, last, expected, done, reclaims) in [
+            (5, Ok(0), denied, 2, 0),
+            (1450, Err(1450), pressure, 3, 1),
+            (1450, Err(5), denied, 3, 1),
+            (1450, Ok(0), END_OF_FILE, 3, 1),
+        ] {
+            let mut out = [0; 4];
+            let mut steps = [Ok(2), Err(first), Ok(1), last].into_iter();
+            let mut releases = 0;
+            let result = read_exact_with(
+                &mut out,
+                17,
+                |buf, at| {
+                    assert_eq!(at + buf.len() as u64, 21);
+                    match steps.next().unwrap() {
+                        Ok(n) => {
+                            buf[..n].fill(1);
+                            Ok(n)
+                        }
+                        Err(code) => Err(std::io::Error::from_raw_os_error(code)),
+                    }
+                },
+                || releases += 1,
+            );
+            assert_eq!(result, Err((done, expected)));
+            assert_eq!(releases, reclaims);
+            assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
+        }
     }
 
     #[test]

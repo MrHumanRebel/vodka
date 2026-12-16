@@ -95,8 +95,6 @@ struct MappedCache {
     entries: [MappedRegion; 16],
     len: usize,
     next: usize,
-    #[cfg(test)]
-    probes: usize,
 }
 
 impl MappedCache {
@@ -105,8 +103,6 @@ impl MappedCache {
             entries: [MappedRegion::EMPTY; 16],
             len: 0,
             next: 0,
-            #[cfg(test)]
-            probes: 0,
         }
     }
 
@@ -143,10 +139,6 @@ impl MappedCache {
                 return true;
             }
         }
-        #[cfg(test)]
-        {
-            self.probes += 1;
-        }
         let Some(region) = query_mapped_region(addr, len, write) else {
             return false;
         };
@@ -159,6 +151,12 @@ impl Default for MappedCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// Count even probes that bypass the cache, without counting parallel tests.
+#[cfg(test)]
+thread_local! {
+    static REGION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Check dynamic title pointers before forming references. The weather thread
@@ -194,6 +192,8 @@ fn query_mapped_region(addr: usize, len: usize, write: bool) -> Option<MappedReg
     }
     let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
     let size = size_of::<MemoryBasicInformation>();
+    #[cfg(test)]
+    REGION_PROBES.set(REGION_PROBES.get() + 1);
     // SAFETY: VirtualQuery only probes the address. The output has the Win64 layout.
     if unsafe { VirtualQuery(addr as *const _, info.as_mut_ptr(), size) } != size {
         return None;
@@ -657,6 +657,12 @@ pub(crate) unsafe fn tick() {
     let Some(site) = SITE.get() else { return };
     let enabled = larp_hle::settings::rain_fix().unwrap_or(site.default_on);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: SITE was validated at install and the caller keeps the records live.
+    unsafe { tick_at(site, &mut state, enabled) }
+}
+
+// Same safety requirements as tick, with a validated site and exclusive state.
+unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
     if !enabled && state.fx.is_none() && state.patches == [None; 2] {
         return;
     }
@@ -1143,23 +1149,115 @@ mod tests {
     }
 
     #[test]
-    fn mapped_cache_reuses_verified_regions_without_repeat_probes() {
+    fn all_region_probes_use_the_counted_call_site() {
+        let calls = include_str!("rain.rs")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("fn VirtualQuery"))
+            .map(|line| line.matches(concat!("VirtualQuery", "(")).count())
+            .sum::<usize>();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn weather_ticks_probe_only_on_warmup_and_root_changes() {
         let world = World::new();
-        let types = world.init();
+        let replacement = World::new();
+        let table = world.init().table;
+        let other_table = replacement.init().table;
+        let managers = [const { [const { AtomicU32::new(0) }; 2] }; 2];
+        let mgr = managers[0].as_ptr() as usize;
+        let other_mgr = managers[1].as_ptr() as usize;
         let mut state = State::default();
 
-        // First wet tick probes the regions once.
-        state.update(Some(types), Some(WET), &world.fx);
-        let probes_after_first = state.mapped_cache.probes;
-        assert!(probes_after_first >= 1);
-
-        // Repeated steady-state ticks (wet and dry) incur zero additional VirtualQuery probes.
-        for _ in 0..10 {
-            state.update(Some(types), Some(WET), &world.fx);
-            state.update(Some(types), Some(DRY), &world.fx);
+        // Back just the span between the first and last fixed RVAs. Keep the
+        // installed SITE and process-wide settings untouched during tests.
+        let mut image = vec![0u64; (INTERP - RAIN_FX_OVERRIDE) / 8 + 1];
+        let site = Site {
+            base: image.as_mut_ptr() as usize - RAIN_FX_OVERRIDE,
+            globals: WeatherGlobals {
+                on_mission_flag: RAIN_FX_OVERRIDE + 4,
+                atmos_preset_mgr_ptr: RAIN_FX_OVERRIDE + 8,
+                force_type_idx: RAIN_FX_OVERRIDE + 16,
+                override_type_idx: RAIN_FX_OVERRIDE + 20,
+                ..supported(IMAGE).unwrap().globals
+            },
+            default_on: true,
+        };
+        // SAFETY: aligned, disjoint fields in image. Both tables and managers
+        // remain live on this thread through the last tick.
+        let field = |rva| unsafe { AtomicU32::from_ptr((site.base + rva) as *mut u32) };
+        field(WEATHER_TYPE_COUNT).store(19, Ordering::Relaxed);
+        field(site.globals.force_type_idx).store(u32::MAX, Ordering::Relaxed);
+        field(site.globals.override_type_idx).store(u32::MAX, Ordering::Relaxed);
+        field(RAIN_FX_OVERRIDE).store((-1.0f32).to_bits(), Ordering::Relaxed);
+        let mut run = |table: usize, manager: usize, prev: u32, next: u32, interp: f32, expected: f32| {
+            field(PREV_TYPE_IDX).store(prev, Ordering::Relaxed);
+            field(NEXT_TYPE_IDX).store(next, Ordering::Relaxed);
+            field(INTERP).store(interp.to_bits(), Ordering::Relaxed);
+            REGION_PROBES.set(0);
+            unsafe {
+                ((site.base + WEATHER_TYPES_PTR) as *mut usize).write(table);
+                ((site.base + site.globals.atmos_preset_mgr_ptr) as *mut usize).write(manager);
+                tick_at(&site, &mut state, true);
+            }
+            assert_eq!(field(RAIN_FX_OVERRIDE).load(Ordering::Relaxed), expected.to_bits());
+            REGION_PROBES.get()
+        };
+        assert!(run(table, mgr, 17, 18, 0.5, 0.75) > 0);
+        for _ in 0..32 {
+            assert_eq!(run(table, mgr, 17, 18, 0.25, 0.75), 0);
+            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.375), 0);
+            assert_eq!(run(table, mgr, 0, u32::MAX, 0.0, -1.0), 0);
+            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.5625), 0);
         }
-        assert_eq!(state.mapped_cache.probes, probes_after_first);
+        // Changing either root independently must invalidate even when the
+        // new address lies inside an already cached region.
+        for (table, manager) in [(other_table, mgr), (other_table, other_mgr), (other_table, 0), (other_table, mgr)] {
+            assert!(run(table, manager, 17, 18, 0.5, 0.75) > 0);
+            assert_eq!(run(table, manager, 17, 18, 0.5, 0.75), 0);
+        }
+        assert!(run(0, mgr, 17, 18, 0.5, -1.0) > 0);
+        assert_eq!(run(0, 0, 17, 18, 0.5, -1.0), 0);
+        assert!(run(other_table, mgr, 17, 18, 0.5, 0.75) > 0);
+        assert_eq!(run(other_table, mgr, 17, 18, 0.5, 0.75), 0);
 
+        // Keep both roots warm while ownership changes and patches are restored.
+        let tick = |state: &mut State, enabled| {
+            REGION_PROBES.set(0);
+            // SAFETY: same live image, table and manager as above.
+            unsafe { tick_at(&site, state, enabled) };
+            assert_eq!(REGION_PROBES.get(), 0);
+        };
+        for owner in [field(site.globals.on_mission_flag), &managers[0][1]] {
+            assert!(state.patches.iter().any(Option::is_some));
+            owner.store(1, Ordering::Relaxed);
+            for _ in 0..8 {
+                tick(&mut state, true);
+                assert_eq!(state.patches, [None; 2]);
+                assert!(state.fx.is_none());
+            }
+            owner.store(0, Ordering::Relaxed);
+            tick(&mut state, true);
+        }
+
+        // A temporarily hidden slot prevents the disabled fast path from
+        // skipping the tick. Keep retrying, then restore it on count recovery.
+        field(WEATHER_TYPE_COUNT).store(18, Ordering::Relaxed);
+        for _ in 0..8 {
+            tick(&mut state, false);
+            assert!(state.patches.iter().flatten().any(|p| p.index == 18));
+            assert!(state.fx.is_none());
+        }
+        field(WEATHER_TYPE_COUNT).store(19, Ordering::Relaxed);
+        tick(&mut state, false);
+        assert_eq!(state.patches, [None; 2]);
+    }
+
+    #[test]
+    fn mapped_cache_rechecks_permissions_and_cleared_regions() {
+        let world = World::new();
+        let types = world.init();
+        REGION_PROBES.set(0);
         // Read-only cached region must not satisfy a write=true request without probing.
         let mut cache = MappedCache::new();
         cache.record(MappedRegion {
@@ -1168,18 +1266,18 @@ mod tests {
             writable: false,
         });
         assert!(cache.check(types.table, 8, false));
-        assert_eq!(cache.probes, 0);
+        assert_eq!(REGION_PROBES.get(), 0);
         assert!(cache.check(types.table, 8, true));
-        assert_eq!(cache.probes, 1);
+        assert_eq!(REGION_PROBES.get(), 1);
 
         // Invalid/unmapped addresses are never cached.
         assert!(!cache.check(0, 4, false));
         assert!(!cache.check(usize::MAX - 3, 4, false));
 
         // Clearing forces a fresh probe.
-        let before_clear = cache.probes;
+        let before_clear = REGION_PROBES.get();
         cache.clear();
         assert!(cache.check(types.table, 8, true));
-        assert_eq!(cache.probes, before_clear + 1);
+        assert_eq!(REGION_PROBES.get(), before_clear + 1);
     }
 }

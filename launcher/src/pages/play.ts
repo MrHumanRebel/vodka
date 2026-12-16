@@ -27,6 +27,7 @@ import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
+import { renderFitHint } from '../vram-fit'
 import { firstRunSubtitle, renderFirstRunSetup, showFirstRun, updateFirstRunActions } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
@@ -226,7 +227,7 @@ function renderQuickGraphicsInner(): string {
       <div class="quick-pair">${control}</div>
       ${note}
     </div>`
-  return `<div class="quick-grid">
+  return `${renderFitHint()}<div class="quick-grid">
     ${row(t('Preset'), preset.hint, preset.control, overrides)}
     ${row(t('Console profile'), t('Series S uses less video memory. Series X shows more detail.'),
       renderSegmentedHtml('option', 'console', state.config.launch.console, [

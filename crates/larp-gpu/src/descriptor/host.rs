@@ -64,15 +64,6 @@ pub(crate) struct HostHeap {
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
     kept_dynamic: Box<[std::sync::atomic::AtomicU64]>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a taker needs, the search is not made.
-    free: std::sync::atomic::AtomicU32,
-    /// The shortest run that found no free slots since slots were last
-    /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
-    /// something is given back the free runs only shrink, so a run of that
-    /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs.
-    too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -595,16 +586,61 @@ pub(crate) fn probe_view_limit() {
     });
 }
 
-/// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
-/// staged, the views of the scratch chunks that hold lists, the root
+/// Keep the title clamp and raw heap-view index baked into shaders fixed.
+/// Only the split inside this reservation is private to the host. Promoted
+/// descriptor bundles need contiguous runs and cannot fall back to staging,
+/// while an unstaged view can still be made in a list's own slots.
+const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
+
+/// The dynamic slots of a view heap: promoted bundles, single slots for
+/// constants and unstaged views, the views of scratch chunks, the root
 /// UAVs' one-view tables and the runs of title memory's copies
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
+///
+/// Keep the long-standing split until peak use in demanding scenes is
+/// measured ([`note_singles_peak`]): moving slots from the staged region
+/// trades staged views for bundle room.
 const SINGLES: u32 = 1 << 17;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
-const STAGED: u32 = 1 << 18;
+const STAGED: u32 = LIST_SLOTS - SINGLES;
+
+const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
+
+/// The most single slots any view heap had taken at once since the start
+/// (fixed slots included), for headroom reports.
+static SINGLES_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The highest eighth of the single slots already reported in the log.
+static SINGLES_PEAK_EIGHTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The lifetime peak of single slots in use, and the capacity per heap.
+#[cfg(any(feature = "diagnostics", test))]
+fn singles_peak() -> (u32, u32) {
+    (SINGLES_PEAK.load(std::sync::atomic::Ordering::Relaxed), SINGLES)
+}
+
+/// A view heap reached a new peak of `used` of its `capacity` single slots.
+/// Logs once for each new eighth from half full on, so release logs show
+/// the real headroom without a per-frame cost.
+#[cold]
+fn note_singles_peak(used: u32, capacity: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if SINGLES_PEAK.fetch_max(used, Relaxed) >= used || capacity == 0 {
+        return;
+    }
+    let eighth = (u64::from(used) * 8 / u64::from(capacity)) as u32;
+    if eighth >= 4 && SINGLES_PEAK_EIGHTH.fetch_max(eighth, Relaxed) < eighth {
+        tracing::info!(
+            used,
+            capacity,
+            staged = STAGED,
+            "dynamic descriptor slots: new peak, {}% of the single slots in use",
+            u64::from(used) * 100 / u64::from(capacity),
+        );
+    }
+}
 
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
@@ -612,7 +648,7 @@ const STAGED: u32 = 1 << 18;
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    size.saturating_sub(2 + LIST_SLOTS)
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -835,8 +871,6 @@ impl HostHeap {
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
             buffers: AtomicSlotSet::new(if sampler { 0 } else { count }),
@@ -1186,8 +1220,10 @@ pub(crate) mod drawstat {
             u64::MAX => "none were taken".to_owned(),
             free => format!("the fewest free were {free}"),
         };
+        let (peak, singles) = super::singles_peak();
         tracing::debug!(
-            "  dynamic slots taken per frame: {:.0} by the one-view tables of root UAVs; since the last report {fewest}",
+            "  dynamic slots taken per frame: {:.0} by the one-view tables of root UAVs; since the last report {fewest}; \
+             most in use since the start {peak} of {singles}",
             v[SLOTS_ROOT_UAVS],
         );
         tracing::debug!(
@@ -1297,11 +1333,17 @@ fn word_mask(lo: usize, hi: usize) -> u64 {
 }
 
 /// Packed bitset allocator for dynamic descriptor slots (`1` = taken, `0` = free).
-/// Fitting 131,072 slots in 16 KiB keeps the bitmap L1-resident and lets scans
-/// skip 64 taken slots per instruction via `(!word).trailing_zeros()`.
+/// The 16 KiB bitmap (131,072 slots), free count, peak and failed-run cache
+/// change under one lock.
 struct DynamicSlots {
     next: u32,
     len: u32,
+    free: u32,
+    /// The most slots taken at once (fixed slots included).
+    peak: u32,
+    /// Shortest failed search since the last release. Until a release,
+    /// free runs can only shrink, so avoid repeating a full bitmap scan.
+    too_long: u32,
     words: Box<[u64]>,
 }
 
@@ -1314,8 +1356,15 @@ impl DynamicSlots {
         {
             *last |= !0u64 << rem;
         }
-        let mut slots = Self { next: 0, len, words };
         let fixed = fixed.min(len);
+        let mut slots = Self {
+            next: 0,
+            len,
+            free: len - fixed,
+            peak: fixed,
+            too_long: u32::MAX,
+            words,
+        };
         if fixed > 0 {
             slots.set_range(0, fixed as usize);
             slots.next = if fixed == len { 0 } else { fixed };
@@ -1323,10 +1372,29 @@ impl DynamicSlots {
         slots
     }
 
+    fn take_batch(&mut self, n: u32, preferred: u32) -> Option<(u32, u32)> {
+        let batch = batch_size(n, preferred, self.free, self.len);
+        if batch > n
+            && let Some(first) = self.take(batch as usize)
+        {
+            return Some((first as u32, batch));
+        }
+        self.take(n as usize).map(|first| (first as u32, n))
+    }
+
     fn take(&mut self, n: usize) -> Option<usize> {
-        if n == 0 || n > self.len as usize {
+        if n == 0 || n > self.free as usize || n >= self.too_long as usize {
             return None;
         }
+        let Some(first) = self.find_and_take(n) else {
+            self.too_long = n as u32;
+            return None;
+        };
+        self.free -= n as u32;
+        Some(first)
+    }
+
+    fn find_and_take(&mut self, n: usize) -> Option<usize> {
         if n == 1 {
             return self.take_one();
         }
@@ -1445,6 +1513,10 @@ impl DynamicSlots {
             self.words[w] = prev & !mask;
             pos = w * 64 + hi;
         }
+        if given > 0 {
+            self.free += given;
+            self.too_long = u32::MAX;
+        }
         given
     }
 
@@ -1503,21 +1575,20 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
-        let mut take = |n| {
-            if n > free || n >= self.too_long.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            let first = guard.take(n as usize);
-            if first.is_none() {
-                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
-            }
-            first.map(|index| (self.dynamic_base + index as u32, n))
-        };
-        let preferred = batch_size(n, preferred, free, self.dynamic);
-        let Some((first, n)) = take(preferred).or_else(|| (preferred != n).then(|| take(n)).flatten()) else {
+        let taken = guard.take_batch(n, preferred);
+        let free = guard.free;
+        let used = guard.len - free;
+        let new_peak = used > guard.peak;
+        if new_peak {
+            guard.peak = used;
+        }
+        drop(guard);
+        if new_peak {
+            note_singles_peak(used, self.dynamic);
+        }
+        let Some((first, n)) = taken else {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            ONCE.call_once(|| tracing::warn!(n, free, capacity = self.dynamic, "dynamic descriptor slots: no free run"));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1526,13 +1597,11 @@ impl HostHeap {
             }
             return None;
         };
-        drop(guard);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        Some((first, n))
+        drawstat::free_left(free);
+        Some((self.dynamic_base + first, n))
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -1934,11 +2003,7 @@ impl HostHeap {
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
         let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
-        let given = guard.clear_range_count(start, end);
-        if given > 0 {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        }
+        guard.clear_range_count(start, end);
         drop(guard);
         for resource in old {
             crate::host::retire(resource);
@@ -2001,61 +2066,45 @@ impl HostHeap {
 
     /// Makes slot `index` (a single slot of a list) from `view`, falling back
     /// to a neutral texture or a matching null view. Returns the resource for
-    /// the list to hold. An unavailable upload leaves the slot unpublished.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Result<Option<ID3D12Resource>, UploadUnavailable> {
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::nullviews::clear();
-            crate::nullviews::path(crate::nullviews::PATH_LIST);
-        }
-        let at = self.write_cpu(index);
-        let kept = make_shaped(view, at)?;
-        let (stand_in, fallback_shape) = if kept.is_none() {
-            neutral_for(view, at)
-        } else {
-            (None, 0)
-        };
-        self.publish_slot(index);
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
-        self.set_slot_shape(index, kept.as_ref().map_or(fallback_shape, |k| k.2));
-        let kept = kept.map(|k| k.0);
-        #[cfg(feature = "diagnostics")]
-        self.set_null_why(index, crate::nullviews::last());
-        #[cfg(feature = "diagnostics")]
-        if let Some(Some(resource)) = &kept {
-            crate::host::shown_after_let_go(resource, index, "held by a list");
-        }
-        Ok(kept.flatten().or(stand_in))
+    /// the list to hold and what was published. An upload error publishes nothing.
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> Result<HeldView, UploadUnavailable> {
+        self.make_held_with(index, view, make_shaped)
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, forcing a
     /// typed buffer UAV to be created as a raw (`DXGI_FORMAT_R32_TYPELESS |
     /// D3D12_BUFFER_UAV_FLAG_RAW`, `UAV_SHAPE | 11`) view so promoted
     /// `RWByteAddressBuffer` bindings never fall back to null.
-    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> Result<Option<ID3D12Resource>, UploadUnavailable> {
+    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> Result<HeldView, UploadUnavailable> {
+        self.make_held_with(index, view, make_raw_uav)
+    }
+
+    fn make_held_with(
+        &self,
+        index: u32,
+        view: &View,
+        make: impl FnOnce(&View, D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<(Kept, u32, u8)>,
+    ) -> Result<HeldView, UploadUnavailable> {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         let at = self.write_cpu(index);
-        let kept = make_raw_uav(view, at)?;
-        let (stand_in, fallback_shape) = if kept.is_none() {
-            neutral_for(view, at)
-        } else {
-            (None, 0)
-        };
+        let (kind, (kept, shift, shape)) = HeldViewKind::resolve(view, make(view, at)?, || {
+            let (resource, shape) = neutral_for(view, at);
+            (resource, 0, shape)
+        });
         self.publish_slot(index);
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
-        self.set_slot_shape(index, kept.as_ref().map_or(fallback_shape, |k| k.2));
-        let kept = kept.map(|k| k.0);
+        self.set_shift(index, shift);
+        self.set_slot_shape(index, shape);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
         #[cfg(feature = "diagnostics")]
-        if let Some(Some(resource)) = &kept {
+        if kind == HeldViewKind::Made && let Some(resource) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        Ok(kept.flatten().or(stand_in))
+        Ok((kept, kind))
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
@@ -3249,6 +3298,29 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 /// The host resource a slot made by [`make`] views, if any.
 pub(super) type Kept = Option<ID3D12Resource>;
 
+pub(crate) type HeldView = (Kept, HeldViewKind);
+
+/// Classify before substituting the fallback. A neutral texture can have
+/// both a live resource and exactly the shape requested by the shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldViewKind {
+    Made,
+    DescribedNull,
+    Placeholder,
+}
+
+impl HeldViewKind {
+    pub(crate) fn resolve<T>(view: &View, made: Option<T>, fallback: impl FnOnce() -> T) -> (Self, T) {
+        match made {
+            Some(descriptor) => (Self::Made, descriptor),
+            None if super::stage::of_nothing(view) || matches!(view, View::Constant(0, _) | View::Constant(_, 0)) => {
+                (Self::DescribedNull, fallback())
+            }
+            None => (Self::Placeholder, fallback()),
+        }
+    }
+}
+
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
 /// the title's raw view and 4) as a raw view: its first dword, its dwords,
@@ -3515,7 +3587,9 @@ pub(crate) fn shape_uav_dimension(shape: u8) -> D3D12_UAV_DIMENSION {
 // Shrink reservations before single-slot requests can fragment the last
 // available bundle runs. Never move the boundary of the guest view heap.
 fn batch_size(min: u32, preferred: u32, free: u32, capacity: u32) -> u32 {
-    if free <= capacity / 4 {
+    // A 48-slot promoted bundle cannot share a 64-slot batch with its
+    // successor. Avoid stranding the tail until that list retires.
+    if min > preferred / 2 || free <= capacity / 4 {
         min
     } else if free <= capacity / 2 {
         min.max(preferred / 2)
@@ -3776,7 +3850,7 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// Ok(None) is a normal refusal. Only an upload failure requires a retry.
+/// Ok(None) allows a fallback for this bind. An upload failure aborts it.
 type MakeResult<T> = Result<Option<T>, UploadUnavailable>;
 type MadeView = (Kept, u32, u8, Option<BufferCopy>);
 
@@ -5312,6 +5386,19 @@ mod tests {
     }
 
     #[test]
+    fn held_view_distinguishes_empty_descriptors_from_failed_creation() {
+        for view in [View::Shader(0, None), View::Unordered(0, 0, None), View::Constant(0, 256), View::Constant(1, 0)] {
+            assert_eq!(HeldViewKind::resolve(&view, None, || 9), (HeldViewKind::DescribedNull, 9));
+        }
+        let mut placed = [0; 16];
+        placed[10] = 0x1000;
+        for view in [View::Shader(1, None), View::Unordered(1, 0, None), View::Placed(false, [3; 14], placed)] {
+            assert_eq!(HeldViewKind::resolve(&view, None, || 9), (HeldViewKind::Placeholder, 9));
+            assert_eq!(HeldViewKind::resolve(&view, Some(10), || panic!("unexpected fallback")), (HeldViewKind::Made, 10));
+        }
+    }
+
+    #[test]
     fn unavailable_mirror_retries_the_same_record_once_per_pass_until_published() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -5441,8 +5528,9 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
         let mut slots = DynamicSlots::new(66, 0);
-        slots.set_range(63, 1);
-        slots.set_range(65, 1);
+        slots.next = 63;
+        assert_eq!(slots.take(3), Some(63));
+        assert_eq!(slots.clear_range_count(64, 65), 1);
         let kept: Vec<_> = (0..67).map(|i| Mutex::new(Some(i))).collect();
         let bits = [AtomicU64::new(1 << 63), AtomicU64::new(0b11)];
         assert_eq!(slots.take_kept(63, 66, 1, &bits, &kept), [64, 66]);
@@ -5472,6 +5560,80 @@ mod tests {
         let uav = format_support(format).contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW);
         assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
         assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), uav);
+    }
+
+    #[test]
+    fn promoted_bundles_pack_without_tails_and_shader_slots_stay_fixed() {
+        for (size, clamp) in [(PORTABLE_VIEWS, 606_782), (UNCAPPED_VIEWS, 1_703_934)] {
+            assert_eq!(title_end(size), clamp);
+            assert_eq!(clamp + 1 + SINGLES + STAGED, size - 1);
+        }
+        // Keep the fixed views and a permanent memory run live throughout.
+        // 48-slot bundles take exactly 48 slots, no 64-slot batch tails, so
+        // the single slots fill completely before a bundle is refused.
+        let mut slots = DynamicSlots::new(SINGLES, 2);
+        assert_eq!(slots.take(1024), Some(2));
+        let fit = (SINGLES - 1026) / 48;
+        for i in 0..fit {
+            assert_eq!(slots.take_batch(48, 64), Some((1026 + i * 48, 48)));
+        }
+        assert_eq!(slots.free, SINGLES - 1026 - fit * 48);
+        assert!(slots.free < 48);
+        assert_eq!(slots.take_batch(48, 64), None);
+        assert_eq!(slots.clear_range_count(1026, 1026 + fit as usize * 48), fit * 48);
+        assert_eq!(slots.take(slots.free as usize), Some(1026));
+        assert_eq!(slots.take(1), None);
+    }
+
+    #[test]
+    fn default_split_keeps_the_long_standing_staged_region() {
+        assert_eq!((SINGLES, STAGED), (131_072, 262_144));
+        assert_eq!(SINGLES + STAGED, LIST_SLOTS);
+    }
+
+    #[test]
+    fn singles_peak_only_rises() {
+        // Process-wide: other tests may raise it concurrently, never lower it.
+        let (before, capacity) = singles_peak();
+        assert_eq!(capacity, SINGLES);
+        note_singles_peak(before.saturating_sub(1), SINGLES);
+        assert!(singles_peak().0 >= before);
+        note_singles_peak(SINGLES / 2 + 1, SINGLES);
+        assert!(singles_peak().0 >= SINGLES / 2 + 1);
+        assert!(SINGLES_PEAK_EIGHTH.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+    }
+
+    #[test]
+    fn fragmented_bundle_retries_only_after_adjacent_slots_are_returned() {
+        let mut slots = DynamicSlots::new(130, 2);
+        assert_eq!(slots.take(128), Some(2));
+        for _ in 0..100 {
+            assert_eq!(slots.clear_range_count(2, 34), 32);
+            assert_eq!(slots.clear_range_count(66, 98), 32);
+            assert_eq!(slots.free, 64);
+            assert_eq!(slots.take_batch(48, 64), None);
+            assert_eq!(slots.too_long, 48);
+            // Neither hole can span a still-live range. Return only the
+            // neighboring allocation and reuse the newly joined run.
+            assert_eq!(slots.clear_range_count(34, 50), 16);
+            assert_eq!(slots.clear_range_count(34, 50), 0);
+            assert_eq!(slots.take_batch(48, 64), Some((2, 48)));
+            assert_eq!(slots.take(32), Some(66));
+            assert_eq!(slots.free, 0);
+            assert_eq!(slots.take(1), None);
+        }
+    }
+
+    #[test]
+    fn speculative_batch_failure_still_takes_a_smaller_free_run() {
+        let mut slots = DynamicSlots::new(128, 0);
+        assert_eq!(slots.take(128), Some(0));
+        for first in [0, 48, 96] {
+            slots.clear_range_count(first, first + 32);
+        }
+        assert_eq!(slots.take_batch(16, 64), Some((0, 16)));
+        assert_eq!(slots.too_long, 64);
+        assert_eq!(slots.free, 80);
     }
 
     #[test]

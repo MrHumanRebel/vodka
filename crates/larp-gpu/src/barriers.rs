@@ -1580,7 +1580,7 @@ fn card_copy_barriers_before(
     // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
     // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
-    // prior copies) — never SYNC_ALL / ACCESS_COMMON, which drains graphics
+    // prior copies), never SYNC_ALL / ACCESS_COMMON, which drains graphics
     // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
     let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
     let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
@@ -3655,19 +3655,64 @@ mod copy_source_layout_tests {
     }
 
     #[test]
-    fn card_copy_barriers_synchronize_source_and_slab_for_direct_and_compute_lists() {
+    fn card_copy_never_drains_all_stages_or_flushes_common_access() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_SYNC_ALL};
         let src = 0x1000usize as *mut core::ffi::c_void;
         let dst = 0x2000usize as *mut core::ffi::c_void;
-        let readable = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
-        let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+        for compute in [false, true] {
+            for source in [None, Some(src)] {
+                for (buffers, count) in [
+                    card_copy_barriers_before(compute, source, dst, false),
+                    card_copy_barriers_before(compute, source, dst, true),
+                    card_copy_barriers_after(compute, source, dst),
+                ] {
+                    for barrier in &buffers[..count] {
+                        for side in 0..2 {
+                            assert_eq!(barrier.sync[side] & D3D12_BARRIER_SYNC_ALL.0 as u32, 0);
+                            // COMMON is zero, not a flag that can be masked off.
+                            assert_ne!(barrier.access[side], D3D12_BARRIER_ACCESS_COMMON.0 as u32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_card_copies_bracket_every_copy_with_scoped_barriers() {
+        let host = include_str!("host.rs");
+        for name in ["card_constants_at", "card_srv_padded"] {
+            let (_, tail) = host.split_once(&format!("fn {name}(")).unwrap();
+            let (body, _) = tail.split_once("\n    }").unwrap();
+            let (before, rest) = body.split_once("crate::barriers::card_copy_before(").unwrap();
+            let (copies, after) = rest.split_once("crate::barriers::card_copy_after(").unwrap();
+            assert!(copies.contains("CopyBufferRegion("), "{name}");
+            assert!(!before.contains("CopyBufferRegion(") && !after.contains("CopyBufferRegion("), "{name}");
+            for legacy in ["ResourceBarrier(", "uav_barrier_for", "order_uav_inputs", "SYNC_ALL"] {
+                assert!(!body.contains(legacy), "{name} uses {legacy}");
+            }
+        }
+    }
+
+    #[test]
+    fn card_copy_barriers_synchronize_source_and_slab_for_direct_and_compute_lists() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let src = 0x1000usize as *mut core::ffi::c_void;
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+        let readable = (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_SHADER_RESOURCE).0 as u32;
+        // Anchor the 4-byte UAV counter and DATA_STATIC_WHILE_SET_AT_EXECUTE
+        // descriptor scopes to the SDK independently of the local bit constants.
+        let writer_access = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST).0 as u32;
+        let shading = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+        let dispatch = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+        assert_eq!(SYNC_COPY, D3D12_BARRIER_SYNC_COPY.0 as u32);
+        assert_eq!(ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32);
 
         for (compute, expected_shader_sync, expected_dst_read_sync) in [
-            (false, SYNC_ALL_SHADING, SYNC_DRAW | SYNC_ALL_SHADING),
-            (true, SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING),
+            (false, shading, D3D12_BARRIER_SYNC_DRAW.0 as u32 | shading),
+            (true, dispatch, dispatch),
         ] {
-            let expected_writer_sync = expected_shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-            assert_eq!(expected_writer_sync & SYNC_ALL, 0);
-            assert_eq!(expected_dst_read_sync & SYNC_ALL, 0);
+            let expected_writer_sync = expected_shader_sync | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32 | SYNC_COPY;
 
             // Fresh slab + GPU shadow source: scoped buffer-writer -> COPY/COPY_SOURCE (no SYNC_ALL).
             let (before, n) = card_copy_barriers_before(compute, Some(src), dst, false);
@@ -3691,6 +3736,8 @@ mod copy_source_layout_tests {
             let (before, n) = card_copy_barriers_before(compute, None, dst, true);
             assert_eq!(n, 1);
             assert_eq!(before[0].resource, dst);
+            assert_eq!(before[0].sync, [expected_dst_read_sync, SYNC_COPY]);
+            assert_eq!(before[0].access, [readable, ACCESS_COPY_DEST]);
 
             // After copy with shadow source: dst becomes readable and src gets WAR barrier for GPU buffer writers only.
             let (after, n) = card_copy_barriers_after(compute, Some(src), dst);
@@ -3706,6 +3753,8 @@ mod copy_source_layout_tests {
             let (after, n) = card_copy_barriers_after(compute, None, dst);
             assert_eq!(n, 1);
             assert_eq!(after[0].resource, dst);
+            assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
+            assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
         }
     }
 }

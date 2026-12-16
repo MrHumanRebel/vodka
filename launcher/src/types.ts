@@ -167,6 +167,7 @@ export interface UpdateProgress {
 }
 
 export interface Hardware {
+  arch: 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null

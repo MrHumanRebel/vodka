@@ -1,5 +1,7 @@
 import { pinKeys } from '../runner-settings'
-import { icons, launchFields, settingsTabs } from '../controls'
+import { presetAdvice } from '../budget'
+import { fitBadges, icons, launchFields, settingsTabs } from '../controls'
+import { currentFit, renderFitBar } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { flushSettingWrites, saveConfig } from '../persistence'
@@ -186,12 +188,14 @@ function drawSettingsTabContent(): void {
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const changed = state.changedOnly ? changedSettings(sections) : undefined
   const fragment = document.createDocumentFragment()
+  const fit = currentFit()
   for (const section of sections) {
     if (!filtering && section.id !== state.settingsTab) continue
     if (changed && !section.keys.some(key => changed.has(key))) continue
     const block = document.createElement('section')
     block.className = 'settings-group'
-    block.innerHTML = renderSection(section, filtering)
+    const meter = !filtering && section.id === 'graphics' ? renderFitBar(fit) : ''
+    block.innerHTML = meter + renderSection(section, filtering)
     for (const row of block.querySelectorAll<HTMLElement>('.setting-row')) {
       const key = row.dataset.rowKey ?? row.dataset.pathRow!
       // A capture replaces its key pill with the prompt. Keep the row
@@ -203,6 +207,16 @@ function drawSettingsTabContent(): void {
         continue
       }
       row.dataset.rowKey = key
+      const flagged = fit.flagged_controls.includes(key)
+      for (const badge of fitBadges(key, state.config.launch)) {
+        row.querySelector('.setting-label-row')?.insertAdjacentHTML('beforeend',
+          `<span class="fit-badge${flagged ? ' flagged' : ''}">${tx(badge)}</span>`)
+      }
+      if ((key === 'dlssPreset' || key === 'dlssInt8') && flagged) {
+        const advice = fit.reasons.find(reason => reason.key === presetAdvice)
+        if (advice) row.querySelector('.setting-info')?.insertAdjacentHTML('beforeend',
+          `<p class="setting-desc">${tx(advice.key, ...advice.params)}</p>`)
+      }
       decorateRow(row, key)
     }
     if (filtering) {

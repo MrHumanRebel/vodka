@@ -4,7 +4,7 @@ mod redact;
 mod tests;
 
 use crate::{
-    Config, Launcher, Reply, hardware,
+    Config, Launcher, Reply, budget, hardware,
     process::{self, Kind, Line, crash::Crash},
     runtimes, settings, updater,
 };
@@ -221,9 +221,54 @@ fn report(
     );
     // Never serialize Config or free-form paths. Launch choice strings must
     // pass the same allow-lists as Play. settings::load returns known choices.
+    let data = &config.paths.data_dir;
+    let saved = data
+        .is_absolute()
+        .then(|| settings::load(data).ok())
+        .flatten();
     if config.validate().is_ok() {
         let opt = &config.launch;
+        let fit = budget::evaluate_config_fit(
+            hw,
+            config,
+            saved.as_ref().unwrap_or(&settings::Values::new()),
+        );
+        if fit.verdict != "fits" {
+            let mut active = Vec::new();
+            for segment in &fit.segments {
+                let key = segment.id;
+                let value = match key {
+                    "console" => Some(&opt.console),
+                    "resolution" => Some(&opt.resolution),
+                    _ => saved.as_ref().and_then(|s| s.get(key)),
+                };
+                #[cfg(target_os = "linux")]
+                let value = config.linux.pins.get(key).or(value);
+                active.push(match value.map_or("default", String::as_str) {
+                    "on" => key.to_owned(),
+                    value => format!("{key}={value}"),
+                });
+            }
+            if fit.flagged_controls.contains(&"dlssPreset") {
+                active.push(format!("dlss_preset={}", opt.dlss_preset));
+            }
+            if fit.flagged_controls.contains(&"dlssInt8") {
+                active.push(format!("dlss_int8={}", opt.dlss_int8));
+            }
+            let memory = format!(
+                "est. {} / {} GB usable on {} GB",
+                fit.estimated_gb, fit.budget_gb, fit.total_vram_gb
+            );
+            let _ = writeln!(
+                text,
+                "Config fit: {} ({memory} {}; active: {})",
+                fit.verdict,
+                fit.arch,
+                active.join(", ")
+            );
+        }
         let launch = serde_json::json!({
+            "configFit": fit,
             "console": opt.console, "resolution": opt.resolution, "rt": opt.rt,
             "dlssPreset": opt.dlss_preset, "dlssInt8": opt.dlss_int8,
             "useMfgUnlocker": opt.use_mfg_unlocker, "asyncCompute": opt.async_compute,
@@ -237,12 +282,7 @@ fn report(
     } else {
         text.push_str("Current launch settings: unavailable\n");
     }
-    let data = &config.paths.data_dir;
-    let saved = data
-        .is_absolute()
-        .then(|| settings::load(data).ok())
-        .flatten()
-        .and_then(|values| serde_json::to_string(&values).ok());
+    let saved = saved.and_then(|values| serde_json::to_string(&values).ok());
     let _ = writeln!(
         text,
         "Saved game overrides: {}",

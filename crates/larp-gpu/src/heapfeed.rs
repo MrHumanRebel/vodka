@@ -275,19 +275,32 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
+/// Each sharded chunk owns one resource reference in send's pieces vector.
+/// Indices survive reallocation and sorting the queue across conflict epochs.
+enum Upload {
+    Direct { buffer: ID3D12Resource, data: usize },
+    Chunk(usize),
+}
+
+impl Upload {
+    fn buffer<'a>(&'a self, chunks: &'a [Piece]) -> &'a ID3D12Resource {
+        match self {
+            Self::Direct { buffer, .. } => buffer,
+            Self::Chunk(i) => &chunks[*i].buffer,
+        }
+    }
+}
+
+/// A copy queued: `len` bytes from `offset` of upload buffer `source` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
 struct Queued {
     /// Its place among all copies queued, whichever shard queued it
     /// ([`SEQ`]): copies go to the card in this order.
     seq: u64,
-    buffer: ID3D12Resource,
+    source: Upload,
     offset: u64,
     arena: Option<usize>,
-    /// Mapped address at the start of this piece, writable under the feed
-    /// lock only while the copy is still queued.
-    data: usize,
     at: u64,
     len: u64,
     /// Number of staging cuts this copy holds.
@@ -333,6 +346,7 @@ const SHARD_SCRATCH_CAP: usize = 1 << 20;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
+const CHUNK_BUDGET: usize = MAX_SPAN_BYTES as usize;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
 
@@ -622,12 +636,11 @@ fn assemble_block_with<'a, W: SmallEntry>(
     span_start: u64,
     span_end: u64,
     group: &mut [W],
-    out: &mut Vec<u8>,
+    out: &mut [u8],
     bytes_of: impl Fn(&W) -> &'a [u8],
     mut read_gap: impl FnMut(u64, &mut [u8]),
 ) {
-    let block_len = (span_end - span_start) as usize;
-    out.resize(block_len, 0);
+    debug_assert_eq!(out.len(), (span_end - span_start) as usize);
     // A pair covering this exact window needs neither a gap scan nor a sort.
     // Clipped pairs still go through the window replay below.
     if let [a, b] = group
@@ -731,6 +744,7 @@ fn assemble_block(
     out: &mut Vec<u8>,
     read_gap: impl FnMut(u64, &mut [u8]),
 ) {
+    out.resize((span_end - span_start) as usize, 0);
     assemble_block_with(
         span_start,
         span_end,
@@ -1199,7 +1213,7 @@ impl Feed {
         let seq = next_seq();
         QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
-            if prev.buffer == buffer
+            if matches!(&prev.source, Upload::Direct { buffer: b, .. } if *b == buffer)
                 && let Some(merged_len) =
                     can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
             {
@@ -1218,7 +1232,8 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
+        let source = Upload::Direct { buffer, data: data as usize };
+        self.queued.push(Queued { seq, source, offset, arena, at, len, pieces: 1, room });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1309,9 +1324,10 @@ impl Feed {
         let at = rel_from;
         let len = byte_len as u64;
         let extend = self.queued.last_mut().and_then(|last| {
+            let Upload::Direct { data, .. } = last.source else { return None };
             let offset = staged_offset(last.at, last.len, last.room, at, len)?;
             last.len = last.len.max(offset + len);
-            Some((last.data + offset as usize) as *mut u8)
+            Some((data + offset as usize) as *mut u8)
         });
         let data = if let Some(data) = extend {
             data
@@ -1624,24 +1640,24 @@ impl GroupSequence {
         block: &CoalescedBlock,
         group: &mut [ShardedSmallWrite],
         scratches: &'a [Vec<u8>],
-        block_buf: &'a mut Vec<u8>,
+        block_buf: &mut [u8],
         read_gap: impl FnMut(u64, &mut [u8]),
-    ) -> (u64, &'a [u8]) {
+    ) -> (u64, Option<&'a [u8]>) {
         let latest = self.latest(block.first, group);
         if latest.at <= block.start && latest.at + u64::from(latest.len) >= block.end {
             let off = latest.scratch_off as usize + (block.start - latest.at) as usize;
             let len = (block.end - block.start) as usize;
-            return (latest.seq, &scratches[usize::from(latest.shard)][off..off + len]);
+            return (latest.seq, Some(&scratches[usize::from(latest.shard)][off..off + len]));
         }
         assemble_block_with(
             block.start,
             block.end,
             group,
             block_buf,
-            |w| &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)],
+            |w| shard_bytes(scratches, w),
             read_gap,
         );
-        (latest.seq, block_buf)
+        (latest.seq, None)
     }
 }
 
@@ -1654,8 +1670,55 @@ fn clear_submit_batch<T>(batch: &mut Vec<T>) {
     }
 }
 
-/// Coalesces a batch of `ShardedSmallWrite`s (all lying within one conflict-free
-/// epoch) into sequential upload-staging cuts appended to `queued`.
+struct ChunkCut<'a> {
+    index: usize,
+    offset: u64,
+    arena: Option<usize>,
+    data: &'a mut [std::mem::MaybeUninit<u8>],
+}
+
+trait ChunkStaging {
+    fn cut(&mut self, bytes: usize) -> Option<ChunkCut<'_>>;
+    fn taken(&mut self, arena: Option<usize>, number: u64);
+}
+
+struct SubmitUploads<'a> {
+    staging: &'a mut Staging,
+    made: &'a mut Option<Made>,
+    chunks: &'a mut Vec<Piece>,
+}
+
+impl ChunkStaging for SubmitUploads<'_> {
+    fn cut(&mut self, bytes: usize) -> Option<ChunkCut<'_>> {
+        let piece = loop {
+            match self.staging.cut_from(bytes as u64, self.made) {
+                Ok(piece) => break piece,
+                Err(want) => {
+                    drop(self.made.take());
+                    *self.made = Some(want.make()?);
+                }
+            }
+        };
+        let index = self.chunks.len();
+        let Piece { offset, data, arena, .. } = piece;
+        self.chunks.push(piece);
+        // SAFETY: this fresh cut is exclusively writable for the duration
+        // of the borrow. Its mapping may contain uninitialized padding.
+        let data = unsafe { std::slice::from_raw_parts_mut(data.cast(), bytes) };
+        Some(ChunkCut { index, offset, arena, data })
+    }
+
+    fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.staging.taken(arena, number);
+    }
+}
+
+fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] {
+    &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)]
+}
+
+/// Coalesces one conflict-free epoch. Only the final contiguous copy of a
+/// chunk touches write-combined memory. GPU copies exclude alignment padding.
 #[allow(clippy::too_many_arguments)]
 fn flush_sharded_batch(
     writes: &mut [ShardedSmallWrite],
@@ -1664,11 +1727,10 @@ fn flush_sharded_batch(
     cards_own: &[(usize, usize)],
     max_gap: u64,
     number: u64,
-    staging: &mut Staging,
+    staging: &mut impl ChunkStaging,
     blocks: &mut Vec<CoalescedBlock>,
     block_buf: &mut Vec<u8>,
     queued: &mut Vec<Queued>,
-    made: &mut Option<Made>,
 ) {
     if writes.is_empty() {
         return;
@@ -1676,69 +1738,90 @@ fn flush_sharded_batch(
     let limits = coalesce_limits();
     coalesce_spans_into(writes, heap_start, cards_own, max_gap, limits.max_span_bytes, limits.max_bridged_gap_bytes, blocks);
     let mut sequence = GroupSequence::default();
-    for block in blocks.iter() {
-        let block_len = (block.end - block.start) as usize;
-        let piece = loop {
-            match staging.cut_from(block_len as u64, made) {
-                Ok(p) => break p,
-                Err(want) => {
-                    drop(made.take());
-                    match want.make() {
-                        Some(m) => *made = Some(m),
-                        None => {
-                            no_upload_memory();
-                            return;
+    let mut remaining = blocks.as_slice();
+    while !remaining.is_empty() {
+        let mut bytes = 0;
+        let mut count = 0;
+        for block in remaining {
+            let padded = ((block.end - block.start) as usize).next_multiple_of(16);
+            if bytes + padded > CHUNK_BUDGET {
+                break;
+            }
+            bytes += padded;
+            count += 1;
+        }
+        // Coalescing splits even long overlap chains at MAX_SPAN_BYTES.
+        debug_assert!(count > 0);
+        let (chunk, rest) = remaining.split_at(count);
+        remaining = rest;
+        let Some(ChunkCut { index, offset, arena, data }) = staging.cut(bytes) else {
+            no_upload_memory();
+            return;
+        };
+        let direct = count == 1 && !chunk[0].has_overlap && chunk[0].count == 1;
+        if !direct && block_buf.len() < bytes {
+            // Retain the high-water length across epochs. Never zero padding
+            // again or grow geometrically beyond the submit retention cap.
+            block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
+            block_buf.resize(bytes, 0);
+        }
+        let mut rel = 0;
+        let mut borrowed = None;
+        for block in chunk {
+            let len = (block.end - block.start) as usize;
+            let group = &mut writes[block.first..block.first + block.count];
+            let seq = if direct {
+                borrowed = Some(shard_bytes(scratches, &group[0]));
+                group[0].seq
+            } else {
+                let dst = &mut block_buf[rel..rel + len];
+                let read_gap = |at: u64, gap: &mut [u8]| {
+                    take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
+                };
+                if block.has_overlap {
+                    let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, dst, read_gap);
+                    if let Some(snapshot) = snapshot {
+                        if count == 1 {
+                            borrowed = Some(snapshot);
+                        } else {
+                            dst.copy_from_slice(snapshot);
                         }
                     }
+                    seq
+                } else {
+                    let mut seq = 0;
+                    let mut cursor = 0;
+                    for w in group.iter() {
+                        seq = seq.max(w.seq);
+                        let at = (w.at - block.start) as usize;
+                        if at > cursor {
+                            read_gap(block.start + cursor as u64, &mut dst[cursor..at]);
+                        }
+                        cursor = at + usize::from(w.len);
+                        dst[at..cursor].copy_from_slice(shard_bytes(scratches, w));
+                    }
+                    seq
                 }
-            }
-        };
-        let Piece { buffer, offset, data, arena } = piece;
-        let group = &mut writes[block.first..block.first + block.count];
-        let mut block_seq = 0;
-        if !block.has_overlap {
-            let mut cursor = block.start;
-            for w in group.iter() {
-                block_seq = block_seq.max(w.seq);
-                if w.at > cursor {
-                    let gap_len = (w.at - cursor) as usize;
-                    let dst_off = (cursor - block.start) as usize;
-                    // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                    // written sequentially left-to-right.
-                    take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
-                }
-                let dst_off = (w.at - block.start) as usize;
-                let len = usize::from(w.len);
-                let src = &scratches[usize::from(w.shard)];
-                // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                // written sequentially left-to-right.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
-                }
-                cursor = w.at + u64::from(w.len);
-            }
-        } else {
-            let (seq, bytes) = sequence.overlap_bytes(block, group, scratches, block_buf, |gap_at, dst| {
-                take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+            };
+            let room = len.next_multiple_of(16);
+            queued.push(Queued {
+                seq,
+                source: Upload::Chunk(index),
+                offset: offset + rel as u64,
+                arena,
+                at: block.start,
+                len: len as u64,
+                pieces: u32::from(rel == 0),
+                room: room as u64,
             });
-            block_seq = seq;
-            // SAFETY: data is a separate mapped upload of exactly block_len bytes.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, block_len) };
+            rel += room;
         }
+        let src = borrowed.unwrap_or_else(|| &block_buf[..bytes]);
+        let dst = &mut data[..src.len()];
+        // SAFETY: src is either the one snapshot or the complete assembled
+        // chunk. The separate mapped cut has room for all padded blocks.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
         staging.taken(arena, number);
-        let len_u64 = block_len as u64;
-        let room = if arena.is_some() { len_u64.next_multiple_of(16) } else { len_u64 };
-        queued.push(Queued {
-            seq: block_seq,
-            buffer,
-            offset,
-            arena,
-            data: data as usize,
-            at: block.start,
-            len: len_u64,
-            pieces: 1,
-            room,
-        });
     }
     blocks.clear();
 }
@@ -1905,7 +1988,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
                         let seq = next_seq();
                         let merged = merge_if_next(&mut s.queued, seq, |q| q.seq, |prev| {
-                            if prev.buffer == buffer
+                            if matches!(&prev.source, Upload::Direct { buffer: b, .. } if *b == buffer)
                                 && let Some(merged) = can_coalesce_span(
                                     prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len,
                                 )
@@ -1919,7 +2002,8 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                             }
                         });
                         if !merged {
-                            s.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
+                            let source = Upload::Direct { buffer, data: data as usize };
+                            s.queued.push(Queued { seq, source, offset, arena, at, len, pieces: 1, room });
                         }
                         pending[n] = Some(Pending { src: a, dst: data, len: byte_len, writer: &writing[generation] });
                         n += 1;
@@ -3629,7 +3713,7 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
+fn lie(queued: &[Queued], chunks: &[Piece]) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
@@ -3643,7 +3727,9 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(
+                        q.offset == r.offset + r.len && q.source.buffer(chunks) == r.source.buffer(chunks),
+                    );
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -3721,6 +3807,7 @@ pub(crate) fn send_keeping(
     }
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CHUNKS: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut queued = SPARE.take();
     let mut made = None;
@@ -3763,6 +3850,7 @@ pub(crate) fn send_keeping(
         return;
     };
     let buffer: &ID3D12Resource = &FED.get().expect("queued copies have a fed heap").buffer;
+    let mut chunks = CHUNKS.take();
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
@@ -3782,6 +3870,7 @@ pub(crate) fn send_keeping(
             cards_own,
             ..
         } = &mut *sc;
+        let mut uploads = SubmitUploads { staging, made: &mut made, chunks: &mut chunks };
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         let limits = coalesce_limits();
         let max_gap = if cards_own_slice.is_empty() { 0 } else { limits.coalesce_gap };
@@ -3813,11 +3902,10 @@ pub(crate) fn send_keeping(
                 barriers,
                 max_gap,
                 number,
-                staging,
+                &mut uploads,
                 blocks,
                 block_buf,
                 &mut queued,
-                &mut made,
             );
         }
         if !overlap_writes.is_empty() {
@@ -3835,11 +3923,10 @@ pub(crate) fn send_keeping(
                         cards_own_slice,
                         0,
                         number,
-                        staging,
+                        &mut uploads,
                         blocks,
                         block_buf,
                         &mut queued,
-                        &mut made,
                     );
                 }
                 cursor = split;
@@ -3852,11 +3939,10 @@ pub(crate) fn send_keeping(
                     cards_own_slice,
                     0,
                     number,
-                    staging,
+                    &mut uploads,
                     blocks,
                     block_buf,
                     &mut queued,
-                    &mut made,
                 );
             }
             queued.sort_unstable_by_key(|q| q.seq);
@@ -3869,9 +3955,9 @@ pub(crate) fn send_keeping(
                 buf.shrink_to(limits.shard_scratch_cap / 2);
             }
         }
-        if block_buf.capacity() > limits.max_span_bytes as usize {
+        if block_buf.capacity() > CHUNK_BUDGET {
             block_buf.clear();
-            block_buf.shrink_to(65536);
+            block_buf.shrink_to(CHUNK_BUDGET);
         }
         clear_submit_batch(blocks);
         clear_submit_batch(skip_ranges);
@@ -3881,11 +3967,12 @@ pub(crate) fn send_keeping(
     drop(made);
     writers_done(generation);
     if queued.is_empty() {
+        CHUNKS.set(chunks);
         SPARE.set(queued);
         return;
     }
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(&queued, &chunks);
     }
     const STACK_COPIES: usize = 64;
     if queued.len() <= STACK_COPIES {
@@ -3895,7 +3982,7 @@ pub(crate) fn send_keeping(
             dst.write(CopyUp {
                 class: CopyClass::Heap,
                 to: buffer,
-                from: &q.buffer,
+                from: q.source.buffer(&chunks),
                 offset: q.offset,
                 at: q.at,
                 len: q.len,
@@ -3913,7 +4000,7 @@ pub(crate) fn send_keeping(
             .map(|q| CopyUp {
                 class: CopyClass::Heap,
                 to: buffer,
-                from: &q.buffer,
+                from: q.source.buffer(&chunks),
                 offset: q.offset,
                 at: q.at,
                 len: q.len,
@@ -3924,10 +4011,16 @@ pub(crate) fn send_keeping(
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
-        if q.arena.is_none() {
-            keep(q.buffer);
+        if q.arena.is_none() && q.pieces > 0 && let Upload::Direct { buffer, .. } = q.source {
+            keep(buffer);
         }
     }
+    for chunk in chunks.drain(..) {
+        if chunk.arena.is_none() {
+            keep(chunk.buffer);
+        }
+    }
+    CHUNKS.set(chunks);
     SPARE.set(queued);
 }
 
@@ -3951,6 +4044,124 @@ mod staged_tests {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[derive(Default)]
+    struct TestArena {
+        bytes: Vec<std::mem::MaybeUninit<u8>>,
+        cuts: Vec<usize>,
+        waiting: usize,
+        sent_in: u64,
+    }
+
+    impl ChunkStaging for TestArena {
+        fn cut(&mut self, bytes: usize) -> Option<ChunkCut<'_>> {
+            assert!(bytes <= CHUNK_BUDGET && bytes.is_multiple_of(16));
+            let offset = self.bytes.len();
+            let index = self.cuts.len();
+            self.cuts.push(bytes);
+            self.waiting += 1;
+            self.bytes.resize(offset + bytes, std::mem::MaybeUninit::new(0xee));
+            Some(ChunkCut { index, offset: offset as u64, arena: Some(3), data: &mut self.bytes[offset..] })
+        }
+
+        fn taken(&mut self, arena: Option<usize>, number: u64) {
+            assert_eq!(arena, Some(3));
+            assert_eq!(self.waiting, 1);
+            self.waiting -= 1;
+            self.sent_in = self.sent_in.max(number);
+        }
+    }
+
+    impl TestArena {
+        fn contents(&self, copy: &Queued) -> Vec<u8> {
+            let start = copy.offset as usize;
+            self.bytes[start..start + copy.len as usize].iter().map(|byte| {
+                // SAFETY: cut initializes even the padding before staging.
+                unsafe { byte.assume_init() }
+            }).collect()
+        }
+    }
+
+    #[test]
+    fn chunk_preserves_shard_snapshots_gaps_overlap_order_and_cut_accounting() {
+        let heap = [0xadu8; 128];
+        let base = heap.as_ptr() as usize;
+        let mut expected = heap;
+        let mut writes = Vec::new();
+        let mut scratches = [Vec::new(), Vec::new()];
+        // The first two blocks have a protected gap between them. Within
+        // the first, bridge a readable gap and preserve touching snapshots.
+        for (i, (at, len)) in [(31, 8), (9, 5), (26, 10), (2, 4), (81, 1), (80, 3), (29, 3), (14, 4)]
+            .into_iter().enumerate()
+        {
+            let seq = i as u64 + 1;
+            let shard = i % 2;
+            let buf = &mut scratches[shard];
+            writes.push(ShardedSmallWrite {
+                at: at as u64,
+                seq,
+                scratch_off: buf.len() as u32,
+                len: len as u16,
+                shard: shard as u8,
+            });
+            buf.resize(buf.len() + len, seq as u8);
+            expected[at..at + len].fill(seq as u8);
+        }
+        let mut arena = TestArena::default();
+        let mut queued = Vec::new();
+        flush_sharded_batch(
+            &mut writes, &scratches, base, &[(base + 20, base + 21)], 12, 42,
+            &mut arena, &mut Vec::new(), &mut Vec::new(), &mut queued,
+        );
+        assert_eq!(arena.cuts, [48]);
+        assert_eq!((arena.waiting, arena.sent_in), (0, 42));
+        assert_eq!(
+            queued.iter().map(|q| (q.at, q.len, q.seq, q.offset, q.pieces)).collect::<Vec<_>>(),
+            [(2, 16, 8, 0, 1), (26, 13, 7, 16, 0), (80, 3, 6, 32, 0)],
+        );
+        queued.sort_unstable_by_key(|q| q.seq);
+        for q in &queued {
+            assert!(matches!(q.source, Upload::Chunk(0)));
+            assert_eq!(q.offset % 16, 0);
+            assert_eq!(arena.contents(q), expected[q.at as usize..(q.at + q.len) as usize]);
+        }
+    }
+
+    #[test]
+    fn chunk_budget_splits_at_padded_boundary_and_lone_write_bypasses_scratch() {
+        let scratches = [vec![0x77; SMALL_MAX]];
+        let mut writes: Vec<_> = (0..CHUNK_BUDGET / SMALL_MAX + 1)
+            .map(|i| ShardedSmallWrite {
+                at: (i * (SMALL_MAX + 8)) as u64,
+                seq: 100 - i as u64,
+                len: (SMALL_MAX - 1) as u16,
+                ..Default::default()
+            }).collect();
+        let mut arena = TestArena::default();
+        let mut queued = Vec::new();
+        let mut buf = Vec::new();
+        flush_sharded_batch(
+            &mut writes, &scratches, 0, &[], 0, 41, &mut arena, &mut Vec::new(), &mut buf, &mut queued,
+        );
+        assert_eq!(arena.cuts, [CHUNK_BUDGET, SMALL_MAX]);
+        assert_eq!((arena.waiting, arena.sent_in), (0, 41));
+        assert_eq!(queued.len(), writes.len());
+        assert_eq!(queued.iter().map(|q| q.pieces).sum::<u32>(), 2);
+        queued.sort_unstable_by_key(|q| q.seq);
+        assert!(matches!(queued[0].source, Upload::Chunk(1)));
+        assert_eq!(queued[0].offset, CHUNK_BUDGET as u64);
+        for (q, w) in queued.iter().rev().zip(&writes) {
+            assert_eq!((q.seq, q.at, q.len), (w.seq, w.at, u64::from(w.len)));
+            assert_eq!(arena.contents(q), &scratches[0][..SMALL_MAX - 1]);
+        }
+        let mut untouched = Vec::new();
+        flush_sharded_batch(
+            &mut writes[..1], &scratches, 0, &[], 0, 42, &mut arena, &mut Vec::new(), &mut untouched, &mut queued,
+        );
+        assert_eq!(untouched.capacity(), 0);
+        assert_eq!(arena.contents(queued.last().unwrap()), &scratches[0][..SMALL_MAX - 1]);
+        assert_eq!((arena.waiting, arena.sent_in), (0, 42));
+    }
 
     #[test]
     fn gap_checks_advance_past_skipped_ranges_without_crossing_the_next_barrier() {
@@ -4376,9 +4587,11 @@ mod coalesce_tests {
         expected[4..14].copy_from_slice(&scratches[1][2..12]);
         assert_eq!(blocks.len(), 4);
         for block in &blocks {
+            buf.resize((block.end - block.start) as usize, 0);
             let (seq, bytes) = sequence.overlap_bytes(block, &mut writes, &scratches, &mut buf, |_, _| {
                 panic!("unexpected gap")
             });
+            let bytes = bytes.unwrap_or(&buf);
             let start = block.start as usize;
             assert_eq!(seq, 9);
             assert_eq!(bytes, &expected[start..start + 4]);
@@ -4430,10 +4643,12 @@ mod coalesce_tests {
         for block in &blocks {
             let group = &mut writes[block.first..block.first + block.count];
             assert!(group.is_sorted_by_key(|w| w.at));
+            out.resize((block.end - block.start) as usize, 0);
             let (seq, bytes) = sequence.overlap_bytes(block, group, &scratches, &mut out, |at, dst| {
                 gaps.push((at, dst.len()));
                 dst.fill(0xAA);
             });
+            let bytes = bytes.unwrap_or(&out);
             assert_eq!(seq, 8);
             assert_eq!(bytes, &expected[block.start as usize..block.end as usize]);
         }
@@ -5136,7 +5351,7 @@ mod tests {
         assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 28, true));
         assert_eq!((blocks[1].start, blocks[1].end, blocks[1].has_overlap), (50, 58, false));
 
-        let mut out = Vec::new();
+        let mut out = vec![0; (blocks[0].end - blocks[0].start) as usize];
         let group = &mut writes[blocks[0].first..blocks[0].first + blocks[0].count];
         assemble_block_with(
             blocks[0].start,
@@ -5218,7 +5433,7 @@ mod tests {
             for b in &blocks {
                 let group = &mut slice[b.first..b.first + b.count];
                 let block_seq = group.iter().map(|w| w.seq).max().unwrap();
-                let mut buf = Vec::new();
+                let mut buf = vec![0; (b.end - b.start) as usize];
                 assemble_block_with(
                     b.start,
                     b.end,

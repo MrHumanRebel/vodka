@@ -8,8 +8,9 @@
 //! busy the processors are (this process and the whole PC), the
 //! process's and the card's memory (VRAM use, streaming target and DXGI
 //! budget), what of the card's memory each of the layer's
-//! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
+//! pools holds (`crate::hostmem`), the host pipelines made and being
+//! made, and what limits the frame rate (`super::advisor`; in the simple
+//! panel only a memory problem). Toggled with F9 (`larp_hle`'s
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
@@ -58,6 +59,11 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// Whether the panel shows (simple or full).
+pub(super) fn panel_open() -> bool {
+    Size::of(toggles()) != Size::Off
+}
+
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
@@ -103,9 +109,17 @@ static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
+/// Starts the advisor's worker the first time.
 pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
+    super::advisor::start();
+}
+
+/// The card's busy share of the last second, percent; `None` before the
+/// first.
+pub(super) fn gpu_busy() -> Option<f32> {
+    Some(f32::from_bits(BUSY.load(Ordering::Relaxed))).filter(|b| !b.is_nan())
 }
 
 /// Thread IDs and kernel + user times from a Windows x64 SystemProcessInformation snapshot.
@@ -458,10 +472,13 @@ mod sampler {
         if work.output == Some(output) {
             return work.drawn.clone();
         }
-        work.output = Some(output);
-        let previous = work.drawn.take();
+        let previous_output = work.output.replace(output);
         work.changed = true;
         WAKE.notify_one();
+        if previous_output.is_some_and(|old| old.only_white_changed(output)) {
+            return work.drawn.clone();
+        }
+        let previous = work.drawn.take();
         drop(work);
         drop(previous);
         None
@@ -534,8 +551,9 @@ mod sampler {
     }
 
     /// One of the title's frames reached the host's present (on either
-    /// path).
+    /// path). Hidden, this is a counter add and one atomic read.
     pub(crate) fn frame() {
+        super::super::advisor::frame();
         if Size::of(toggles()) == Size::Off {
             return;
         }
@@ -749,11 +767,16 @@ mod sampler {
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
+            let limiter = super::super::advisor::latest();
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
+                }
+                // The simple panel stays small: only a memory problem.
+                if let Some(d) = limiter.filter(|d| d.is_memory()) {
+                    limiter_rows(&mut rows, &d);
                 }
                 return Panel { columns: COLUMNS, rows };
             }
@@ -787,6 +810,9 @@ mod sampler {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
+            }
+            if let Some(d) = limiter {
+                limiter_rows(&mut rows, &d);
             }
             // The card's last second, from the frame line.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
@@ -839,6 +865,15 @@ mod sampler {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    /// What limits the frame rate (`super::super::advisor`): the figure,
+    /// and under it what helps.
+    fn limiter_rows(rows: &mut Vec<Row>, d: &super::super::advisor::Diagnosis) {
+        rows.push(line("Limiter", d.short(), d.tone()));
+        if let Some(tip) = d.tip() {
+            rows.push(Row { band: Band::Plain, spans: vec![right(tip, Tone::Dim)] });
         }
     }
 
@@ -917,6 +952,40 @@ mod sampler {
             s.times.clone_from(&s.minute);
             let panel = s.panel();
             assert_eq!(panel.rows[0].spans[0].text, "40");
+        }
+
+        #[test]
+        fn limiter_rows_fit_columns_and_the_simple_panel_shows_only_memory() {
+            use super::super::super::advisor::{Diagnosis, GpuFix, Usage, VramFix};
+            let cases = [
+                Diagnosis::Measuring,
+                Diagnosis::VramFull {
+                    usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
+                    fix: VramFix::NeuralRendering,
+                },
+                Diagnosis::VramFull {
+                    usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
+                    fix: VramFix::RayReconstruction,
+                },
+                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail },
+                Diagnosis::LowMemory { left: 1 << 30, shared: true },
+                Diagnosis::CompilingShaders { left: u64::MAX },
+                Diagnosis::FrameCap { cap: 240 },
+                Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::NeuralRendering },
+                Diagnosis::CpuBound { busy: 54.0, frame_generation: false },
+            ];
+            for d in cases {
+                let mut rows = Vec::new();
+                limiter_rows(&mut rows, &d);
+                assert_eq!(rows.len(), 1 + usize::from(d.tip().is_some()));
+                let figure = &rows[0].spans[1];
+                assert!(rows[0].spans[0].text.len() < figure.column as usize, "{d:?}");
+                for row in &rows {
+                    for span in &row.spans {
+                        assert!(span.column as usize + span.text.chars().count() <= COLUMNS as usize, "{d:?}");
+                    }
+                }
+            }
         }
 
         #[test]

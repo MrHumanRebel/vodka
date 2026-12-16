@@ -1,0 +1,80 @@
+.fit-badge {
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  line-height: 1.35;
+  font-weight: 600;
+  color: var(--fg-muted);
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  transition: color 160ms, background-color 160ms;
+}
+.fit-badge.flagged { color: var(--warn); }
+@media (prefers-reduced-motion: no-preference) {
+  @starting-style {
+    .fit-badge.flagged { color: var(--fg-muted); }
+  }
+}
+
+.fit-meter {
+  --fit: var(--ok);
+  display: grid;
+  gap: 7px;
+  padding-block: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.fit-meter.tight { --fit: var(--warn); }
+.fit-meter.over { --fit: var(--danger); }
+.fit-summary, .fit-legend, .fit-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.fit-summary { justify-content: space-between; }
+.fit-summary strong { color: var(--fg); font-size: 13px; }
+.fit-track {
+  position: relative;
+  display: flex;
+  height: 7px;
+  background: var(--surface-hover);
+  border-radius: 4px;
+}
+.fit-track::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: var(--limit);
+  inset-block: -2px;
+  width: 1px;
+  background: var(--fg);
+}
+.fit-track i, .fit-legend span::before {
+  background: color-mix(in srgb, var(--fit) var(--shade), var(--surface));
+}
+.fit-track i {
+  border-inline-end: 1px solid var(--page);
+  border-radius: 2px;
+}
+.fit-legend span::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 5px;
+  border-radius: 2px;
+}
+.fit-legend bdi { color: var(--fg); }
+.fit-reason { color: var(--fit); }
+.fit-hint {
+  padding: 3px 8px 3px 12px;
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.fit-hint.over { background: color-mix(in srgb, var(--warn) 8%, transparent); }
+.fit-hint > span { flex: 1 1 200px; overflow-wrap: anywhere; }
+.fit-hint .link-btn { font-weight: 650; }
+.fit-hint .icon-only svg { width: 14px; height: 14px; }

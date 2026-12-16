@@ -55,7 +55,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
-    if value.eq_ignore_ascii_case(DEFAULT) {
+    if def.is_default_value(value) {
         return Some(DEFAULT);
     }
     def.choices
@@ -235,7 +235,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             }
         } else if def.at_launch()
             || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
+            || def.is_default_value(value)
         {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
@@ -397,6 +397,19 @@ mod tests {
         for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
             assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
         }
+    }
+
+    #[test]
+    fn upscaler_auto_is_unpinned_and_performance_remains_explicit() {
+        let key = "upscaler_mode";
+        assert!(definitions().iter().find(|d| d.key == key).unwrap().default_detail.is_none());
+        let text = "upscaler = off\nupscaler_mode = performance\nupscaler_mode = Auto\n";
+        assert!(!parse(text).contains_key(key));
+        let explicit = rewrite(text, &Values::from([(key.into(), "performance".into())])).unwrap();
+        assert_eq!(parse(&explicit)[key], "performance");
+        let reset = rewrite(&explicit, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
+        assert!(!reset.contains(key));
+        assert_eq!(parse(&reset)["upscaler"], "off");
     }
 
     #[test]

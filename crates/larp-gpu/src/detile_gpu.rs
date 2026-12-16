@@ -86,7 +86,7 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
         }
-        Some((f, threshold)) if tight && f.used > threshold => 2,
+        Some((f, threshold)) if tight && f.budget != 0 && f.used > threshold => 2,
         _ => {
             if tight {
                 SCRATCH_ARENAS_TIGHT
@@ -279,6 +279,28 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
 }
 
+fn make_scratch(size: u64) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        Pool::Streamed,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .or_else(|| host.uav_buffer(Pool::Streamed, size))
+}
+
+/// Call after gameplay host initialization. A full-size reservation cannot
+/// consume space in an active arena. Dropping it leaves the whole arena idle.
+pub(crate) fn prewarm() {
+    if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
+        return;
+    }
+    drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));
+}
+
 /// The source upload and scratch output must live until the mip send finishes.
 #[derive(Clone)]
 pub(crate) struct Prepared {
@@ -310,7 +332,6 @@ pub(crate) fn prepare(
     if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
         return None;
     }
-    let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
     // The last row may omit trailing pitch padding. Check the shader's
     // actual stores against the same footprint we reserve and later copy.
@@ -320,17 +341,7 @@ pub(crate) fn prepare(
     if row > pitch || last.checked_add(row)? > output_bytes {
         return None;
     }
-    let (output, output_at, scratch) = output_buffer(output_bytes, |size| {
-        crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Streamed,
-            size,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Streamed, size))
-    })?;
+    let (output, output_at, scratch) = output_buffer(output_bytes, make_scratch)?;
     let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
@@ -375,15 +386,19 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-// Runtime recording only. Keep this opt-in until matched performance and
-// visual checks are complete, outside the manifest's LARP_ inputs.
+// Runtime recording only, outside the manifest's LARP_ inputs.
+fn batch_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
 fn batch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_BATCH_DETILE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| batch_setting(std::env::var("VODKA_BATCH_DETILE").ok().as_deref()))
 }
 
 enum Command<'a, O, D> {
     Transition(&'a [&'a D], D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+    BindPass,
     Dispatch(&'a D),
     Copy(&'a O),
 }
@@ -425,6 +440,7 @@ fn schedule_wave<'a, O, D: 'a>(
             .all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1)
         {
             emit(Transition(&arenas, common, uav));
+            emit(BindPass);
             for d in ops.iter().filter_map(&detile) {
                 emit(Dispatch(d));
             }
@@ -437,9 +453,15 @@ fn schedule_wave<'a, O, D: 'a>(
         }
     }
     // A reused reservation must be copied before another dispatch writes it.
+    // Texture copies and transitions leave the compute pass bound.
+    let mut bound_pass = false;
     for op in ops {
         if let Some(d) = detile(op) {
             emit(Transition(&[d], common, uav));
+            if !bound_pass {
+                emit(BindPass);
+                bound_pass = true;
+            }
             emit(Dispatch(d));
             emit(Transition(&[d], uav, source));
             emit(Copy(op));
@@ -493,9 +515,17 @@ unsafe fn record_wave_with<'a, O>(
                 // SAFETY: the caller holds each arena through submission.
                 unsafe { list.ResourceBarrier(&barriers) };
             }
+            Command::BindPass => {
+                let pass = pass.expect("prepared detile pass");
+                // SAFETY: prepare initialized this pass for the open list's device.
+                unsafe {
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetPipelineState(&pass.pipeline);
+                }
+            }
             Command::Dispatch(d) => {
-                // SAFETY: prepare initialized the pass and reserved this UAV range.
-                unsafe { dispatch(pass.expect("prepared detile pass"), list, d) };
+                // SAFETY: the wave bound the pass and prepare reserved this UAV range.
+                unsafe { dispatch(list, d) };
             }
             Command::Copy(op) => copy(op),
         },
@@ -503,12 +533,10 @@ unsafe fn record_wave_with<'a, O>(
 }
 
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-unsafe fn dispatch(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
     unsafe {
-        list.SetComputeRootSignature(&pass.root);
-        list.SetPipelineState(&pass.pipeline);
         list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(
             1,
@@ -558,6 +586,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Event {
         Barrier(Vec<usize>, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+        BindPass,
         Dispatch(Op),
         Copy(Op),
     }
@@ -578,12 +607,24 @@ mod tests {
                     Command::Transition(arenas, before, after) => {
                         Event::Barrier(arenas.iter().map(|d| region(d).0).collect(), before, after)
                     }
+                    Command::BindPass => Event::BindPass,
                     Command::Dispatch(d) => Event::Dispatch(*d),
                     Command::Copy(op) => Event::Copy(*op),
                 })
             },
         );
         events
+    }
+
+    #[test]
+    fn detile_batch_defaults_on_and_accepts_kill_switches() {
+        assert!(batch_setting(None));
+        assert!(batch_setting(Some("1")));
+        for off in ["0", " off ", "FALSE", "No"] {
+            assert!(!batch_setting(Some(off)));
+        }
+        let ops = [Op::Gpu(1, 0, 512), Op::Gpu(1, 512, 1024)];
+        assert_eq!(trace(&ops, batch_setting(Some("0"))), trace(&ops, false));
     }
 
     #[test]
@@ -603,6 +644,7 @@ mod tests {
             trace(&ops, true),
             [
                 Barrier(vec![7, 3], common, uav),
+                BindPass,
                 Dispatch(a),
                 Dispatch(b),
                 Dispatch(c),
@@ -633,7 +675,9 @@ mod tests {
                 })
                 .sum();
             assert_eq!(count, expected);
-            assert_eq!(events.len(), expected + 2 * ops.len());
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::BindPass)).count(), 1);
+            assert_eq!(events[1], Event::BindPass);
+            assert_eq!(events.len(), expected + 2 * ops.len() + 1);
         }
     }
 
@@ -707,6 +751,9 @@ mod tests {
         let threshold = crate::cardmem::compaction_threshold_for(f, true);
         assert_eq!(arena_limit_for(false, Some((f, threshold))), SCRATCH_ARENAS_MAX);
         assert_eq!(arena_limit_for(true, Some((f, threshold))), SCRATCH_ARENAS_TIGHT);
+        let invalid = Figures { budget: 0, system: 0, ..f };
+        assert_eq!(arena_limit_for(true, Some((invalid, 0))), SCRATCH_ARENAS_TIGHT);
+        assert_eq!(arena_limit_for(false, Some((invalid, 0))), SCRATCH_ARENAS_MAX);
         assert_eq!(arena_limit_for(true, Some((Figures { used: threshold + 1, ..f }, threshold))), 2);
         assert_eq!(arena_limit_for(true, Some((Figures { used: f.target() + 1, ..f }, threshold))), 1);
         assert_eq!(arena_limit_for(false, Some((Figures { used: f.target() + 1, ..f }, threshold))), 2);

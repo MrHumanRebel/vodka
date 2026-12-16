@@ -102,9 +102,11 @@ pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> Stri
     )
 }
 
-/// Match only the last unhandled exception header, never a caller or a
-/// first-chance exception. The loader prints optional details after the site.
-pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
+/// The last unhandled exception header: its code and, when it names one,
+/// its site `(module, offset)`. Never a caller, a first-chance exception or
+/// a quoted line. The loader prints optional details after the site, and
+/// registers, frames and title output after the header.
+pub(super) fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
     let header = lower.lines().rev().find_map(|line| {
         let line = line.trim();
         line.strip_prefix("larp: ")
@@ -112,15 +114,35 @@ pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
             .strip_prefix("unhandled exception ")
     })?;
     let (reported, location) = header.split_once(" at ")?;
-    if u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()? != code {
+    let code = u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()?;
+    let site = location.split_whitespace().next().and_then(|token| {
+        let (module, offset) = token.rsplit_once("+0x")?;
+        if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some((module, u64::from_str_radix(offset, 16).ok()?))
+    });
+    Some((code, site))
+}
+
+/// Match only the last unhandled exception header, and only if it reported
+/// `code`.
+pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
+    match last_unhandled(lower)? {
+        (reported, site) if reported == code => site,
+        _ => None,
+    }
+}
+
+/// A child that ends with 0xC0000409 (a fail-fast) after reporting an
+/// unhandled exception of another kind: that exception is the primary
+/// fault, the exit status only how the process ended. `lower` holds only
+/// this child's evidence (its stderr fault, or its own crash record).
+pub(super) fn primary_exception(exit: u32, lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
+    if exit != 0xC000_0409 {
         return None;
     }
-    let token = location.split_whitespace().next()?;
-    let (module, offset) = token.rsplit_once("+0x")?;
-    if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some((module, u64::from_str_radix(offset, 16).ok()?))
+    last_unhandled(lower).filter(|&(code, _)| code != exit)
 }
 
 pub(super) fn commit_failure(lower: &str) -> bool {
@@ -278,7 +300,12 @@ pub(super) fn diagnose_run(
                 }.into()
             }
         }
+        // Diagnose the fault itself. The card keeps both codes ([`crash::classify`]),
+        // and the message stays the one translated for that fault.
         0xC000_0409 => {
+            if let Some((primary, _)) = primary_exception(hex, &lower) {
+                return diagnose_run(kind, Some(primary as i32), panic, crash_tail);
+            }
             format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Logs → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
@@ -391,4 +418,37 @@ fn guest_code(tail: &str) -> Option<i32> {
     (token.len() == 8)
         .then(|| u32::from_str_radix(token, 16).ok().map(|c| c as i32))
         .flatten()
+}
+
+#[cfg(test)]
+mod primary_tests {
+    use super::*;
+
+    #[test]
+    fn primary_exception_reads_only_the_last_unhandled_header() {
+        let av = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)";
+        let tail = format!("{av}\n  rax 0x0\n  #0  nvwgf2umx.dll+0x460be7\n  title said: x\ncrash reporter: done");
+        assert_eq!(last_unhandled(&tail), Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7)))));
+        assert_eq!(primary_exception(0xc000_0409, &tail), Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7)))));
+        assert_eq!(fault_site(&tail, 0xc000_0409), None);
+        assert_eq!(fault_site(&tail, 0xc000_0005), Some(("nvwgf2umx.dll", 0x460be7)));
+        // Only a fail-fast exit defers to an exception of another code.
+        assert_eq!(primary_exception(0xc000_0005, &tail), None);
+        assert_eq!(primary_exception(101, &tail), None);
+        let own = "unhandled exception 0xc0000409 at vodka.exe+0x10";
+        assert_eq!(primary_exception(0xc000_0409, own), None);
+        // First-chance and quoted headers are never the fault.
+        for text in [
+            "larp: first-chance exception 0xc0000005 at nvwgf2umx.dll+0x460be7",
+            "  title said: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7",
+            "unhandled exception 0xzz at nvwgf2umx.dll+0x1",
+        ] {
+            assert_eq!(primary_exception(0xc000_0409, text), None, "{text}");
+        }
+        // A site the header does not name stays unknown, the code does not.
+        assert_eq!(
+            primary_exception(0xc000_0409, "unhandled exception 0xc0000005 at 0x7ff612340000"),
+            Some((0xc000_0005, None))
+        );
+    }
 }

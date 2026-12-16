@@ -1,6 +1,6 @@
 import { copyDiagnostics, reportIssue, type DiagnosticLogLine, type DiagnosticStatus } from '../api/diagnostics'
 import { backendText } from '../backend-text'
-import { icons, launchFields } from '../controls'
+import { defaultUpscalerMode, icons, launchFields } from '../controls'
 import { flashCopied, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { el, isBulkSetupFix, settingValue, tx } from '../render'
@@ -122,8 +122,9 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     if (tex === 'default' || tex === 'full' || tex === '0') tips.push(t('lower Texture Detail (-1 or -2)'))
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push(t('try Frame Generation Off'))
-    const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
-    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
+    const requested = settingValue('upscaler_mode')
+    const mode = requested === 'default' ? defaultUpscalerMode(state.config.launch.console) : requested
+    if (settingValue('upscaler') !== 'off' && ['native', 'ultra quality', 'quality'].includes(mode)) {
       tips.push(t('lower Upscaler Mode to Balanced or Performance'))
     }
     if (state.config.launch.console === 'series-x') {

@@ -68,13 +68,15 @@ pub fn detect() -> Hardware {
         (version != 0).then(|| driver_version(desc.VendorId, version))
     });
     let adapter = adapter.map(|(_, desc)| desc);
+    let gpu = adapter.as_ref().map(|desc| {
+        String::from_utf16_lossy(&desc.Description)
+            .trim_end_matches('\0')
+            .to_owned()
+    });
     Hardware {
         driver,
-        gpu: adapter.as_ref().map(|desc| {
-            String::from_utf16_lossy(&desc.Description)
-                .trim_end_matches('\0')
-                .to_owned()
-        }),
+        arch: crate::hardware::architecture(gpu.as_deref()),
+        gpu,
         vendor_id: adapter.as_ref().map(|desc| desc.VendorId),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),

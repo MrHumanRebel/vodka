@@ -352,6 +352,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::lifecycle::drain_saves();
         super::gameinput::shutdown();
+        larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)
 }
