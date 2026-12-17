@@ -276,6 +276,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
+            "1024" | "2048" | "4096" if s.target == Target::TextureDetail => t_texels(text.trim()),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
@@ -347,7 +348,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        // 0 to 2: levels below the title's choice; a texel count (the
+        // "max N px" choices): a size cap in place of the levels.
+        // Left at default: the automatic choice (3), a size cap that follows
+        // the card's memory.
+        Target::TextureDetail => {
+            let v = value.unwrap_or(3.0);
+            let auto = v == 3.0;
+            let (drop, max) = if v >= 256.0 { (0, v as u32) } else if auto { (0, 0) } else { (v as u32, 0) };
+            larp_gpu::cardmem::ask_texture_auto(auto);
+            larp_gpu::cardmem::ask_texture_drop(drop);
+            larp_gpu::cardmem::ask_texture_max(max);
+        }
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -378,6 +390,11 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
+}
+
+/// A texture size cap given as its texel count (`LARP_TEXTURE_DETAIL=2048`).
+fn t_texels(text: &str) -> Option<f64> {
+    text.parse::<u32>().ok().map(f64::from)
 }
 
 /// How one of the layer's own options stands, where it can say: a line

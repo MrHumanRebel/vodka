@@ -1281,3 +1281,64 @@ mod tests {
         assert!(p.bounces <= MOST_BOUNCES);
     }
 }
+
+/// The player's texture size cap (the fork's texture detail choices), in
+/// texels; 0: none. A streamed texture larger than it holds its levels from
+/// the first one no wider and no higher (`crate::mips` `capped_first`).
+static TEXTURE_MAX: AtomicU64 = AtomicU64::new(0);
+/// The texture detail's automatic choice: the cap follows the card's budget
+/// (2048 texels under 7 GiB, 4096 under 11, none above).
+static TEXTURE_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The player's texture size cap: `texels` (0: none). Takes effect at each
+/// streamed texture's next change of its levels.
+pub fn ask_texture_max(texels: u32) {
+    let texels = if texels == 0 { 0 } else { texels.clamp(256, 16384).next_power_of_two() };
+    if TEXTURE_MAX.swap(u64::from(texels), Relaxed) != u64::from(texels) && texels != 0 {
+        tracing::info!("card memory: streamed textures held on the card at most {texels} texels wide and high");
+    }
+}
+
+/// The player's automatic texture detail: on or off.
+pub fn ask_texture_auto(on: bool) {
+    if TEXTURE_AUTO.swap(on, Relaxed) != on && on {
+        tracing::info!("card memory: streamed textures capped by the card's memory (texture detail auto)");
+    }
+}
+
+/// The texture size cap, in texels; 0: none.
+pub(crate) fn texture_max() -> u32 {
+    if !TEXTURE_AUTO.load(Relaxed) {
+        return TEXTURE_MAX.load(Relaxed) as u32;
+    }
+    auto_texture_max(figures().map(|f| f.budget))
+}
+
+/// The automatic texture size cap for a card budget of `budget` bytes, in
+/// texels; 0: none (also without a usable budget).
+fn auto_texture_max(budget: Option<u64>) -> u32 {
+    const GIB: u64 = 1 << 30;
+    match budget {
+        Some(b) if b != 0 && b < 7 * GIB => 2048,
+        Some(b) if b != 0 && b < 11 * GIB => 4096,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod texture_max_tests {
+    use super::auto_texture_max;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_automatic_cap_follows_the_card_budget() {
+        // A 6 GB laptop's process budget (5.1 GiB).
+        assert_eq!(auto_texture_max(Some(5226 << 20)), 2048);
+        assert_eq!(auto_texture_max(Some(7 * GIB - 1)), 2048);
+        assert_eq!(auto_texture_max(Some(7 * GIB)), 4096);
+        assert_eq!(auto_texture_max(Some(11 * GIB - 1)), 4096);
+        assert_eq!(auto_texture_max(Some(11 * GIB)), 0);
+        assert_eq!(auto_texture_max(Some(0)), 0);
+        assert_eq!(auto_texture_max(None), 0);
+    }
+}

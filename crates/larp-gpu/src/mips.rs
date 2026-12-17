@@ -776,6 +776,11 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+    // The texture holds the levels from the size cap's on where that is
+    // later (`capped_first`); the handle's target stays the title's level.
+    let title_first = first;
+    let first = capped_first(r, first);
+    let new = (new.0.max(first), new.1.max(first));
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -808,7 +813,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     }
     let id = r.next_change;
     r.next_change += 1;
-    r.target = first;
+    r.target = title_first;
     r.changes.push_back(Change {
         id,
         first,
@@ -5112,3 +5117,33 @@ mod read_pool_tests {
         assert!(next.cap >= next.len);
     }
 }
+
+/// The first title level a change of `r` to the levels from `first` holds
+/// under the texture size cap (`crate::cardmem::texture_max`): the first
+/// level from `first` on no wider and no higher than the cap, the coarsest
+/// at most. With no cap, and for a texture the title's CPU reads, a shifted
+/// (cube) range, a volume or an array, `first`.
+fn capped_first(r: &Record, first: u32) -> u32 {
+    let cap = crate::cardmem::texture_max();
+    if cap == 0 || r.range.cpu_read || r.range.shifted {
+        return first;
+    }
+    let Some(shape) = crate::texevents::handle_shape(&r.key, 0) else { return first };
+    let desc = &shape.layout().desc;
+    if desc.dimension != larp_formats::texture::Dimension::Tex2d || desc.depth > 1 || desc.mips == 0 {
+        return first;
+    }
+    let mut level = first;
+    while level + 1 < desc.mips && (desc.width >> level).max(desc.height >> level) > cap {
+        level += 1;
+    }
+    if level > first {
+        CAPPED[0].fetch_add(1, Relaxed);
+        CAPPED[1].fetch_add(u64::from(level - first), Relaxed);
+    }
+    level
+}
+
+/// Since the start: changes the size cap moved to a coarser first level,
+/// and the levels it moved them by ([`capped_first`]).
+static CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
