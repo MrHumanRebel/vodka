@@ -5133,15 +5133,45 @@ fn capped_first(r: &Record, first: u32) -> u32 {
     if desc.dimension != larp_formats::texture::Dimension::Tex2d || desc.depth > 1 || desc.mips == 0 {
         return first;
     }
-    let mut level = first;
-    while level + 1 < desc.mips && (desc.width >> level).max(desc.height >> level) > cap {
-        level += 1;
-    }
+    let level = cap_level(u64::from(desc.width), u64::from(desc.height), u32::from(desc.mips), first, cap);
     if level > first {
         CAPPED[0].fetch_add(1, Relaxed);
         CAPPED[1].fetch_add(u64::from(level - first), Relaxed);
     }
     level
+}
+
+/// The first level from `first` on of a 2D texture of `width` x `height`
+/// with `mips` levels whose larger side is no more than `cap` texels; the
+/// coarsest level at most, `first` itself past it.
+fn cap_level(width: u64, height: u64, mips: u32, first: u32, cap: u32) -> u32 {
+    let mut level = first;
+    while level + 1 < mips && (width >> level).max(height >> level) > u64::from(cap) {
+        level += 1;
+    }
+    level
+}
+
+#[cfg(test)]
+mod cap_level_tests {
+    use super::cap_level;
+
+    #[test]
+    fn the_cap_takes_off_only_the_levels_above_it() {
+        // 8192x8192 with 14 levels under a 2048 cap: from level 2.
+        assert_eq!(cap_level(8192, 8192, 14, 0, 2048), 2);
+        // The larger side counts.
+        assert_eq!(cap_level(4096, 1024, 13, 0, 2048), 1);
+        // At or under the cap: whole.
+        assert_eq!(cap_level(2048, 2048, 12, 0, 2048), 0);
+        assert_eq!(cap_level(512, 256, 10, 0, 2048), 0);
+        // Already past the cap: the title's level stays.
+        assert_eq!(cap_level(8192, 8192, 14, 3, 2048), 3);
+        // Never past the coarsest level, and no underflow with one level.
+        assert_eq!(cap_level(8192, 8192, 2, 0, 256), 1);
+        assert_eq!(cap_level(8192, 8192, 1, 0, 256), 0);
+        assert_eq!(cap_level(4096, 4096, 0, 0, 1024), 0);
+    }
 }
 
 /// Since the start: changes the size cap moved to a coarser first level,

@@ -701,8 +701,9 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'boost', label: 'Boost' },
   ],
   texture_detail: [
-    { value: 'default', label: 'Auto (by VRAM)', matches: ['default', 'auto'] },
-    { value: 'full', label: 'Full' },
+    { value: 'default', label: 'Full', matches: ['default', 'full'] },
+    { value: 'auto', label: 'Auto (by VRAM)' },
+    { value: 'max 4096 px', label: 'Max 4096 px' },
     { value: 'max 2048 px', label: 'Max 2048 px' },
     { value: 'max 1024 px', label: 'Max 1024 px' },
     { value: '1 level down', label: '−1 Level' },
