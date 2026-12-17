@@ -181,6 +181,9 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Of a copy placed tightly (`crate::ownedslab::place_tight`): its
+    /// buffer's bytes, fewer than the 64 KiB a copy took otherwise.
+    tight_width: Option<u64>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1949,18 +1952,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.tight_width.unwrap_or(self.len.next_multiple_of(1 << 16)), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.tight_width.unwrap_or(self.len.next_multiple_of(1 << 16)), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.tight_width.unwrap_or(self.len.next_multiple_of(1 << 16)), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2262,7 +2265,11 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = match self.tight_width {
+            Some(width) => width,
+            None if self.owned => self.len.next_multiple_of(1 << 16),
+            None => self.len,
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2489,6 +2496,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            tight_width: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2544,9 +2552,19 @@ impl Shadow {
             }
             buffer
         });
+        // Else a small one placed tightly with other such copies, a buffer
+        // of its own of its bytes (`crate::ownedslab::place_tight`).
+        let mut slab = None;
+        let mut tight_width = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed, width) = crate::ownedslab::place_tight(len)?;
+            let buffer = crate::ownedslab::tight_buffer(width, &heap, offset)?;
+            slab = Some(placed);
+            tight_width = Some(width);
+            Some(buffer)
+        });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
-        let mut slab = None;
         let pooled = pooled.or_else(|| {
             let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
             slab = Some(placed);
@@ -2564,6 +2582,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.tight_width = tight_width;
+        let size = tight_width.unwrap_or(size);
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2751,14 +2771,27 @@ impl Shadow {
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
+        // (A small one is placed tightly below instead: in card memory the
+        // CPU maps it would take 64 KiB; fork, LarpCity PR #5696.)
+        let direct = if crate::bufobj::direct_wanted() && len > crate::ownedslab::TIGHT_LARGEST {
             host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
+        let mut tight_width = None;
+        let tight = if direct.is_none() {
+            crate::ownedslab::place_tight(len).and_then(|(heap, offset, placed, width)| {
+                let buffer = crate::ownedslab::tight_buffer(width, &heap, offset)?;
+                tight_width = Some(width);
+                Some((buffer, placed))
+            })
+        } else {
+            None
+        };
+        let (buffer, object_direct, slab) = match (direct, tight) {
+            (Some((buffer, map)), _) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+            (None, Some((buffer, placed))) => (buffer, None, Some(placed)),
+            (None, None) => match crate::ownedslab::shadow_buffer(size, false) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
@@ -2772,6 +2805,8 @@ impl Shadow {
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
         shadow.slab = slab;
+        shadow.tight_width = tight_width;
+        let size = tight_width.unwrap_or(size);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

@@ -653,6 +653,160 @@ pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
     crate::poolheap::hold(&buffer, &heap).then_some((buffer, placed))
 }
 
+// Tightly aligned copies (fork, LarpCity PR #5696; re-ported onto the
+// sized-bin slabs after the v0.7.6 merge dropped them). A buffer takes
+// 64 KiB of a heap at least however few its bytes, and on a 6 GB laptop
+// 3,285 copies of taken buffers held 220 MB of the card's memory for
+// 27.7 MB of title buffers (most of them 4,096 and 1,040 bytes). Where the
+// device takes `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (Agility SDK 1.618
+// and later, a driver of tight alignment tier 1), a small copy is a buffer
+// of its own of its bytes, placed on the device's small alignment in a heap
+// of such copies, never in a range placed before (so still zeroed). Each
+// is a resource of its own at its offset 0: its views, copies and
+// addresses are as a committed copy's.
+
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (d3d12.h of Agility SDK 1.618;
+/// not in the `windows` crate yet).
+pub(crate) const TIGHT: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS =
+    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(0x400);
+/// The largest copy placed tightly; larger ones lose little to 64 KiB.
+pub(crate) const TIGHT_LARGEST: u64 = 32 << 10;
+
+/// The alignment a small unordered-access buffer with [`TIGHT`] takes on
+/// this device, asked once; `None` where the device does not take the flag
+/// or would place it on 64 KiB anyway.
+pub(crate) fn tight_align() -> Option<u64> {
+    static ALIGN_OF: OnceLock<Option<u64>> = OnceLock::new();
+    *ALIGN_OF.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let host = crate::host::host()?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | TIGHT,
+            ..Default::default()
+        };
+        // SAFETY: a plain query.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+        let align = tight_alignment_taken(info.SizeInBytes, info.Alignment);
+        tracing::info!(
+            size = info.SizeInBytes,
+            alignment = info.Alignment,
+            tight = align.is_some(),
+            "copies of memory the GPU owns: tight alignment of small buffers"
+        );
+        align
+    })
+}
+
+/// Whether an allocation answer (`size`, `alignment`) for a 4 KiB buffer
+/// with [`TIGHT`] is a tight one: a valid answer below 64 KiB. The device
+/// answers `u64::MAX` for a description it refuses.
+fn tight_alignment_taken(size: u64, alignment: u64) -> Option<u64> {
+    (size != u64::MAX && size < ALIGN && alignment > 0 && alignment < ALIGN && alignment.is_power_of_two())
+        .then(|| alignment.max(256))
+}
+
+/// The heap tight copies are placed in now: a bump allocator, ranges are
+/// never placed twice.
+struct TightNow {
+    heap: ID3D12Heap,
+    next: u64,
+    book: Arc<Book>,
+}
+
+static TIGHT_NOW: Mutex<Option<TightNow>> = Mutex::new(None);
+
+fn tight_fit(next: u64, bytes: u64, align: u64) -> Option<(u64, u64)> {
+    let at = next.checked_next_multiple_of(align)?;
+    let end = at.checked_add(bytes)?;
+    (end <= HEAP).then_some((at, end))
+}
+
+/// A fresh range for a copy of `len` bytes ([`TIGHT_LARGEST`] at most)
+/// placed tightly, with the buffer's bytes: `None` where the device has no
+/// tight alignment or no heap may be made.
+pub(crate) fn place_tight(len: u64) -> Option<(ID3D12Heap, u64, Placed, u64)> {
+    if len == 0 || len > TIGHT_LARGEST || !enabled() {
+        return None;
+    }
+    let align = tight_align()?;
+    let width = len.next_multiple_of(256);
+    let bytes = width.next_multiple_of(align);
+    let take = |n: &mut TightNow| {
+        let (at, end) = tight_fit(n.next, bytes, align)?;
+        n.next = end;
+        COUNTS.live.fetch_add(bytes, Relaxed);
+        Some((n.heap.clone(), at, Placed { book: Some(n.book.clone()), bytes }, width))
+    };
+    let mut locked = TIGHT_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = locked.as_mut().and_then(take) {
+        return Some(hit);
+    }
+    // The full heap's driver reference goes after the lock.
+    let gone = locked.take();
+    let live = COUNTS.live.load(Relaxed);
+    let reserved = COUNTS.reserved.load(Relaxed);
+    let admitted = may_grow(live, reserved, bytes, HEAP)
+        && growth_allowed(budget_gate_enabled(), HEAP, crate::cardmem::may_grow);
+    let reservation = admitted.then(|| {
+        COUNTS.reserved.fetch_add(HEAP, Relaxed);
+        Book { counts: &COUNTS, capacity: HEAP, published: false }
+    });
+    drop(locked);
+    drop(gone);
+    let mut book = reservation?;
+    // A failed heap drops the unpublished book, which rolls the reservation back.
+    let heap = make(false, HEAP)?;
+    COUNTS.kept.fetch_add(HEAP, Relaxed);
+    book.published = true;
+    let mut now = TightNow { heap, next: 0, book: Arc::new(book) };
+    let placed = take(&mut now);
+    let mut locked = TIGHT_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    let replaced = locked.replace(now);
+    drop(locked);
+    drop(replaced);
+    placed
+}
+
+/// A buffer of `width` bytes with [`TIGHT`], placed at `at` in `heap` on the
+/// device's tight alignment ([`tight_align`]); the heap is held by it.
+pub(crate) fn tight_buffer(width: u64, heap: &ID3D12Heap, at: u64) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::core::Interface;
+    let device = crate::host::host()?.device.cast::<ID3D12Device10>().ok()?;
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: width.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | TIGHT,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a plain buffer placed in a live heap, on the device's tight
+    // alignment.
+    let made = unsafe { device.CreatePlacedResource2(heap, at, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer) };
+    let buffer = match made {
+        Ok(()) => buffer?,
+        Err(e) => {
+            tracing::warn!(error = %e, at, width, "host buffers: no tightly aligned buffer placed in its heap");
+            return None;
+        }
+    };
+    crate::poolheap::hold(&buffer, heap).then_some(buffer)
+}
+
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
 /// itself before publishing it, including when it is a staging buffer
 /// whose lifetime can extend past the shadow's.
