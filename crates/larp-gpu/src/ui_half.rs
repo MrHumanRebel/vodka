@@ -8,12 +8,19 @@
 //! output every second row and column of it is thrown away there: the
 //! host copies hold 33 MB each for what shows as 8.
 //!
-//! Here, where the card shares the alias pool to save memory
-//! (`crate::cardmem::share_pool`, a budget under 10 GB) and the output
-//! fits in 1920x1080 (`output_fits`), those two copies are
-//! made at 1920x1080 ([`wanted`]), and every draw into one of them with
-//! the title's 4K viewport has its viewports and scissors halved for the
-//! draw ([`viewport`], [`scissor`]). The planes sample the interface by
+//! Here, where the card shares the alias pool to save memory and its
+//! budget is under 10 GiB (`small_card`; `LARP_UI_HALF=0` turns it off)
+//! and every attached display fits in 1920x1080 (`output_fits`), those
+//! two copies are made at 1920x1080 ([`wanted`]), and every draw into one
+//! of them has its viewports and scissors, in the 4K target's
+//! coordinates, halved for the draw ([`viewport`], [`scissor`]).
+//!
+//! Limits: only draws are scaled. Clears with rectangles, copies, resolves
+//! and compute writes into a halved copy at 4K coordinates are not, nor
+//! a pixel shader's `SV_Position` against a constant holding the 4K size;
+//! the pause menu, HUD and start screen looked as at full size where it
+//! was played (RTX 3060 Laptop 6 GB, 1080p). The planes sample the
+//! interface by
 //! normalised coordinates, so it reaches the window as before: a pause
 //! menu so drawn matched the full-size one in layout, and its text
 //! differed only in being drawn at the output's size instead of shrunk
@@ -44,9 +51,8 @@ const DEPTH: u32 = 2;
 
 /// Whether any copy was halved: draws look no further while none is.
 static ANY: AtomicBool = AtomicBool::new(false);
-/// The halved host copies (`ID3D12Resource` pointers). A pointer of one
-/// let go and taken again by another texture is told apart by the 4K
-/// viewport a draw must also have ([`exceeds`]).
+/// The live halved host copies (`ID3D12Resource` pointers); a copy let go
+/// leaves it ([`released`]) before its address can be taken again.
 static HALVED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Whether a host copy of `width` x `height` in `format` with `flags`
@@ -94,10 +100,23 @@ pub(crate) fn wanted_now(
             flags,
             mips,
             at,
-            crate::cardmem::share_pool(),
+            small_card(),
             output_fits(),
             false,
         )
+}
+
+/// Whether the card is short of memory: it shares its alias pool and its
+/// budget is under 10 GiB (`LARP_ALIAS_SHARE=1` alone on a large card
+/// does not count), and `LARP_UI_HALF` is not `0`/`off`/`false`.
+fn small_card() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| {
+        std::env::var("LARP_UI_HALF").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    });
+    !off
+        && crate::cardmem::share_pool()
+        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.budget < 10 << 30)
 }
 
 /// Whether a host copy of `width` x `height` in `format` with `flags`
@@ -141,27 +160,58 @@ pub(crate) fn depth_wanted_now(
             format,
             flags,
             mips,
-            crate::cardmem::share_pool(),
+            small_card(),
             output_fits(),
             false,
         )
 }
 
-/// Whether the display the window is on shows no more than 1080 lines: the
-/// presented picture has the scene plane's size (`Host::present`) and the
-/// window lies within the display, so the interface reaches it at 1080 rows
-/// or fewer, which the half copy has. Read once, from the display's current
-/// mode (in pixels, whatever the scaling).
+/// Whether every display attached to the desktop shows no more than 1080
+/// lines: the presented picture has the scene plane's size
+/// (`Host::present`) and the window lies within a display, so the
+/// interface reaches it at 1080 rows or fewer, which the half copy has,
+/// whichever display the window is on or is moved to. Read once, before
+/// the targets are made (they are not made again), from each display's
+/// current mode (in pixels, whatever the scaling): a later mode change is
+/// not seen.
 pub(crate) fn output_fits() -> bool {
     static FITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FITS.get_or_init(|| {
-        use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    *FITS.get_or_init(|| all_fit(&display_lines()))
+}
+
+/// The rows of each display attached to the desktop, by its current mode;
+/// empty where none could be read.
+fn display_lines() -> Vec<u32> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+        EnumDisplaySettingsW,
+    };
+    use windows::core::PCWSTR;
+    let mut lines = Vec::new();
+    for index in 0..64 {
+        let mut device = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        // SAFETY: a whole device structure with its size set.
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        if (device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 == 0 {
+            continue;
+        }
         let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-        // SAFETY: a whole mode structure with its size set; no device name
-        // asks for the primary display.
-        let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
-        ok && fits_lines(mode.dmPelsHeight)
-    })
+        // SAFETY: the device's own null-terminated name, and a whole mode
+        // structure with its size set.
+        let ok = unsafe { EnumDisplaySettingsW(PCWSTR(device.DeviceName.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }
+            .as_bool();
+        // A display whose mode cannot be read counts as one that does not fit.
+        lines.push(if ok { mode.dmPelsHeight } else { 0 });
+    }
+    lines
+}
+
+/// Whether displays of `lines` rows each all show the interface at no more
+/// than the half copy's (none read: no).
+fn all_fit(lines: &[u32]) -> bool {
+    !lines.is_empty() && lines.iter().all(|&l| fits_lines(l))
 }
 
 /// Whether a display of `lines` rows shows the interface at no more than
@@ -195,12 +245,18 @@ pub(crate) fn is_halved(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Re
             .contains(&(texture.as_raw() as usize))
 }
 
-/// Whether the title's viewports reach past the half copy: drawn for the
-/// 4K target.
-pub(crate) fn exceeds(viewports: &[D3D12_VIEWPORT]) -> bool {
-    viewports
-        .iter()
-        .any(|v| v.TopLeftX + v.Width > HALF.0 as f32 || v.TopLeftY + v.Height > HALF.1 as f32)
+/// `texture`, a host copy being let go, is no longer a halved one.
+pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    use windows::core::Interface;
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let at = texture.as_raw() as usize;
+    let mut halved = HALVED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = halved.iter().position(|&entry| entry == at) {
+        halved.swap_remove(index);
+        ANY.store(!halved.is_empty(), Ordering::Release);
+    }
 }
 
 /// A viewport of the 4K target on the half copy.
@@ -251,6 +307,18 @@ mod tests {
     }
 
     #[test]
+    fn every_attached_display_must_fit() {
+        assert!(all_fit(&[1080]));
+        assert!(all_fit(&[1080, 768]));
+        // A 1080p primary with a 1440p or 4K second display: kept at 4K.
+        assert!(!all_fit(&[1080, 1440]));
+        assert!(!all_fit(&[2160, 1080]));
+        // An unreadable display, or none read.
+        assert!(!all_fit(&[1080, 0]));
+        assert!(!all_fit(&[]));
+    }
+
+    #[test]
     fn displays_of_up_to_1080_lines_fit_the_half_copy() {
         assert!(fits_lines(1080));
         assert!(fits_lines(768));
@@ -281,7 +349,6 @@ mod tests {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        assert!(exceeds(&[full]));
         let half = viewport(&full);
         assert_eq!(
             (
@@ -293,13 +360,14 @@ mod tests {
             ),
             (0.0, 0.0, 1920.0, 1080.0, 1.0)
         );
-        // A draw sized for the half copy (or a genuine 1080p target) is left.
-        let fits = D3D12_VIEWPORT {
-            Width: 1920.0,
-            Height: 1080.0,
-            ..full
-        };
-        assert!(!exceeds(&[fits]));
+        // Subviews of the same 4K target scale alike wherever they lie:
+        // the target's coordinate space, not the viewport's extent, decides.
+        for x in [0.0, 2880.0] {
+            let sub = viewport(&D3D12_VIEWPORT { TopLeftX: x, Width: 960.0, Height: 540.0, ..full });
+            assert_eq!((sub.TopLeftX, sub.Width, sub.Height), (x * 0.5, 480.0, 270.0));
+            let r = scissor(&RECT { left: x as i32, top: 0, right: x as i32 + 960, bottom: 540 });
+            assert_eq!((r.left, r.right - r.left, r.bottom), (x as i32 / 2, 480, 270));
+        }
         // A HUD element's scissor, rounded out.
         let r = scissor(&RECT {
             left: 101,
