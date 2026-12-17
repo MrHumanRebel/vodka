@@ -120,7 +120,8 @@ impl Runner {
         let root = runtime_dir(&config.paths.larp_exe)?;
         let launcher = crate::shortcut::launcher_path(&app)?;
         let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
-        let vendor = crate::hardware::detect().vendor_id;
+        let hardware = crate::hardware::detect();
+        let vendor = hardware.vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
         let first = planned(&ctx, &config, &root, kind, false)?;
@@ -150,6 +151,9 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            for line in crate::diagnostics::startup_gpu_lines(&hardware) {
+                output.note(line);
+            }
             let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play
                 && config.launch.auto_minimize

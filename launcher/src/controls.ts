@@ -105,8 +105,8 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'hidePipelineBanner',
-    label: 'Hide compilation progress',
-    description: 'Hides the progress bar. Compilation continues in the background.',
+    label: 'Hide shader progress',
+    description: 'Hide the progress bar while shaders and pipelines are prepared.',
     control: 'toggle',
   },
   {
@@ -280,14 +280,14 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
-    description: 'Lower values sharpen textures but may cause shimmer.',
+    description: "Leave blank to use the game's default bias. Try -0.5 or -1.0 to sharpen upscaled textures. Stronger sharpening may cause shimmer.",
     control: 'decimal',
-    placeholder: 'Auto',
+    placeholder: 'Default (off)',
   },
   {
     key: 'streamBudget',
     label: 'Stream Budget',
-    description: '',
+    description: "A number can only lower the game's streaming limits per category. On Windows with 12 to 24 GB of VRAM, leave blank to keep the full native pool.",
     control: 'integer',
     min: 1,
     placeholder: 'Default',
@@ -493,6 +493,14 @@ export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_leve
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
+/** Response of each controller stick (applied live). */
+export const stickFields: string[] = [
+  'left_stick_sensitivity',
+  'left_stick_curve',
+  'right_stick_sensitivity',
+  'right_stick_curve',
+]
+
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [
   'motion_blur',
@@ -576,6 +584,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp: 'Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.',
   frame_warp_reach: 'Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.',
   texture_detail: 'Lower this if you run out of video memory.',
+  decoration_resolution_shift: '0 keeps tattoos and decals at full resolution. Each step halves the resolution, down to 1/8 at 3. Restart the game to apply.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
   vignette: 'Darkens the corners of the screen.',
@@ -586,12 +595,26 @@ export const friendlyDescriptions: Record<string, string> = {
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
   panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
+  left_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
+  left_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
+  right_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
+  right_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
   gamma: '',
   scaling_mode: 'Sets the render resolution when upscaling is off.',
   taa: 'Smooths jagged edges over several frames.',
   motion_blur_limit: '',
   motion_blur_scale: '',
   sync_interval: 'How many screen refreshes each frame stays visible.',
+}
+
+export const decorationResolution = {
+  label: 'Decoration texture resolution',
+  choices: {
+    '0': '0 (Full resolution)',
+    '1': '1 (Half)',
+    '2': '2 (Quarter)',
+    '3': '3 (One eighth)',
+  } as Record<string, string>,
 }
 
 export interface SegmentedOption {
@@ -618,7 +641,14 @@ export const automaticSwitchOptions: SegmentedOption[] = [
   { value: 'on', label: 'On' },
 ]
 
+const stickCurveOptions: SegmentedOption[] = [
+  { value: 'default', label: 'Linear', matches: ['default', 'linear'] },
+  { value: 'quadratic', label: 'Quadratic' },
+]
+
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
+  left_stick_curve: stickCurveOptions,
+  right_stick_curve: stickCurveOptions,
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
     { value: 'windowed', label: 'Windowed' },
@@ -746,6 +776,8 @@ export const icons = {
   shieldCheck: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 13 4v4c0 3.1-2.1 5.1-5 6-2.9-.9-5-2.9-5-6V4l5-2Z"/><path d="m5.8 8.1 1.5 1.5 3.1-3.3"/></svg>`,
   chevron: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 6.2 3.5 3.6 3.5-3.6"/></svg>`,
   close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m4.2 4.2 7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
+  edit: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 10.5-.5 3 3-.5 7.5-7.5-2.5-2.5L3 10.5Zm6-6 2.5 2.5"/></svg>`,
+  trash: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5V2.8h4v1.7m2 0-.6 8.5H4.6L4 4.5m2.5 2.5v3.5m3-3.5v3.5"/></svg>`,
   spark: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v11.6M2.2 8h11.6M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
   refresh: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.3-3.4L13 6"/><path d="M13 2.8V6H9.8"/></svg>`,
   download: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.8M5 7.5 8 10.6l3-3.1M3 13h10"/></svg>`,
@@ -816,7 +848,9 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 }
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
-export const percentageKeys = new Set(['draw_scale', 'crowd_density', 'traffic_density', 'panel_scale'])
+export const percentageKeys = new Set([
+  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity',
+])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {
   const isDefault = value === 'default'

@@ -55,7 +55,7 @@ fn only_nvidia(target: LUID) -> Option<bool> {
                 Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Some(found),
                 result => result.ok()?.GetDesc1().ok()?,
             };
-            if desc.VendorId == 0x10de {
+            if crate::vendor::Vendor::from(desc.VendorId) == crate::vendor::Vendor::Nvidia {
                 if found || desc.AdapterLuid != target {
                     return Some(false);
                 }

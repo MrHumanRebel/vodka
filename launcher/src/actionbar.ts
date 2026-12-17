@@ -81,7 +81,7 @@ function updateActionbar(): void {
   const active = !!state.process?.active
   const playing = active && state.process?.kind === 'play'
   const preparing = active && state.process?.kind === 'shaders'
-  const blocked = state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || !!state.setupBusy
+  const blocked = state.editingProfile || state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || !!state.setupBusy
   const label = active
     ? state.stopping ? (playing ? t('Stopping…') : t('Canceling…')) : playing ? t('Stop game') : t('Cancel')
     : state.starting ? t('Starting…') : t('Play')

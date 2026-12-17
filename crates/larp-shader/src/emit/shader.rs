@@ -359,6 +359,7 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
@@ -375,6 +376,7 @@ static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`TITLE_LIMIT`].
@@ -1535,6 +1537,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if super::translator_facts().join_edges {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();

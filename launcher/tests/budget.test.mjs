@@ -12,7 +12,7 @@ registerHooks({
     return next(specifier === './controls' ? specifier + '.ts' : specifier, context)
   },
 })
-const { evaluateConfigFit, fitSignature, trimEdits, presetAdvice } = await import('../src/budget.ts')
+const { evaluateConfigFit, fitSignature, trimEdits, presetAdvice, minimumVramAdvice } = await import('../src/budget.ts')
 const cases = JSON.parse(readFileSync(new URL('budget-cases.json', import.meta.url)))
 const config = (launch = {}) => ({
   launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', dlssInt8: 'off', ...launch },
@@ -89,7 +89,9 @@ test('badges follow the selected profile, default output size and experimental p
 // Run the real hint, meter and preset writer with the same host boundaries as Play.
 const view = modules.find(file => file.fileName === 'vram-fit.ts')
 const preset = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'applyPreset')
-const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), preset]
+const profileHandlers = statements.filter(node => ts.isFunctionDeclaration(node) &&
+  ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess'].includes(node.name?.text))
+const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), preset, ...profileHandlers]
   .map(node => node.getText().replace(/^export /, '')).join('\n'))
 
 function fixture(storage = new Map()) {
@@ -207,12 +209,58 @@ test('trim restores inherited choices and never offers a no-op on a small GPU', 
   assert.match(app.renderFitHint(), /dismiss-fit/)
 })
 
+test('6 GB stays over after Trim, explains the minimum in both views and keeps Undo', () => {
+  const app = fixture()
+  app.hardware = { ...ampere, vramBytes: 6 * 2 ** 30 }
+  app.config = config()
+  app.values = { texture_detail: '2 levels down' }
+  assert.match(app.renderFitHint(), /trim-fit/)
+  assert.ok(!app.renderFitHint().includes(minimumVramAdvice))
+  app.handleFitAction('trim-fit')
+  const fit = app.currentFit()
+  assert.equal(fit.verdict, 'over')
+  assert.equal(fit.estimated_gb, 5.4)
+  assert.equal(fit.budget_gb, 5.28)
+  assert.deepEqual(fit.trim_actions, [])
+  assert.ok(app.renderFitBar(fit).includes(minimumVramAdvice))
+  assert.match(app.renderFitBar(fit), /5\.4 \/ 5\.28 GB usable/)
+  assert.ok(app.renderFitHint().includes(minimumVramAdvice))
+  assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
+  assert.match(app.renderFitHint(), /undo-fit/)
+  app.handleFitAction('undo-fit')
+  assert.deepEqual(app.values, { texture_detail: '2 levels down' })
+  assert.match(app.renderFitHint(), /trim-fit/)
+
+  app.values.upscaler_mode = 'performance'
+  assert.ok(app.renderFitHint().includes(minimumVramAdvice))
+  assert.doesNotMatch(app.renderFitHint(), /trim-fit|undo-fit/)
+  app.handleFitAction('trim-fit')
+  assert.equal(app.writes.length, 2)
+  app.handleFitAction('dismiss-fit')
+  assert.equal(app.renderFitHint(), '')
+  assert.ok(app.renderFitBar(app.currentFit()).includes(minimumVramAdvice))
+})
+
+test('minimum warning uses physical memory before rounding and only applies when over', () => {
+  const cfg = config({ resolution: '7680x4320' })
+  const values = { upscaler_mode: 'performance' }
+  for (const vramBytes of [7.5 * 2 ** 30 - 1, 7.5 * 2 ** 30, 8 * 2 ** 30]) {
+    const fit = evaluateConfigFit({ ...ampere, vramBytes }, cfg, values)
+    assert.equal(fit.verdict, 'over')
+    assert.deepEqual(fit.trim_actions, [])
+    assert.equal(fit.reasons[0].key === minimumVramAdvice, vramBytes < 7.5 * 2 ** 30)
+  }
+  const tight = evaluateConfigFit({ ...ampere, vramBytes: 6.25 * 2 ** 30 }, config(), values)
+  assert.equal(tight.verdict, 'tight')
+  assert.notEqual(tight.reasons[0].key, minimumVramAdvice)
+})
+
 test('VRAM labels and all structured reasons are translated across the 13 catalogs', async () => {
   const locales = new URL('../src/locales/', import.meta.url)
   const files = readdirSync(locales).filter(file => file.endsWith('.ts'))
   assert.equal(files.length, 13)
   const keys = ['Approx. VRAM fit', '{0} / {1} GB usable', 'Heavy VRAM', 'Experimental', 'Trim to fit', 'Undo',
-    'Graphics settings trimmed.', 'Dismiss', presetAdvice,
+    'Graphics settings trimmed.', 'Dismiss', presetAdvice, minimumVramAdvice,
     'Estimated VRAM use meets or exceeds the usable budget of {0} GB.', 'At most {0} GB of VRAM headroom.',
     ...fixture().currentFit().segments.slice(1).map(s => s.labelKey)]
   for (const file of files) {
@@ -221,5 +269,37 @@ test('VRAM labels and all structured reasons are translated across the 13 catalo
       assert.ok(catalog[key]?.trim(), file + ' ' + key)
       assert.deepEqual(catalog[key].match(/\{\d+\}/g)?.sort(), key.match(/\{\d+\}/g)?.sort())
     }
+  }
+})
+
+test('profile operations refresh fit and drop Trim Undo even for identical settings', async () => {
+  for (const kind of ['select', 'create', 'import', 'delete']) {
+    const app = fixture()
+    app.handleFitAction('trim-fit')
+    assert.match(app.renderFitHint(), /undo-fit/)
+    const next = { ...structuredClone(app.config), activeProfile: kind === 'delete' ? 'Default' : 'New' }
+    const values = { ...app.values }
+    const calls = []
+    Object.assign(app, {
+      boot: {}, settingsRequest: 7, settingsLoaded: false,
+      updateChrome() {}, el() {}, document: { querySelectorAll: () => [] },
+      flushPendingWrites: async () => { calls.push('flush') },
+      invoke: async command => { calls.push(command); return [next, values] },
+      setNotice(message) { assert.equal(message, undefined) },
+      renderPane() {
+        calls.push('render')
+        app.bar = app.renderFitBar(app.currentFit())
+        app.hint = app.renderFitHint()
+      },
+    })
+    await app.editProfile({ kind, name: 'New' })
+    assert.deepEqual(calls, ['flush', 'edit_profile', 'render'])
+    assert.equal(app.settingsRequest, 8)
+    assert.equal(app.config, next)
+    assert.equal(app.values, values)
+    assert.match(app.bar, /Approx. VRAM fit/)
+    assert.doesNotMatch(app.hint, /undo-fit/)
+    app.handleFitAction('undo-fit')
+    assert.equal(app.writes.length, 1)
   }
 })

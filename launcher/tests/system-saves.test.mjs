@@ -44,6 +44,16 @@ test('System puts failures first, keeps info visible and collapses only successf
   assert.match(s.renderHardware(), /Not reported/)
 })
 
+test('System shows the preferred adapter driver even without an NVIDIA setup check', () => {
+  const s = fixture()
+  s.hardware.driverVersion = '32.0.15.7242 (NVIDIA 572.42)'
+  assert.match(s.renderHardware(), /32\.0\.15\.7242 \(NVIDIA 572\.42\)/)
+  assert.doesNotMatch(s.renderHardware(), /550\.12|555\.55/)
+  s.setupChecks = []
+  s.hardware.driverVersion = '32.0.21001.9024'
+  assert.match(s.renderHardware(), /32\.0\.21001\.9024/)
+})
+
 test('components group by plan and preserve each secondary action and inline progress', () => {
   const s = fixture()
   const html = s.renderRuntimes()

@@ -36,6 +36,8 @@ mod output;
 pub(crate) use output::Output;
 use output::read_lines;
 mod plan;
+#[cfg(windows)]
+pub(crate) use plan::export_playtest_plan;
 use plan::*;
 mod preparation;
 use preparation::*;

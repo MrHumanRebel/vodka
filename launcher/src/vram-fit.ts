@@ -12,6 +12,11 @@ let dismissed: string | null = null
 try { dismissed = localStorage.getItem(storageKey) } catch { /* session only */ }
 let lastTrim: { signature: string; dataDir: string; undo: ReturnType<typeof trimEdits>['undo'] } | undefined
 
+// Identical fit signatures can belong to different profiles.
+export function clearTrimUndo(): void {
+  lastTrim = undefined
+}
+
 function rememberDismissal(signature: string | null) {
   dismissed = signature
   try {

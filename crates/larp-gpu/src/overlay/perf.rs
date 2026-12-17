@@ -831,16 +831,13 @@ mod sampler {
                     rows.push(line("busiest thread", "-", Tone::Dim));
                 }
             }
-            // Memory: the process's committed private memory, labelled
-            // Commit, not RAM: it counts pages committed whether in the PC's
-            // physical memory or not, so it reads above the resident figure
-            // (`crate::host::private_bytes`: one counter, no walk of the
-            // working set on the present thread); the card's own memory in
+            // Memory: the process's private memory in the PC's physical
+            // memory (`crate::host::private_resident`); the card's own memory in
             // use, the target the layer aims to stay under
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
+            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
@@ -862,10 +859,24 @@ mod sampler {
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
-                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
+                rows.push(pipeline_progress(making, waiting));
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    fn pipeline_progress(making: u64, waiting: u64) -> Row {
+        let queued = waiting.saturating_sub(making);
+        let label = "in progress";
+        let room = usize::from(COLUMNS) - label.len() - 1;
+        let mut value = format!("{making} now, {queued} queued");
+        if value.len() > room {
+            value = format!("{making} + {queued} queued");
+        }
+        if value.len() > room {
+            value = if waiting > 999_999_999 { "999M+ left".into() } else { format!("{waiting} left") };
+        }
+        line(label, value, Tone::Fixed)
     }
 
     /// What limits the frame rate (`super::super::advisor`): the figure,
@@ -984,6 +995,22 @@ mod sampler {
                     for span in &row.spans {
                         assert!(span.column as usize + span.text.chars().count() <= COLUMNS as usize, "{d:?}");
                     }
+                }
+            }
+        }
+
+        #[test]
+        fn pipeline_queue_fits_the_expanded_panel() {
+            for waiting in [42, 123_456, u64::MAX] {
+                let row = pipeline_progress(2, waiting);
+                let [label, value] = row.spans.as_slice() else { panic!("expected label and value") };
+                assert_eq!(label.text, "in progress");
+                assert!(label.text.len() < usize::from(value.column));
+                assert_eq!(usize::from(value.column) + value.text.len(), usize::from(COLUMNS));
+                if waiting == 42 {
+                    assert_eq!(value.text, "2 now, 40 queued");
+                } else if waiting == 123_456 {
+                    assert_eq!(value.text, "2 + 123454 queued");
                 }
             }
         }

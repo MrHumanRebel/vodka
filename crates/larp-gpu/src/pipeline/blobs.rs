@@ -216,6 +216,8 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// The subset of successful loads that read a validated blob from disk.
+pub(super) static DISK_LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -267,8 +269,7 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    describe_calls(&calls, 0)
+    stall_snapshot(&CALLS)
 }
 
 /// The progress thread must not wait on a worker or format under its lock.
@@ -450,112 +451,6 @@ impl DiskIndex {
 
 static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
 
-/// Scans the blob folder into [`DISK_INDEX`] now (`make::listed`, in
-/// parallel with the warm manifest's load) so the listed pipelines' checks
-/// find it built.
-pub(crate) fn prime_on_disk_index() {
-    if let Some(dir) = entries() {
-        disk_index(dir);
-    }
-}
-
-// Adapted from larpcity/larp#2843: bound concurrent cold driver compiles,
-// not workers.
-
-/// Bounds concurrent background cold D3D12 driver compiles (`create` without
-/// a cached blob), each of which can allocate ~400-600 MB working set inside
-/// the driver. Cached blob loads, shader translations, and disk I/O do not
-/// take a permit, so startup workers can use all logical CPUs on 16-24 GiB
-/// machines. Title threads and pipelines a draw asked for pass it by.
-struct CompileGate {
-    state: Mutex<(usize, usize)>,
-    cv: Condvar,
-}
-
-impl CompileGate {
-    const fn new() -> Self {
-        Self { state: Mutex::new((0, usize::MAX)), cv: Condvar::new() }
-    }
-
-    fn set_limit(&self, limit: usize) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.1 = limit.max(1);
-        self.cv.notify_all();
-    }
-
-    fn acquire_unless(&self, bypass: impl Fn() -> bool) -> Option<CompilePermit<'_>> {
-        if bypass() {
-            return None;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while state.0 >= state.1 {
-            if bypass() {
-                return None;
-            }
-            // Re-checks `bypass` at least this often: a draw can ask for the
-            // pipeline while its worker waits here.
-            state = self.cv.wait_timeout(state, Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        state.0 += 1;
-        Some(CompilePermit(self))
-    }
-
-    fn notify_all(&self) {
-        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.cv.notify_all();
-    }
-}
-
-struct CompilePermit<'a>(&'a CompileGate);
-
-impl Drop for CompilePermit<'_> {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = state.0.saturating_sub(1);
-        self.0.cv.notify_one();
-    }
-}
-
-static COMPILE_GATE: CompileGate = CompileGate::new();
-
-/// Sets the most concurrent background cold driver compiles ([`COMPILE_GATE`]).
-pub(crate) fn set_compile_limit(limit: usize) {
-    COMPILE_GATE.set_limit(limit);
-}
-
-/// Wakes workers waiting in [`COMPILE_GATE`] so one whose pipeline a draw
-/// now waits for passes it by at once.
-pub(crate) fn wake_compile_gate() {
-    COMPILE_GATE.notify_all();
-}
-
-thread_local! {
-    /// Set on a pipeline worker while it makes one ([`with_compile_gate`]):
-    /// whether a draw asked for that pipeline. Unset (title threads), the
-    /// gate is passed by.
-    static COMPILE_GATED: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
-}
-
-fn compile_gate_bypassed() -> bool {
-    COMPILE_GATED.with(|g| g.borrow().as_ref().is_none_or(|asked| asked()))
-}
-
-/// Runs `f` (a worker making a pipeline) with its cold compiles bounded by
-/// [`COMPILE_GATE`] unless `asked` (a draw asked for the pipeline, also
-/// while it waits there).
-pub(crate) fn with_compile_gate<R>(asked: impl Fn() -> bool + 'static, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Box<dyn Fn() -> bool>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let prev = self.0.take();
-            COMPILE_GATED.with(|g| *g.borrow_mut() = prev);
-        }
-    }
-    let prev = COMPILE_GATED.with(|g| g.borrow_mut().replace(Box::new(asked)));
-    let _restore = Restore(prev);
-    f()
-}
-
 fn disk_index(dir: &Path) -> &'static DiskIndex {
     DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
 }
@@ -633,23 +528,17 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
-/// Keep the original allocation alive until the driver's creation call returns.
-/// Only disk entries include the cache header.
-enum CachedBlob {
-    Disk(Vec<u8>),
-    Pending(Arc<[u8]>),
+#[derive(Clone, Copy)]
+enum BlobSource {
+    Queued,
+    Disk,
 }
 
-impl CachedBlob {
-    fn from_disk(entry: Vec<u8>) -> Option<Self> {
-        validated_payload(&entry)?;
-        Some(Self::Disk(entry))
-    }
-
-    fn payload(&self) -> &[u8] {
-        match self {
-            Self::Disk(entry) => &entry[HEADER..],
-            Self::Pending(blob) => blob,
+impl BlobSource {
+    fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
+        loaded.fetch_add(1, Relaxed);
+        if matches!(self, Self::Disk) {
+            disk_loaded.fetch_add(1, Relaxed);
         }
     }
 }
@@ -657,7 +546,7 @@ impl CachedBlob {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(CachedBlob),
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -667,7 +556,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(CachedBlob::Pending(blob.clone()));
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -676,7 +565,8 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => CachedBlob::from_disk(bytes).map_or(Found::Damaged, Found::Blob),
+        Ok(bytes) => validated_payload(&bytes)
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -859,18 +749,17 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
-            let payload = blob.payload();
+        Found::Blob(blob, source) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(payload) })
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    source.accepted(&LOADED, &DISK_LOADED);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -913,13 +802,11 @@ pub(super) fn pipeline(
             ("its blob damaged".to_owned(), true)
         }
     };
-    let permit = COMPILE_GATE.acquire_unless(compile_gate_bypassed);
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
         create(Attempt { name, cached: None })?
     };
-    drop(permit);
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::drivercache::uncached_pipeline_created();
@@ -1459,6 +1346,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queued_loads_are_not_disk_loads() {
+        let loaded = AtomicU64::new(0);
+        let disk = AtomicU64::new(0);
+        BlobSource::Queued.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
+        BlobSource::Disk.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
+    }
+
+    #[test]
+    fn rejected_queued_blob_retries_without_counting_a_load() {
+        let name = "test-refused-queued-blob";
+        let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
+        let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
+        let attempts = RefCell::new(Vec::new());
+        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let source = read(name);
+        let result = pipeline(name, "compute", |attempt| {
+            attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
+            Err(windows::core::Error::from(code))
+        });
+        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        let refused = REFUSED.lock().unwrap().remove(&code.0);
+        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
+        assert!(result.is_err());
+        assert_eq!(refused, Some(1));
+        assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
+        assert_eq!((LOADED.load(Relaxed), DISK_LOADED.load(Relaxed)), before);
+    }
+
+    #[test]
     fn cache_summary_reads_cumulative_counters_without_resetting() {
         let counts = Counts::new();
         counts.absent.store(2, Relaxed);
@@ -1516,40 +1434,6 @@ mod tests {
         drop(held);
         let note = stall_snapshot(&calls);
         assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
-    }
-
-    #[test]
-    fn cached_payload_borrows_the_original_storage() {
-        let data = b"driver bytes";
-        let mut entry = header(data).to_vec();
-        entry.extend_from_slice(data);
-        let original = entry[HEADER..].as_ptr();
-        let disk = CachedBlob::from_disk(entry).unwrap();
-        assert_eq!(disk.payload(), data);
-        assert_eq!(disk.payload().as_ptr(), original);
-
-        let queued = Arc::<[u8]>::from(data.as_slice());
-        let pending = CachedBlob::Pending(queued.clone());
-        assert_eq!(pending.payload().as_ptr(), queued.as_ptr());
-        drop(queued);
-        assert_eq!(pending.payload(), data);
-    }
-
-    #[test]
-    fn disk_blob_rejects_invalid_entries_before_exposing_bytes() {
-        let mut entry = header(b"x").to_vec();
-        entry.push(b'x');
-        for len in 0..entry.len() {
-            assert!(CachedBlob::from_disk(entry[..len].to_vec()).is_none());
-        }
-        assert!(CachedBlob::from_disk(header(b"").to_vec()).is_none());
-        for offset in [0, 8, 16, HEADER] {
-            let mut damaged = entry.clone();
-            damaged[offset] ^= 1;
-            assert!(CachedBlob::from_disk(damaged).is_none());
-        }
-        entry.push(0);
-        assert!(CachedBlob::from_disk(entry).is_none());
     }
 
     #[test]

@@ -476,6 +476,7 @@ impl OptProfile {
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
 struct EnvProfiles {
+    file_digest: Option<[u8; 32]>,
     map: std::collections::HashMap<u64, OptProfile>,
     wildcard: Option<OptProfile>,
 }
@@ -513,7 +514,7 @@ fn parse_profile_spec(spec: &str) -> EnvProfiles {
             }
         }
     }
-    EnvProfiles { map, wildcard }
+    EnvProfiles { map, wildcard, file_digest: None }
 }
 
 fn env_profiles() -> &'static EnvProfiles {
@@ -521,18 +522,29 @@ fn env_profiles() -> &'static EnvProfiles {
     ENV.get_or_init(|| {
         let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
             return EnvProfiles {
+                file_digest: None,
                 map: std::collections::HashMap::new(),
                 wildcard: None,
             };
         };
         let trimmed = val.trim();
-        let text = if let Some(path) = trimmed.strip_prefix('@') {
-            std::fs::read_to_string(path).unwrap_or_default()
-        } else {
-            trimmed.to_owned()
+        let Some(path) = trimmed.strip_prefix('@') else {
+            return parse_profile_spec(trimmed);
         };
-        parse_profile_spec(&text)
+        // Hash the very same read used to select the rules, including failure.
+        let read = std::fs::read_to_string(path);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(read.is_ok())]);
+        let text = read.unwrap_or_default();
+        hash.update(text.as_bytes());
+        let mut profiles = parse_profile_spec(&text);
+        profiles.file_digest = Some(*hash.finalize().as_bytes());
+        profiles
     })
+}
+
+pub(super) fn profile_file_digest() -> Option<[u8; 32]> {
+    env_profiles().file_digest
 }
 
 /// The resolved optimization profile for program hash `h`.

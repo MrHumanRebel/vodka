@@ -407,8 +407,8 @@ function renderHardware(): string {
   const hw = state.hardware
   const unknown = state.hardwarePending ? t('Detecting…') : t('Not reported')
   const driver = state.setupChecks.find(check => check.id === 'driver')
-  // The driver check supplies a version followed by any recommendation.
-  const version = driver?.detail.match(/^Version (\d+(?:\.\d+)*)\.(?: |$)/)?.[1]
+  // Older backends expose only the NVIDIA setup check with its recommendation.
+  const version = hw?.driverVersion || driver?.detail.match(/^Version (\d+(?:\.\d+)*)\.(?: |$)/)?.[1]
   const facts = [
     [t('Graphics'), compactGpuName(hw?.gpu)],
     [t('Video memory'), hw?.vramBytes ? formatBytes(hw.vramBytes) : unknown],

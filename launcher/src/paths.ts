@@ -78,14 +78,16 @@ async function refreshReady(): Promise<void> {
 }
 
 function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
-  if (state.updateInstalling) return Promise.resolve(false)
-  if (key !== 'cacheDir') return savePath(key, value)
-  // The input's change event runs on blur, before Open receives its click.
-  // Keep that edit's result even if validation finishes before the click.
-  const edit: CacheEdit = { value }
-  state.cacheEdit = edit
-  edit.saved = savePath(key, value, edit)
-  return edit.saved
+  if (state.updateInstalling || state.editingProfile) return Promise.resolve(false)
+  // Blur starts validation before Open or the profile selector gets the click.
+  // A profile swap must wait even for paths that have not reached saveConfig.
+  const edit: CacheEdit | undefined = key === 'cacheDir' ? { value } : undefined
+  if (edit) state.cacheEdit = edit
+  const saved = savePath(key, value, edit)
+  if (edit) edit.saved = saved
+  const pending = state.pendingPaths ??= new Set()
+  pending.add(saved)
+  return saved.finally(() => pending.delete(saved))
 }
 
 async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: CacheEdit): Promise<boolean> {

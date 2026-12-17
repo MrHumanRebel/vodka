@@ -9,6 +9,7 @@ type Page = {
 // without importing the shell or depending on another page's implementation.
 type Views = {
   renderPane(): void
+  refreshProfileControls(): void
   updateChrome(): void
   updateTopbarLiveChip(): void
   updateQuickGraphics(): void

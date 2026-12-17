@@ -205,10 +205,14 @@ fn pool_px(o: &Options) -> Option<u64> {
 /// VODKA: whether its own capacities (`apps/larp` hooks: a 3840 MB write-combined heap committed on demand, a 2 GB
 /// page pool, the back-buffer block sized from the output) cover what this run would grow, so the Ultrawide toggle can
 /// run `hosted` like a 16:10 Resolution. The render-target heap grows with `pool_px` from the stock 2199 MB (fits
-/// 3840 MB up to ~14.4 M pixels); a native render (`disable_upscaling`) sizes the page pool past VODKA's, so it stays
-/// with these patches.
+/// 3840 MB up to ~14.4 M pixels). Full native output fits only when neither render nor UI pools need to grow
+/// (@hodenbaer #2451). Game mode still owns its capacity hooks.
 pub fn host_covers(o: &Options) -> bool {
-    o.disable_upscaling == DisableUpscaling::Off && pool_px(o).is_none_or(|px| px <= 14_400_000)
+    match o.disable_upscaling {
+        DisableUpscaling::Off => pool_px(o).is_none_or(|px| px <= 14_400_000),
+        DisableUpscaling::Game => false,
+        DisableUpscaling::Full => o.res.is_some() && pool_px(o).is_none(),
+    }
 }
 
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
@@ -1319,6 +1323,8 @@ mod tests {
         assert!(super::host_covers(&o((5120, 1440), false)), "32:9 1440p");
         assert!(super::host_covers(&o((5120, 2160), false)), "21:9 2160p: render-target heap ~2.9 GB, under 3840 MB");
         assert!(!super::host_covers(&o((7680, 2160), false)), "32:9 2160p: past VODKA's heap");
+        assert!(super::host_covers(&o((2560, 1440), true)));
+        assert!(!super::host_covers(&o((2562, 1440), true)));
         assert!(!super::host_covers(&o((3440, 1440), true)), "native render: the page pool stays with the mod");
         assert!(!super::host_covers(&Options { disable_upscaling: DisableUpscaling::Game, ..o((3440, 1440), false) }));
         assert!(super::host_covers(&Options::default()), "no resolution: nothing to grow");

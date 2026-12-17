@@ -39,6 +39,7 @@ pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
 mod ps5_trigger;
+pub(crate) mod sticks;
 mod taps;
 mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
@@ -411,7 +412,7 @@ fn hotkeys_and_menu(
     keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
-) -> (PadState, Vec<KeyState>) {
+) -> (Option<PadState>, Vec<KeyState>) {
     let (pad, keys) = menu_input(pad, perf_key(keys), back, chord);
     (pad, alert_key(keys))
 }
@@ -484,7 +485,8 @@ fn alert_key_waits_for_the_settings_menu() {
     // the advisor's or the title's.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
     // Tab three times to Controls, then move to the first binding and press Enter.
-    for vk in [0x09; 3].into_iter().chain([0x28; 10]).chain([0x0d]) {
+    let downs = std::iter::repeat_n(0x28, crate::settings::first_binding_row());
+    for vk in [0x09; 3].into_iter().chain(downs).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
     assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());
@@ -688,13 +690,14 @@ fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, cl
     }
 }
 
-/// While the settings menu takes the input the title gets a pad at rest and no keys.
+/// None blocks gameplay input for the entire poll. During startup the
+/// advisor can still receive hotkeys that the settings menu left over.
 fn menu_input(
     mut pad: PadState,
     mut keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
-) -> (PadState, Vec<KeyState>) {
+) -> (Option<PadState>, Vec<KeyState>) {
     let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
@@ -709,15 +712,9 @@ fn menu_input(
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
     if taken {
-        (PadState::default(), Vec::new())
+        (None, Vec::new())
     } else {
-        if !holding {
-            if larp_gpu::framewarp::active() {
-                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
-            }
-            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
-        }
-        (pad, keys)
+        ((!holding).then_some(pad), keys)
     }
 }
 
@@ -1838,6 +1835,15 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
+        self.poll_with_gameplay(auto, reports, crate::mouselook::pad_gameplay);
+    }
+
+    fn poll_with_gameplay(
+        &self,
+        auto: &mut AutoHid,
+        reports: &mut Vec<(u64, PadState)>,
+        gameplay: impl FnOnce() -> bool,
+    ) {
         stats::poll_begins();
         let mode = playstation::mode();
         let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
@@ -1892,7 +1898,18 @@ impl Hub {
         };
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
-        let events = self.state().poll(&self.devices, pad, keys);
+        // A full push at 25% no longer clears pressed()'s threshold. Use
+        // the original reading for prompt arbitration even with keys held.
+        let pad_pressed = pad.is_some_and(|p| p.pressed());
+        let pad = pad.map(|raw| {
+            let pad = sticks::shaped(raw, physical_zero, pads[0], gameplay);
+            if larp_gpu::framewarp::active() {
+                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
+            }
+            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
+            pad
+        });
+        let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -1935,14 +1952,22 @@ impl Hub {
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    fn poll(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pad: Option<PadState>,
+        pad_pressed: bool,
+        keys: Vec<KeyState>,
+    ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // One hold decision covers the whole poll. Keep sampling the mouse to
         // track releases, but a menu click must not start the world while
         // the layer compiles pipelines, even on the last poll of the hold.
-        let holding = larp_gpu::pipeline::holding_input();
-        let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
+        let (pad, keys, holding) = match pad {
+            Some(pad) if !larp_gpu::pipeline::holding_input() => (pad, keys, false),
+            _ => (PadState::default(), Vec::new(), true),
+        };
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
@@ -1953,7 +1978,7 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
             None => (fallback(&keys), false),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !pad_pressed && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
@@ -2011,9 +2036,28 @@ impl State {
     }
 }
 
+/// Whether `LARP_SDL` (its value, if set) lets pads come from `SDL3.dll`:
+/// `0`, `off`, `false` or `no` (any case) keep SDL unloaded, so a pad fault
+/// can be ruled in or out of SDL without deleting files. Unset, empty or any
+/// other value keeps SDL.
+fn sdl_allowed(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
+    let asked = std::env::var_os("LARP_SDL");
+    let asked = asked.as_deref().map(|value| value.to_string_lossy());
+    if !sdl_allowed(asked.as_deref()) {
+        tracing::info!(
+            "host pads: from XInput; LARP_SDL={} skips SDL3.dll (unset LARP_SDL to use SDL again)",
+            asked.as_deref().unwrap_or_default().trim()
+        );
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
@@ -2893,6 +2937,21 @@ mod extended_scan_tests {
             (0xA4, 0x38),
         ] {
             assert_eq!(extended_scan_code(vk, raw), raw, "vk {vk:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sdl_switch_tests {
+    use super::sdl_allowed;
+
+    #[test]
+    fn larp_sdl_off_values_skip_sdl_and_anything_else_keeps_it() {
+        for off in ["0", "off", "OFF", "false", "False", "no", "NO", " 0 ", "off\n"] {
+            assert!(!sdl_allowed(Some(off)), "{off:?} keeps SDL");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("auto"), Some("00"), Some("nope")] {
+            assert!(sdl_allowed(on), "{on:?} skips SDL");
         }
     }
 }

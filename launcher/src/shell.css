@@ -416,6 +416,8 @@ html[dir="rtl"] .nav-item {
 
 /* page */
 .workspace {
+  --content-inset: 40px;
+  --content-max-width: 980px;
   background: var(--page);
   border-start-start-radius: var(--radius-md);
 }
@@ -425,11 +427,11 @@ html[dir="rtl"] .nav-item {
 }
 
 .canvas-inner {
-  max-width: 980px;
+  max-width: var(--content-max-width);
   min-height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 26px 40px 22px;
+  padding: 26px var(--content-inset) 22px;
   margin: 0;
 }
 
@@ -482,6 +484,76 @@ html[dir="rtl"] .nav-item {
   padding-inline: 24px 18px;
   background: var(--frame);
   border-top: 1px solid var(--line);
+}
+
+#settings-profile-bar {
+  flex: none;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.profile-controls,
+.profile-editor {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.profile-controls {
+  margin: 0;
+  width: 100%;
+  max-width: var(--content-max-width);
+  padding: 8px var(--content-inset);
+  border: 0;
+}
+
+.profile-controls .select-wrap {
+  flex: 0 1 202px;
+  min-width: 0;
+}
+
+.profile-controls select {
+  width: 100%;
+}
+
+.profile-note {
+  flex: 1;
+  margin: 0;
+  margin-inline-end: auto;
+  padding-inline-end: 12px;
+  overflow-wrap: anywhere;
+  color: var(--fg-subtle);
+  font-size: 12px;
+}
+
+.profile-note label {
+  font-weight: 650;
+  color: var(--fg);
+}
+
+.profile-editor {
+  flex: 0 1 242px;
+}
+
+.profile-controls:has(.profile-editor:not([hidden])) .select-wrap,
+.profile-controls:has(.profile-editor:not([hidden])) [data-action="profile-rename"] {
+  display: none;
+}
+
+.profile-editor .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.profile-controls .icon-only {
+  flex: none;
+}
+
+.profile-controls .icon-only svg {
+  width: 17px;
+  height: 17px;
 }
 
 .foot-status {
@@ -1608,8 +1680,12 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
     --rail-width: 186px;
   }
 
+  .workspace {
+    --content-inset: 26px;
+  }
+
   .canvas-inner {
-    padding: 24px 26px 22px;
+    padding-top: 24px;
   }
 
   .quick-copy {
@@ -1708,8 +1784,30 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
     justify-content: flex-start;
   }
 
-  .canvas-inner {
-    padding-inline: 20px;
+  .workspace {
+    --content-inset: 20px;
+  }
+
+  .profile-controls {
+    flex-wrap: wrap;
+  }
+
+  .profile-note {
+    flex-basis: 100%;
+    padding: 0;
+  }
+
+  .profile-note br {
+    display: none;
+  }
+
+  .profile-note label {
+    margin-inline-end: 8px;
+  }
+
+  .profile-controls .select-wrap,
+  .profile-editor {
+    flex: 1 1 120px;
   }
 
   .runtime-actions,

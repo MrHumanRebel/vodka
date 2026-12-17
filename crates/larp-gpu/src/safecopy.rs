@@ -9,7 +9,7 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
+//! Here the bytes are copied by bounded loads and stores, only where the source is
 //! known readable from our own notes, decided before the copy
 //! (`crate::watch::read_only_why`): every 64 KiB block of the range is
 //! view memory we made read-only ourselves and the runtime has not remapped
@@ -35,7 +35,7 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
+//! error in either routine's copy range sends the thread to the
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
@@ -48,32 +48,74 @@ std::arch::global_asm!(
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place",
     "larp_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    "shr rcx, 3",
     ".globl larp_read_in_place_at",
     "larp_read_in_place_at:",
-    "rep movsq",
-    "mov rcx, r8",
-    "and rcx, 7",
-    "rep movsb",
+    // Only volatile Windows x64 registers. No AVX state on this path.
+    "cmp r8, 32",
+    "jb 3f",
+    // Non-AVX2 hosts can also enter with long copies. Use the same
+    // 32-byte loop and finish at the original end of the range.
+    "lea r9, [rdx + r8 - 32]",
+    "lea r10, [rcx + r8 - 32]",
+    "2:",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + 16]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + 16], xmm1",
+    "add rdx, 32",
+    "add rcx, 32",
+    "cmp r9, rdx",
+    "ja 2b",
+    "movdqu xmm0, [r9]",
+    "movdqu xmm1, [r9 + 16]",
+    "movdqu [r10], xmm0",
+    "movdqu [r10 + 16], xmm1",
+    "jmp 7f",
+    "3:",
+    "cmp r8, 16",
+    "jb 4f",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + r8 - 16]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + r8 - 16], xmm1",
+    "jmp 7f",
+    "4:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, [rdx]",
+    "mov r9, [rdx + r8 - 8]",
+    "mov [rcx], rax",
+    "mov [rcx + r8 - 8], r9",
+    "jmp 7f",
+    "5:",
+    "cmp r8, 4",
+    "jb 6f",
+    "mov eax, [rdx]",
+    "mov r9d, [rdx + r8 - 4]",
+    "mov [rcx], eax",
+    "mov [rcx + r8 - 4], r9d",
+    "jmp 7f",
+    "6:",
+    "test r8, r8",
+    "jz 7f",
+    // First, middle and last are all in range even for a single byte.
+    "mov r9, r8",
+    "shr r9, 1",
+    "mov al, [rdx]",
+    "mov r10b, [rdx + r9]",
+    "mov r11b, [rdx + r8 - 1]",
+    "mov [rcx], al",
+    "mov [rcx + r9], r10b",
+    "mov [rcx + r8 - 1], r11b",
+    "7:",
     ".globl larp_read_in_place_end",
     "larp_read_in_place_end:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".seh_endproc",
     ".p2align 4",
@@ -90,9 +132,9 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "shr rcx, 7",
-    "jz 3f",
     ".globl larp_read_in_place_avx2_at",
     "larp_read_in_place_avx2_at:",
+    "jz 3f",
     "4:",
     "vmovdqu ymm0, ymmword ptr [rsi]",
     "vmovdqu ymm1, ymmword ptr [rsi + 32]",
@@ -119,15 +161,14 @@ std::arch::global_asm!(
     "dec rcx",
     "jnz 1b",
     "5:",
+    // At least 64 bytes on entry. Back up into the preceding vector
+    // instead of looking beyond the last readable byte.
+    "and r8, 31",
+    "jz 6f",
+    "vmovdqu ymm0, [rsi + r8 - 32]",
+    "vmovdqu [rdi + r8 - 32], ymm0",
+    "6:",
     "vzeroupper",
-    "2:",
-    "mov rcx, r8",
-    "and rcx, 31",
-    "shr rcx, 3",
-    "rep movsq",
-    "mov rcx, r8",
-    "and rcx, 7",
-    "rep movsb",
     ".globl larp_read_in_place_avx2_end",
     "larp_read_in_place_avx2_end:",
     "xor eax, eax",
@@ -469,8 +510,8 @@ pub(crate) fn steps_line(frames: f64) {
     }
 }
 
-/// Copies `len` bytes of title memory at `src` to `dst` with the routine's
-/// one instruction and nothing asked first: for a source the caller knows
+/// Copies `len` bytes of title memory at `src` to `dst` without asking first:
+/// for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
 /// runtime's views when its card buffer was made, and reserved for the
 /// run), or for one that may be gone, where a failed read is the answer
@@ -615,16 +656,54 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn known_copy_handles_unaligned_sources_and_tails_without_overwriting() {
-        let src: [u8; 260] = std::array::from_fn(|i| i as u8);
-        for len in [0, 1, 7, 8, 31, 32, 63, 64, 65, 127, 128, 129, 257] {
-            let mut dst = [0xcc; 260];
-            let _step = step();
-            assert!(copy_known(src[1..].as_ptr(), dst[2..].as_mut_ptr(), len));
-            assert_eq!(&dst[2..2 + len], &src[1..1 + len]);
-            assert_eq!(&dst[..2], &[0xcc; 2]);
-            assert!(dst[2 + len..].iter().all(|&x| x == 0xcc));
+    fn overlapping_tail_exact_0_to_260_and_page_boundaries() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        let src: Vec<u8> = (0..2 * PAGE).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let mut dst = [0xcc; PAGE + 66];
+        let mut expected = dst;
+        install();
+        for len in (0..=260).chain([PAGE - 1, PAGE, PAGE + 1]) {
+            for from in 0..32 {
+                for to in 1..=32 {
+                    let span = len + 65;
+                    expected[..span].fill(0xcc);
+                    expected[to..to + len].copy_from_slice(&src[from..from + len]);
+                    dst[..span].fill(0xcc);
+                    assert!(copy_known(src[from..].as_ptr(), dst[to..].as_mut_ptr(), len));
+                    assert_eq!(&dst[..span], &expected[..span], "{len} {from} {to}");
+                    if len >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+                        // Cover the long SSE2 fallback even on AVX2 hosts.
+                        dst[..span].fill(0xcc);
+                        // SAFETY: same disjoint buffers and installed handler as above.
+                        assert_eq!(unsafe { larp_read_in_place(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len) }, 0);
+                        assert_eq!(&dst[..span], &expected[..span], "SSE2 {len} {from} {to}");
+                    }
+                }
+            }
         }
+        // SAFETY: allocate two readable pages and an inaccessible third page.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let mut old = 0;
+        // SAFETY: initialize only the first two pages and protect the third.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len());
+            assert_ne!(VirtualProtect(base.add(src.len()).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
+        }
+        for len in (1..=260).chain([PAGE - 1, PAGE, PAGE + 1]) {
+            let offset = src.len() - len;
+            let start = base.wrapping_add(offset);
+            // The last byte faults, then a copy ending exactly at the page succeeds.
+            // SAFETY: the VEH is installed and dst has room even on partial failure.
+            assert_eq!(unsafe { read_in_place(dst.as_mut_ptr(), start.wrapping_add(1), len) }, 1);
+            assert!(copy_known(start, dst.as_mut_ptr(), len));
+            assert_eq!(&dst[..len], &src[offset..]);
+        }
+        // SAFETY: release our entire allocation once, after its final use.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 
     #[cfg(target_arch = "x86_64")]

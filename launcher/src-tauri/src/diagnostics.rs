@@ -192,6 +192,40 @@ fn runtime_version<'a>(build: Option<&str>, launcher_build: &str, version: &'a s
     }
 }
 
+pub(crate) fn startup_gpu_lines(hw: &hardware::Hardware) -> Vec<String> {
+    gpu_lines(hw, None)
+}
+
+fn gpu_lines(hw: &hardware::Hardware, scrub: Option<&Redactor>) -> Vec<String> {
+    let stamp =
+        |label: &str, name: &str, arch: &str, vram: Option<usize>, version: Option<&str>| {
+            let name = scrub.map_or_else(|| name.replace(['\r', '\n'], " "), |s| s.line(name));
+            let memory = vram.map_or_else(|| UNKNOWN.to_owned(), |v| (v >> 20).to_string());
+            let driver = version.unwrap_or(UNKNOWN);
+            let sep = if scrub.is_some() { "\n" } else { " | " };
+            format!(
+                "{label}: {name}{sep}Arch: {arch}{sep}VRAM (MiB): {memory}{sep}Driver: {driver}"
+            )
+        };
+    let mut lines = vec![stamp(
+        "GPU",
+        hw.gpu.as_deref().unwrap_or(UNKNOWN),
+        &hw.arch,
+        hw.vram_bytes,
+        hw.driver_version.as_deref().or(hw.driver.as_deref()),
+    )];
+    for card in &hw.additional_adapters {
+        lines.push(stamp(
+            "Additional GPU",
+            &card.gpu,
+            &hardware::architecture(Some(&card.gpu)),
+            Some(card.vram_bytes),
+            card.driver_version.as_deref(),
+        ));
+    }
+    lines
+}
+
 fn report(
     config: &Config,
     base: &Path,
@@ -208,15 +242,10 @@ fn report(
     let runtime = runtime_version(build.as_deref(), launcher_build, version);
     let mut text = format!(
         "VODKA diagnostics\nLauncher {version} (build {launcher_build})\nRuntime {runtime} (build {})\n\
-         OS: {}\nGPU: {}\nVRAM (MiB): {}\nDriver: {}\nLogical cores: {}\n",
+         OS: {}\n{}\nLogical cores: {}\n",
         build.as_deref().unwrap_or(UNKNOWN),
         scrub.line(&hw.os),
-        scrub.line(hw.gpu.as_deref().unwrap_or(UNKNOWN)),
-        hw.vram_bytes
-            .map(|v| (v >> 20).to_string())
-            .as_deref()
-            .unwrap_or(UNKNOWN),
-        hw.driver.as_deref().unwrap_or(UNKNOWN),
+        gpu_lines(hw, Some(&scrub)).join("\n"),
         hw.logical_cores,
     );
     // Never serialize Config or free-form paths. Launch choice strings must

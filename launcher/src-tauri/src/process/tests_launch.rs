@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn playtest_export_matches_full_and_play_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
+    cfg.launch.prepare_mode = "fast".into();
+    for kind in [Kind::Shaders, Kind::Play] {
+        let dry = playtest_command(cfg.clone(), kind, 0x10de).unwrap();
+        assert!(!cfg.paths.cache_dir.exists());
+        assert!(!cfg.paths.data_dir.exists());
+        assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
+        let mut normal = cfg.clone();
+        normal.launch.prepare_mode = "full".into();
+        configure_for_vendor(&mut normal, kind, Some(0x10de)).unwrap();
+        let live = planned(&LaunchContext, &normal, root, kind, false).unwrap();
+        assert_eq!(dry.get_program(), live.get_program());
+        assert_eq!(dry.get_current_dir(), live.get_current_dir());
+        assert!(dry.get_args().eq(live.get_args()));
+        assert!(dry.get_envs().eq(live.get_envs()));
+        fs::remove_dir_all(&cfg.paths.cache_dir).unwrap();
+    }
+}
+
+#[test]
+fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
+    for workers in [0, 1, 6, 12] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut cfg = shader_config(root);
+        fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
+        cfg.paths.larp_exe = root.join("larp.exe");
+        cfg.launch.rt = "off".into();
+        cfg.launch.subrender_workers = workers;
+        let path = root.join("launcher-config.json");
+        let original = serde_json::to_vec(&cfg).unwrap();
+        fs::write(&path, &original).unwrap();
+        let saved = Config::read_saved(root).unwrap().unwrap();
+        let dry = playtest_command(saved, Kind::Play, 0x10de).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let mut gui = Config::load(root).unwrap();
+        configure_for_vendor(&mut gui, Kind::Play, Some(0x10de)).unwrap();
+        let live = planned(&LaunchContext, &gui, root, Kind::Play, false).unwrap();
+        assert_eq!(dry.get_program(), live.get_program());
+        assert!(dry.get_args().eq(live.get_args()));
+        assert!(dry.get_envs().eq(live.get_envs()));
+    }
+}
+
+#[test]
 fn truekeys_requires_both_loaders_and_the_ini() {
     let temp = tempfile::tempdir().unwrap();
     let game = temp.path();

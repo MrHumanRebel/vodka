@@ -151,11 +151,12 @@ pub(crate) fn prior(base: &Path) -> Result<Option<Config>> {
 }
 pub(crate) fn accept(base: &Path, import: bool) -> Result<Config> {
     ensure!(candidate(base)?.is_some(), "No pending settings import");
-    let c = if import {
+    let mut c = if import {
         prior(base)?.context("No settings to import")?
     } else {
         initial(base)
     };
+    c.migrate_profiles();
     c.save(base)?;
     Ok(c)
 }

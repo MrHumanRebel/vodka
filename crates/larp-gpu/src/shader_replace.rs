@@ -365,31 +365,6 @@ fn structured_shadow(bytes: &[u8]) -> bool {
     bytes.len() == 40_636 && bytes[4..20] == STRUCTURED_SHADOW
 }
 
-/// Called with the selected DXGI adapter, before preparation or gameplay workers start.
-pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
-    if vendor != 0x10de || wine {
-        return false;
-    }
-    let name = name.to_ascii_uppercase();
-    let mut words = name.split_ascii_whitespace();
-    let blackwell = words.clone().any(|word| word == "BLACKWELL")
-        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
-            && words.any(|word| word == "RTX")
-            && words.next().is_some_and(|model| {
-                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
-                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
-            }));
-    if !blackwell {
-        return false;
-    }
-    // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
-    umd().is_some_and(|version| {
-        let build = ((version >> 16) & 0xffff) as u32;
-        let revision = (version & 0xffff) as u32;
-        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
-    })
-}
-
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
@@ -1728,7 +1703,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
+    use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
     use std::sync::OnceLock;
 
     #[test]
@@ -1745,25 +1720,6 @@ mod tests {
             (true, true, 64, 999_999, 606_782),
         ] {
             assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
-        }
-    }
-
-    #[test]
-    fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
-        let name = "NVIDIA GeForce RTX 5070 Ti";
-        let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
-        for (revision, expected) in [(1599, false), (1600, true), (1692, true), (2099, true), (2100, false)] {
-            assert_eq!(needs_shadow_od(0x10de, false, name, || Some(umd(revision))), expected);
-        }
-        assert!(!needs_shadow_od(0x10de, false, name, || None));
-        assert!(!needs_shadow_od(0x10de, false, name, || Some((15 << 16) | 9144)));
-        assert!(!needs_shadow_od(0x10de, true, name, || panic!("Wine")));
-        assert!(!needs_shadow_od(0x1002, false, name, || panic!("AMD")));
-        for other in ["RTX 4090", "Quadro RTX 5000", "RTX 5000 Ada Generation", "RTX 500", "RTX 50000"] {
-            assert!(!needs_shadow_od(0x10de, false, other, || panic!("{other}")));
-        }
-        for model in ["RTX 5060 Ti", "RTX 5070TI", "RTX 5090 Laptop GPU", "RTX PRO 6000 Blackwell"] {
-            assert!(needs_shadow_od(0x10de, false, model, || Some(umd(1692))));
         }
     }
 
@@ -1805,7 +1761,9 @@ mod tests {
         let replacements = super::read(&dir, true).expect("read packaged shader replacements");
         let selected = |revision| {
             let umd = (32u64 << 48) | (16u64 << 16) | revision;
-            needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
+            crate::vendor::HostPolicy::defaults(
+                crate::vendor::Vendor::Nvidia, 0, "NVIDIA GeForce RTX 5060 Ti", false, || Some(umd),
+            ).shadow_od
         };
         let name = "191ecaed66eea3b1.compute.dxil";
         let guarded = replacements.active(SHADOW, selected(1692));

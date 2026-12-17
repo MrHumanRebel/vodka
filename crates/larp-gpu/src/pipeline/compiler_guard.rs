@@ -1,6 +1,9 @@
 //! Narrow port of iceboerg00/larp-amd fdfe2bd (GPL-3.0) via
 //! VGLALALA/vodka-rdna bbd26617 (v1.2.3). Only the D3D12 call is in SEH.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use larp_shader::HwStage;
 use larp_shader::emit::host::{PipelineDesc, create_pipeline};
 use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
@@ -58,14 +61,72 @@ pub(crate) unsafe fn offline(desc: PipelineDesc<'_>) -> Result<ID3D12PipelineSta
     result
 }
 
+#[derive(Clone, Copy)]
+struct Request {
+    key: u128,
+    startup: bool,
+    asked: *const AtomicU64,
+}
+
+thread_local! {
+    static REQUEST: Cell<Option<Request>> = const { Cell::new(None) };
+}
+
+/// A rejected load may be promoted to a draw before its fresh creation.
+/// Recheck the atomic for each attempt, without taking a queue or map lock.
+pub(crate) fn with_request<T>(key: &str, startup: bool, asked: &AtomicU64, build: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Request>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST.set(self.0);
+        }
+    }
+    let request = u128::from_str_radix(key, 16).ok().map(|key| Request { key, startup, asked });
+    let _restore = Restore(REQUEST.replace(request));
+    build()
+}
+
+fn observe<T>(
+    observer: Option<&crate::pipeline::PsoObserver>,
+    kind: &str,
+    name: &str,
+    mode: &str,
+    call: impl FnOnce() -> T,
+) -> T {
+    let (Some(observer), Some(request)) = (observer, REQUEST.get()) else {
+        return call();
+    };
+    // SAFETY: only with_request installs this pointer, on this thread,
+    // with a live shared borrow through the call and restoration on unwind.
+    // No pointer escapes to the observer.
+    let speculative = request.startup && unsafe { (*request.asked).load(Ordering::Relaxed) == u64::MAX };
+    let mut call = Some(call);
+    let mut result = None;
+    (observer.attempt)(request.key, speculative, kind, name, mode, &mut || {
+        if let Some(call) = call.take() {
+            result = Some(call());
+        }
+    });
+    // Even a disabled or failing observer must never swallow a creation.
+    result.unwrap_or_else(|| call.unwrap()())
+}
+
 /// The caller must supply a valid, live D3D12 descriptor and device.
 pub(crate) unsafe fn create(
     desc: PipelineDesc<'_>,
     name: &str,
     mode: &str,
 ) -> Result<ID3D12PipelineState> {
-    // SAFETY: the caller keeps the descriptor and its data live.
-    unsafe { create_inner(desc, Some(name), mode) }
+    let kind = match &desc {
+        PipelineDesc::Compute(..) => "compute",
+        PipelineDesc::Graphics(..) => "graphics",
+        PipelineDesc::Stream(..) => "stream",
+    };
+    observe(crate::pipeline::pso_observer(), kind, name, mode, || {
+        // SAFETY: the caller keeps the descriptor and its data live for
+        // both the native guard and the direct call.
+        unsafe { create_inner(desc, Some(name), mode) }
+    })
 }
 
 unsafe fn create_inner(
@@ -74,7 +135,7 @@ unsafe fn create_inner(
     _mode: &str,
 ) -> Result<ID3D12PipelineState> {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-    if native::enabled() {
+    if crate::vendor::policy().compiler_guard {
         // SAFETY: same preconditions as the direct D3D12 call below.
         return unsafe { native::guarded(desc, _blob, _mode) };
     }
@@ -85,35 +146,11 @@ unsafe fn create_inner(
 #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
 mod native {
     use std::ffi::c_void;
-    use std::sync::OnceLock;
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::{GUID, HRESULT, Interface, Type};
 
     use super::{PipelineDesc, Result};
-
-    fn policy(amd: bool, wine: bool, value: Option<&str>) -> bool {
-        amd && !wine
-            && !value.is_some_and(|v| {
-                ["0", "off", "false"]
-                    .iter()
-                    .any(|s| v.trim().eq_ignore_ascii_case(s))
-            })
-    }
-
-    pub(super) fn enabled() -> bool {
-        // Check the hardware selected by the host, never the console's
-        // synthetic adapter. Even an explicit "on" cannot opt other GPUs in.
-        let amd = larp_shader::emit::host_is_amd();
-        if !amd {
-            return false;
-        }
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            let value = std::env::var("LARP_COMPILER_GUARD").ok();
-            policy(amd, crate::host::on_wine(), value.as_deref())
-        })
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -198,7 +235,7 @@ mod native {
         use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
-        use super::{Fault, finish, policy};
+        use super::{Fault, finish};
 
         #[test]
         fn compiler_guard_preserves_failed_hresult_without_a_pipeline() {
@@ -207,18 +244,6 @@ mod native {
                 // SAFETY: no output interface is required for a failure.
                 let result = unsafe { finish(hr, std::ptr::null_mut()) };
                 assert_eq!(result.unwrap_err().code(), hr);
-            }
-        }
-
-        #[test]
-        fn compiler_guard_only_on_native_amd_unless_disabled() {
-            for value in [None, Some("1"), Some(" ON "), Some("true"), Some("unknown")] {
-                assert!(policy(true, false, value));
-                assert!(!policy(false, false, value));
-                assert!(!policy(true, true, value));
-            }
-            for value in ["0", " Off ", "FALSE"] {
-                assert!(!policy(true, false, Some(value)));
             }
         }
 
@@ -274,6 +299,39 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::{HwStage, shader_label, with_offline_shader};
+
+    #[test]
+    fn live_attempts_scope_exact_requests_and_observe_promotion_between_load_and_make() {
+        use super::{AtomicU64, Ordering, observe, with_request};
+        use crate::pipeline::PsoObserver;
+        let observer = PsoObserver {
+            defer: |_| false,
+            drained: || {},
+            attempt: |key, speculative, kind, name, mode, call| {
+                assert_eq!(key, 42);
+                assert_eq!(name, "blob");
+                assert!(matches!(kind, "compute" | "graphics" | "stream"));
+                assert_eq!(speculative, mode == "load");
+                call();
+                call(); // An observer cannot repeat the driver call.
+            },
+        };
+        for kind in ["compute", "graphics", "stream"] {
+            let asked = AtomicU64::new(u64::MAX);
+            let mut attempts = 0;
+            with_request("2a", true, &asked, || {
+                let refused = observe(Some(&observer), kind, "blob", "load", || {
+                    attempts += 1;
+                    Err::<(), _>("rejected")
+                });
+                assert!(refused.is_err());
+                asked.store(1, Ordering::Relaxed);
+                observe(Some(&observer), kind, "blob", "make", || attempts += 1);
+            });
+            assert_eq!(attempts, 2);
+            assert!(super::REQUEST.get().is_none());
+        }
+    }
 
     #[test]
     fn compiler_guard_offline_labels_only_the_checked_container_and_its_stub() {

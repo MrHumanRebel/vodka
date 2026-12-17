@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
-  upscalingTabFields, titleSwitchOff,
+  upscalingTabFields, titleSwitchOff, decorationResolution,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
@@ -142,6 +142,63 @@ test('localized Auto selection follows profile changes without overwriting the s
     const disabled = state.renderUpscalerModeSelectHtml('setting-upscaler_mode', true)
     assert.ok(disabled.includes('disabled') && !disabled.includes('×'), code)
     values.upscaler = 'dlss'
+  }
+  await setLanguage('en', null)
+})
+
+test('texture controls explain defaults and retain numeric values in every language', async () => {
+  const names = ['renderLaunchFieldRow', 'renderTitleSettingRow', 'handleLaunchInput', 'formatChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const launch = { mipBias: null, streamBudget: null }
+  const bias = launchFields.find(field => field.key === 'mipBias')
+  const stream = launchFields.find(field => field.key === 'streamBudget')
+  const def = {
+    key: 'decoration_resolution_shift', label: 'Decoration texture shift', advanced: true,
+    choices: ['0', '1', '2', '3'],
+  }
+  const state = {
+    config: { launch }, launchFields, HTMLInputElement: class {}, icons: {}, TITLE_CASE: {},
+    setLaunchOptionValue(key, value) { launch[key] = value },
+    getFieldDimState: () => ({ disabled: false }), isLaunchModified: () => false,
+    isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, decorationResolution, hdrSliderFields,
+    t, esc, tx: (...args) => esc(t(...args)),
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const enter = (field, value) => state.handleLaunchInput(Object.assign(new state.HTMLInputElement(), {
+    type: 'number', value, valueAsNumber: value === '' ? NaN : Number(value), reportValidity: () => true,
+  }), field.key)
+  assert.equal(bias.placeholder, 'Default (off)')
+  assert.match(bias.description, /default bias.*-0\.5 or -1\.0/)
+  assert.match(stream.description, /only lower.*per category.*12 to 24 GB.*leave blank/)
+  assert.deepEqual(Object.values(decorationResolution.choices), [
+    '0 (Full resolution)', '1 (Half)', '2 (Quarter)', '3 (One eighth)',
+  ])
+  assert.match(friendlyDescriptions[def.key], /1\/8 at 3.*Restart/)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const keys = [bias.placeholder, bias.description, stream.description, decorationResolution.label,
+      friendlyDescriptions[def.key], ...Object.values(decorationResolution.choices)]
+    if (code !== 'en') for (const key of keys) assert.notEqual(t(key), key, code + ' ' + key)
+    const empty = state.renderLaunchFieldRow(bias)
+    assert.ok(empty.includes(`placeholder="${esc(t(bias.placeholder))}"`) && empty.includes(esc(t(bias.description))), code)
+    assert.match(empty, /value=""\s+step="any"/)
+    assert.ok(state.renderLaunchFieldRow(stream).includes(esc(t(stream.description))), code)
+    for (const [field, value] of [[bias, -0.5], [bias, -1], [bias, 0], [stream, 6000]]) {
+      enter(field, String(value))
+      assert.equal(launch[field.key], value)
+      assert.ok(state.renderLaunchFieldRow(field).includes(`value="${value}"`))
+      enter(field, '')
+      assert.equal(launch[field.key], null)
+    }
+    for (const choice of ['default', ...def.choices]) {
+      state.displayChoice = () => choice
+      const row = state.renderTitleSettingRow(def)
+      assert.ok(row.includes(esc(t(decorationResolution.label))), code)
+      assert.ok(row.includes(esc(t(friendlyDescriptions[def.key]))), code)
+      const label = t(decorationResolution.choices[choice] ?? 'Auto')
+      assert.ok(row.includes(`<option value="${choice}" selected>${esc(label)}</option>`), code)
+    }
   }
   await setLanguage('en', null)
 })
@@ -311,7 +368,7 @@ test('the Play page keeps preparation results and cancellation available while t
   const state = {
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     showFirstRun: () => !state.ready || state.firstRunPending,
-    renderQuickGraphicsInner: () => 'QUICK',
+    renderQuickGraphicsInner: () => 'QUICK', renderProfileSelect: id => '<select id="' + id + '"></select>',
   }
   const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
   runInNewContext(launcherScript(render.getText() + '\n' + bar.getText()), state)
@@ -321,6 +378,8 @@ test('the Play page keeps preparation results and cancellation available while t
     assert.equal(pathsReady('shaders', paths), true)
     state.ready = pathsReady('play', paths)
     const html = state.renderPlay()
+    assert.match(html, /id="play-profile"/)
+    assert.match(html, /data-action="manage-profiles"/)
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
     const footer = state.actionbar()
@@ -335,6 +394,25 @@ test('the Play page keeps preparation results and cancellation available while t
   state.firstRunPending = true
   assert.match(state.renderPlay(), /SETUP/)
   assert.doesNotMatch(state.renderPlay(), /QUICK|play-facts/)
+})
+
+test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {
+  const field = launchFields.find(field => field.key === 'hidePipelineBanner')
+  assert.equal(field.control, 'toggle')
+  assert.equal(field.label, 'Hide shader progress')
+  assert.equal(field.description, 'Hide the progress bar while shaders and pipelines are prepared.')
+  assert.deepEqual([...languages].sort(), ['ar', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW'])
+  const keys = [field.label, field.description, 'Preparing shaders', 'Translating shaders in compatibility mode', 'Finishing…']
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    await setLanguage(code, null)
+    for (const key of keys) {
+      assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+      assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+      assert.equal(t(key), catalog[key], code + ' ' + key)
+    }
+  }
+  await setLanguage('en', null)
 })
 
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {
@@ -354,7 +432,7 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
     assert.equal(notice.textContent, t('Windows is near its commit limit. Worker limit reduced to {0}.', 2), code)
     log('COMPILE_LIMIT ram 1')
     assert.equal(notice.textContent, t('Available RAM is low. Worker limit reduced to {0}.', 1), code)
-    assert.equal(progress.textContent, t('Translating shaders'), code)
+    assert.equal(progress.textContent, t('Preparing shaders'), code)
     assert.equal(elements['shader-c-translated'].textContent, t('{0} / {1}', (2).toLocaleString(code), (5).toLocaleString(code)), code)
     assert.equal(percent.textContent, '40%')
     log('COMPILE_LIMIT none 0')
@@ -480,6 +558,10 @@ function requiredMessages() {
     'platform/windows/checks', 'save_import']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
+    "The graphics card shown here does not support hardware scheduling.",
+    "Enabled in Windows settings but still inactive on this card. You may need to restart Windows.",
+    "Enabled in Windows settings. The current state could not be checked.",
+    "Disabled in Windows settings. The current state could not be checked.",
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
     "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
     "Downloading official archive",
@@ -1018,6 +1100,42 @@ test('updater lines without a version are translated whole, never as a file name
       assert.ok(catalog[message]?.trim(), code + ' has no translation for: ' + message)
       assert.equal(backendText(message), catalog[message], code)
     }
+  }
+  await setLanguage('en', null)
+})
+
+test('profile labels, dialogs and errors use all 13 catalogs and keep stable option values', async () => {
+  const names = ['renderProfileSelect', 'renderProfileControls', 'profileLabel', 'profileError']
+  const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
+  const state = {
+    config: { activeProfile: 'Default', profiles: { 'Profile 1': {}, 'A <B> & "C"': {} } },
+    esc, t, tx: (...args) => esc(t(...args)), icons: {},
+  }
+  runInNewContext(launcherScript(handlers.map(node => node.getText()).join('\n')), state)
+  const source = read('../src/profiles.ts')
+  const keys = [...source.matchAll(/\btx?\('([^']+)'/g)].map(match => match[1])
+  keys.push('Manage profiles', 'Choose the settings to use next time you play.')
+  assert.equal(languages.length, 13)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      for (const key of keys) assert.notEqual(t(key), key, code + ' ' + key)
+    }
+    const play = state.renderProfileSelect('play-profile')
+    const settings = state.renderProfileControls()
+    for (const html of [play, settings]) {
+      assert.ok(html.includes('value="Default" selected>' + esc(t('Default')) + '</option>'))
+      assert.ok(html.includes('value="Profile 1">' + esc(t('Profile {0}', 1)) + '</option>'))
+      assert.ok(html.includes('value="">' + esc(t('New profile')) + '</option>'))
+      assert.ok(html.includes(esc('A <B> & "C"')))
+      assert.doesNotMatch(html, /<B>/)
+    }
+    for (const action of ['Import', 'Export', 'Rename', 'Delete', 'Save']) {
+      assert.ok(settings.includes('aria-label="' + esc(t(action + ' profile')) + '"'))
+    }
+    assert.match(settings, /data-action="profile-delete"[^>]* disabled>/)
+    assert.match(settings, /data-action="profile-rename"[^>]* disabled>/)
+    assert.equal(state.profileError('invalid-profile'), t('Choose a valid profile JSON file up to 256 KiB.'))
   }
   await setLanguage('en', null)
 })

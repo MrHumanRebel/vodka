@@ -6,11 +6,49 @@ fn hardware_fixture() -> hardware::Hardware {
         arch: "unknown".into(),
         os: "Test OS".into(),
         driver: Some("UMD 32.0.15.7216".into()),
+        driver_version: None,
+        additional_adapters: vec![],
         gpu: Some("Test GPU".into()),
         vendor_id: None,
         vram_bytes: Some(8 << 30),
         logical_cores: 8,
     }
+}
+
+#[test]
+fn startup_and_report_stamp_each_adapter_with_its_own_driver() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut hw = hardware_fixture();
+    hw.arch = "ampere".into();
+    hw.driver = Some("572.42".into());
+    hw.driver_version = Some("32.0.15.7242 (NVIDIA 572.42)".into());
+    hw.additional_adapters.push(hardware::AdditionalAdapter {
+        gpu: "AMD Radeon RX 6750 XT".into(),
+        vram_bytes: 12 << 30,
+        driver_version: Some("32.0.21001.9024".into()),
+    });
+    assert_eq!(
+        startup_gpu_lines(&hw),
+        [
+            "GPU: Test GPU | Arch: ampere | VRAM (MiB): 8192 | Driver: 32.0.15.7242 (NVIDIA 572.42)",
+            "Additional GPU: AMD Radeon RX 6750 XT | Arch: rdna2 | VRAM (MiB): 12288 | Driver: 32.0.21001.9024",
+        ]
+    );
+    let build = |hw: &hardware::Hardware| {
+        report(&Config::default(), temp.path(), &History::default(), 0, hw)
+    };
+    let text = build(&hw);
+    assert!(text.contains("Driver: 32.0.15.7242 (NVIDIA 572.42)\nAdditional GPU: AMD Radeon"));
+    assert!(text.contains("Arch: rdna2\nVRAM (MiB): 12288\nDriver: 32.0.21001.9024"));
+    hw.driver_version = None;
+    assert!(build(&hw).contains("Driver: 572.42\n"));
+    hw.driver = None;
+    assert!(startup_gpu_lines(&hw)[0].ends_with("Driver: unknown"));
+    assert!(build(&hw).contains("Driver: unknown\n"));
+    hw.driver_version = Some("32.0.15.7 (NVIDIA 500.07)".into());
+    hw.gpu = Some("Test GPU\nInjected".into());
+    assert!(!startup_gpu_lines(&hw)[0].contains('\n'));
+    assert!(build(&hw).contains("Driver: 32.0.15.7 (NVIDIA 500.07)"));
 }
 
 #[test]

@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -437,6 +437,8 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// A loaded handle is visible, but its detile has not queued the first copy yet.
+    unlanded: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -682,6 +684,7 @@ impl Hosted {
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            unlanded: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -742,6 +745,7 @@ impl Hosted {
             made,
             kind: self.kind,
             ready: AtomicBool::new(false),
+            unlanded: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -772,6 +776,7 @@ impl Hosted {
     /// is told that one): a mip handle's texture between its first upload
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
+        self.set_unlanded(false);
         self.ready.store(true, Relaxed);
         self.early_drained();
     }
@@ -903,10 +908,19 @@ impl Hosted {
         self.ready.load(Relaxed)
     }
 
+    pub(crate) fn unlanded(&self) -> bool {
+        self.unlanded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_unlanded(&self, value: bool) {
+        self.unlanded.store(value, std::sync::atomic::Ordering::Release);
+    }
+
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
         let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        self.set_unlanded(false);
         self.ready.store(true, Relaxed);
     }
 
@@ -998,22 +1012,24 @@ struct Registry {
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
-    fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+    fn show(&mut self, handle: u64, view: &View, found: &Found, position: Option<usize>) {
+        let (Ok((hosted, resolved)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
             self.forget_slot(handle);
             return;
         };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words, resolved: *resolved };
         // A mip change often rebinds the same slot at the same address.
         // Preserve the reverse index and its allocation in this common case.
         if let Some(old) = self.by_handle.get_mut(&handle)
             && old.address == at
             && let Some(slots) = self.by_address.get_mut(&at)
-            && let Some(at) = slots.iter().position(|(slot, _)| *slot == handle)
+            && let Some(at) = position
         {
+            // Found by hold under this same registry lock.
+            debug_assert_eq!(slots[at].0, handle);
             *old = shown;
             let texture = &mut slots[at].1;
             if !Arc::ptr_eq(texture, hosted) {
@@ -1336,7 +1352,15 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
 }
 
 fn shard_index(address: u64, count: usize) -> usize {
-    ((address >> 12) ^ (address >> 24)) as usize % count
+    if count <= 1 {
+        return 0;
+    }
+    // SplitMix64 finalizer on the page number so aligned strides also spread
+    // across readers, while every event for a page keeps the same reader.
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as usize % count
 }
 
 /// Route only over successful starts. With no readers the drain still
@@ -1668,11 +1692,6 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 static EVENT: Mutex<()> = Mutex::new(());
 
 thread_local! {
-    /// Per-thread scratch buffer used by [`with_runs`] to assemble title texture
-    /// bytes before detiling or hashing. Capped at [`MAX_RETAINED_READ`] (2 MiB)
-    /// per thread after each call, so aggregate retained scratch across worker
-    /// threads that call [`with_runs`] (`larp-textures` plus drain/command
-    /// recording threads) is bounded by `2 MiB * worker_count`.
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1690,19 +1709,6 @@ enum Reader {
     Check,
 }
 
-/// Per-thread retained capacity cap for [`READ`] (2 MiB; aggregate retained
-/// TLS scratch across worker threads calling [`with_runs`] is
-/// `MAX_RETAINED_READ * worker_count`).
-const MAX_RETAINED_READ: usize = 2 * 1024 * 1024;
-
-/// Drops oversized per-thread scratch allocations deterministically so
-/// retained capacity never depends on allocator `shrink_to` behavior.
-fn shrink_read_scratch(read: &mut Vec<u8>) {
-    if read.capacity() > MAX_RETAINED_READ {
-        *read = Vec::new();
-    }
-}
-
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
 /// (offset, length) are read from title memory (pages not there read as
 /// zeros; counted by `reader`); the bytes between them are whatever this
@@ -1713,11 +1719,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
-            if size <= MAX_RETAINED_READ && read.capacity() < size {
-                let target = size.next_power_of_two().min(MAX_RETAINED_READ);
-                let extra = target - read.len();
-                read.reserve_exact(extra);
-            }
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
@@ -1737,9 +1738,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        let out = f(bytes);
-        shrink_read_scratch(&mut read);
-        (out, missing)
+        (f(bytes), missing)
     })
 }
 
@@ -1779,9 +1778,13 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
 /// the layout's slices are not the title's (3D, thick), all or nothing.
 /// `NONE_THERE`: not even the smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
-    let there = |pieces: &[(u64, u64)]| {
-        pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
-    };
+    first_complete(shape, |at, len| {
+        crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len
+    })
+}
+
+fn first_complete(shape: &Shape, mapped: impl Fn(u64, u64) -> bool) -> u32 {
+    let there = |pieces: &[(u64, u64)]| pieces.iter().all(|&(at, len)| mapped(at, len));
     (shape.held..shape.layout.desc.mips.max(shape.held + 1))
         .find(|&level| match runs(&shape.layout, level) {
             Some(pieces) => there(&pieces),
@@ -1829,13 +1832,62 @@ const WATCH_FRAMES: u64 = 8;
 /// Textures looked at in one pass, at most.
 const WATCH_MOST: usize = 256;
 
-/// The starts of the entries whose last read lacked levels ([`filled_watch`]).
-static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// A refill can rearm the same entry while a pass is checking its pages.
+/// The serial identifies the registry event, the generation the exact read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watch {
+    serial: u64,
+    generation: u64,
+}
+
+struct Watches {
+    entries: BTreeMap<u64, Watch>,
+    generation: u64,
+    after: u64,
+}
+
+impl Watches {
+    const fn new() -> Self {
+        Self { entries: BTreeMap::new(), generation: 0, after: u64::MAX }
+    }
+
+    fn arm(&mut self, address: u64, serial: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.insert(address, Watch { serial, generation: self.generation });
+    }
+
+    fn batch(&mut self) -> Vec<(u64, Watch)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let batch: Vec<_> = self.entries.range((Excluded(self.after), Unbounded))
+            .chain(self.entries.range(..=self.after))
+            .take(WATCH_MOST)
+            .map(|(&address, &watch)| (address, watch))
+            .collect();
+        if let Some(&(last, _)) = batch.last() {
+            self.after = last;
+        }
+        batch
+    }
+
+    fn finish(&mut self, address: u64, watch: Watch) {
+        if self.entries.get(&address) == Some(&watch) {
+            self.entries.remove(&address);
+        }
+    }
+
+    fn rearm_if(&mut self, address: u64, expected: Watch, serial: u64) {
+        if self.entries.get(&address) == Some(&expected) {
+            self.arm(address, serial);
+        }
+    }
+}
+
+static LACKING: Mutex<Watches> = Mutex::new(Watches::new());
 /// Since the start: reads that lacked levels, slots made again for a change
 /// of the first level with bytes, reads again for levels come since.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn lacking() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+fn lacking() -> std::sync::MutexGuard<'static, Watches> {
     LACKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1848,7 +1900,15 @@ fn filled_read(late: &Late, before: u32) {
     let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
     let now = late.hosted.present.load(Relaxed);
     if now != held {
-        lacking().insert(late.address);
+        // Registry before watch lock. A cancelled read must never replace
+        // the watch of a new texture at the same address.
+        with_registry(|r| {
+            if let Some(e) = r.entries.get(&late.address)
+                && Arc::ptr_eq(&e.hosted, &late.hosted)
+            {
+                lacking().arm(late.address, e.serial);
+            }
+        });
         let n = FILLED[0].fetch_add(1, Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(
@@ -1871,6 +1931,11 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+/// Do not touch title memory for a texture the next drain already reads.
+fn retry_needed(present: u32, queued: u32, complete: impl FnOnce() -> u32) -> bool {
+    present != NEVER_READ && queued == 0 && complete() < present
+}
+
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
 /// lacked levels are looked at again, and one with more levels there now
 /// is read again, as an event of the same view would ([`placed`]).
@@ -1881,29 +1946,45 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let addresses = lacking().batch();
     let mut done = Vec::new();
-    for address in addresses {
-        let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
-        else {
-            done.push(address);
+    for (address, watch) in addresses {
+        let mut keep_watch = false;
+        let Some((shape, hosted)) = with_registry(|r| match r.entries.get(&address) {
+            Some(e) if e.serial == watch.serial => Some((e.shape.clone(), e.hosted.clone())),
+            Some(e) => {
+                // A refill on the same texture bumps its serial before the
+                // follow-up read completes. Re-arm with the current serial if
+                // levels are still missing so the watch is not dropped.
+                let present = e.hosted.present.load(Relaxed);
+                if present != NEVER_READ && present != e.shape.held {
+                    lacking().rearm_if(address, watch, e.serial);
+                    keep_watch = true;
+                }
+                None
+            }
+            None => None,
+        }) else {
+            if !keep_watch {
+                done.push((address, watch));
+            }
             continue;
         };
         let present = hosted.present.load(Relaxed);
         if present == shape.held {
-            done.push(address);
+            done.push((address, watch));
             continue;
         }
-        // (Not read yet, or a read queued: that read notes the levels.)
-        if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 {
-            continue;
-        }
-        if complete_from(address, &shape) >= present {
+        if !retry_needed(present, hosted.queued.load(Relaxed), || complete_from(address, &shape)) {
             continue;
         }
         let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
         with_registry(|r| {
-            if !r.entries.get(&address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &hosted)) {
+            if !r.entries.get(&address).is_some_and(|e| e.serial == watch.serial && Arc::ptr_eq(&e.hosted, &hosted))
+                || hosted.queued.load(Relaxed) != 0
+                || hosted.present.load(Relaxed) != present
+                || lacking().entries.get(&address) != Some(&watch)
+            {
                 return;
             }
             FILLED[2].fetch_add(1, Relaxed);
@@ -1914,8 +1995,8 @@ fn filled_watch() {
     }
     if !done.is_empty() {
         let mut l = lacking();
-        for address in done {
-            l.remove(&address);
+        for (address, watch) in done {
+            l.finish(address, watch);
         }
     }
 }
@@ -2139,6 +2220,16 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| q.mirrors.push(handle));
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_mirror(handle: u64) -> bool {
+    with_registry(|r| r.written.remove(&handle));
+    with_queue(|q| {
+        let before = q.mirrors.len();
+        q.mirrors.retain(|&h| h != handle);
+        q.mirrors.len() != before
+    })
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
@@ -2391,6 +2482,9 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    /// Actual SRV words after applying the entry's base, present levels
+    /// and minimum LOD clamp. These can change without a new record.
+    resolved: [u32; 10],
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -2477,8 +2571,16 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) enum HoldFor {
+    Draw,
+    Write,
+    Drain { same_key: bool, force_level_refresh: bool },
+}
+
 /// What [`hold`] decided for a making of a registry record.
 pub(crate) enum Hold {
+    /// The published descriptor is current. Leave both made keys intact.
+    Unchanged,
     /// The slot keeps showing what it shows.
     Keep,
     /// The slot is made from the record now, of what the registry had for
@@ -2664,21 +2766,23 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().get(&handle)
-        && h.key == key
-        && !h.due
-    {
-        if for_draw {
-            add(HELD_BINDS, 1);
+    let for_draw = matches!(reason, HoldFor::Draw);
+    let mut may_skip = matches!(reason, HoldFor::Drain { same_key: true, force_level_refresh: false });
+    if HOLDING.load(Relaxed) > 0 && let Some(h) = held().get(&handle) {
+        if h.key == key && !h.due {
+            if for_draw {
+                add(HELD_BINDS, 1);
+            }
+            return Hold::Keep;
         }
-        return Hold::Keep;
+        // A due flip or a hold for a different record still needs cleanup.
+        may_skip = false;
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    let Some((texture, found)) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let entry = r.entries.get(&address);
@@ -2686,17 +2790,21 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
-        let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
-            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+        let (showing, released, position) = match r.by_handle.get(&handle) {
+            Some(s) => {
+                let slot = r.by_address.get(&s.address)
+                    .and_then(|v| v.iter().enumerate().find(|(_, (h, _))| *h == handle));
+                (slot.map(|(_, (_, old))| (s, old)), false, slot.map(|(i, _)| i))
+            }
+            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true, None),
         };
-        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| &e.hosted) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
-                r.show(handle, view, &texture);
+                r.forget_slot(handle);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2704,7 +2812,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
         let class = match showing {
             None => SHOWED_NOTHING,
-            Some((_, old)) if Arc::ptr_eq(old, &new) => SHOWED_SAME,
+            Some((_, old)) if Arc::ptr_eq(old, new) => SHOWED_SAME,
             Some((s, _)) if !own && !same_mip_handle(s) => SHOWED_COPIED,
             Some((s, _)) if same_texture(&s.key, &s.view, &new_key, desc) => {
                 if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
@@ -2719,6 +2827,18 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        // Hosted::made is write-once. Compare the resolved words too:
+        // present may change before the forced refresh reaches this drain.
+        // An unready view still has work (including mips::needed).
+        if may_skip && class == SHOWED_SAME && !released && new.ready()
+            && let Some((shown, _)) = showing
+            && shown.address == address
+            && let Ok((_, words)) = &texture.texture
+            && shown.resolved == *words
+        {
+            return None;
+        }
+        let new = new.clone();
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2757,10 +2877,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
-            r.show(handle, view, &texture);
+            r.show(handle, view, &texture, position);
         }
-        (texture, Ok((new, class, early, keep, diag)))
-    });
+        Some((texture, Ok((new, class, early, keep, diag))))
+    }) else {
+        return Hold::Unchanged;
+    };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -3376,7 +3498,6 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    crate::resource::release_placed_in(start, end);
     with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
@@ -3419,9 +3540,6 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
-        if let Some(o) = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            o.forget_range(start, end);
-        }
         gone.len() as u64
     })
 }
@@ -3572,13 +3690,6 @@ impl Open {
 /// write whose remaining open Maps are all older is then the event
 /// although they stay open (counted).
 const KEPT_OPEN: u64 = 2;
-const MAX_VIDEO_SETS: usize = 64;
-
-struct VideoSet {
-    set: Option<u32>,
-    frame: u64,
-    addresses: Vec<u64>,
-}
 
 #[derive(Default)]
 struct Objects {
@@ -3587,51 +3698,11 @@ struct Objects {
     fed: std::collections::HashMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: std::collections::HashMap<usize, Open>,
-    /// Each video player's set and plane addresses at its last write-back.
-    last_set: std::collections::HashMap<usize, VideoSet>,
+    /// Each video player's set at its last write-back.
+    last_set: std::collections::HashMap<usize, u32>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: std::collections::HashMap<usize, Seen>,
-}
-
-impl Objects {
-    /// Drops cached fill tracking and video player sets overlapping `[start, end)`.
-    fn forget_range(&mut self, start: u64, end: u64) {
-        let filled_addrs: Vec<u64> = self.filled.range(start..end).map(|(&a, _)| a).collect();
-        for a in filled_addrs {
-            self.filled.remove(&a);
-        }
-        self.last_set.retain(|_, v| !v.addresses.iter().any(|a| (start..end).contains(a)));
-    }
-
-    /// Updates a video player's tracked set and addresses, capping retained
-    /// players at [`MAX_VIDEO_SETS`] by evicting the oldest frame entry.
-    fn record_video_set(
-        &mut self,
-        player: usize,
-        set: u32,
-        frame: u64,
-        addresses: impl IntoIterator<Item = u64>,
-    ) -> bool {
-        let iter = addresses.into_iter();
-        let (lower, _) = iter.size_hint();
-        let entry = self.last_set.entry(player).or_insert_with(|| VideoSet {
-            set: None,
-            frame,
-            addresses: Vec::with_capacity(lower),
-        });
-        let same = entry.set == Some(set);
-        entry.set = Some(set);
-        entry.frame = frame;
-        entry.addresses.clear();
-        entry.addresses.extend(iter);
-        if self.last_set.len() > MAX_VIDEO_SETS
-            && let Some(oldest) = self.last_set.iter().min_by_key(|(_, v)| v.frame).map(|(&k, _)| k)
-        {
-            self.last_set.remove(&oldest);
-        }
-        same
-    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -4233,10 +4304,7 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    let frame = crate::frame::current();
-    if with_objects(|o| {
-        o.record_video_set(player, set, frame, planes.iter().map(|&(_, at)| windows.bound(at) as u64))
-    }) {
+    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -4284,114 +4352,6 @@ pub(crate) fn serves(resource: crate::object::This) -> bool {
         fed_check(resource);
     }
     true
-}
-
-#[cfg(test)]
-mod scratch_cache_tests {
-    use super::*;
-
-    #[test]
-    fn read_scratch_shrinks_only_above_cap() {
-        let mut small = Vec::with_capacity(64 * 1024);
-        small.resize(64 * 1024, 0);
-        shrink_read_scratch(&mut small);
-        assert_eq!(small.len(), 64 * 1024);
-        assert!(small.capacity() <= MAX_RETAINED_READ);
-
-        let mut at_cap = Vec::with_capacity(MAX_RETAINED_READ);
-        at_cap.resize(64 * 1024, 0);
-        shrink_read_scratch(&mut at_cap);
-        assert_eq!(at_cap.len(), 64 * 1024);
-        assert_eq!(at_cap.capacity(), MAX_RETAINED_READ);
-
-        let mut big = Vec::with_capacity(MAX_RETAINED_READ + 4096);
-        big.resize(MAX_RETAINED_READ + 1, 0);
-        shrink_read_scratch(&mut big);
-        assert!(big.is_empty());
-        assert_eq!(big.capacity(), 0);
-        assert!(big.capacity() <= MAX_RETAINED_READ);
-    }
-
-    #[test]
-    fn read_scratch_reuses_within_cap_and_shrinks_after_spike() {
-        READ.with(|r| *r.borrow_mut() = Vec::new());
-
-        let (ptr_512k, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
-            assert_eq!(bytes.len(), 512 * 1024);
-            bytes.as_ptr()
-        });
-        let cap_512k = READ.with(|r| r.borrow().capacity());
-        assert!(cap_512k >= 512 * 1024 && cap_512k <= MAX_RETAINED_READ);
-
-        for size in [64 * 1024, 256 * 1024, 512 * 1024] {
-            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
-                assert_eq!(bytes.len(), size);
-                bytes.as_ptr()
-            });
-            assert_eq!(ptr, ptr_512k);
-            assert_eq!(READ.with(|r| r.borrow().capacity()), cap_512k);
-        }
-
-        let (ptr_at_cap, _) = with_runs(0, MAX_RETAINED_READ, &[], Reader::Thread, |bytes| {
-            assert_eq!(bytes.len(), MAX_RETAINED_READ);
-            bytes.as_ptr()
-        });
-        let cap_at_cap = READ.with(|r| r.borrow().capacity());
-        assert_eq!(cap_at_cap, MAX_RETAINED_READ);
-
-        for size in [64 * 1024, 1024 * 1024, MAX_RETAINED_READ] {
-            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
-                assert_eq!(bytes.len(), size);
-                bytes.as_ptr()
-            });
-            assert_eq!(ptr, ptr_at_cap);
-            assert_eq!(READ.with(|r| r.borrow().capacity()), MAX_RETAINED_READ);
-        }
-
-        let spike = MAX_RETAINED_READ + 512 * 1024;
-        with_runs(0, spike, &[], Reader::Thread, |bytes| {
-            assert_eq!(bytes.len(), spike);
-        });
-        READ.with(|r| {
-            let r = r.borrow();
-            assert!(r.is_empty());
-            assert_eq!(r.capacity(), 0);
-            assert!(r.capacity() <= MAX_RETAINED_READ);
-        });
-
-        let (ptr_after_spike, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
-            assert_eq!(bytes.len(), 512 * 1024);
-            bytes.as_ptr()
-        });
-        let cap_after_spike = READ.with(|r| r.borrow().capacity());
-        assert!(cap_after_spike <= MAX_RETAINED_READ);
-        let (ptr_reused, _) = with_runs(0, 256 * 1024, &[], Reader::Thread, |bytes| {
-            assert_eq!(bytes.len(), 256 * 1024);
-            bytes.as_ptr()
-        });
-        assert_eq!(ptr_reused, ptr_after_spike);
-        assert_eq!(READ.with(|r| r.borrow().capacity()), cap_after_spike);
-
-        READ.with(|r| *r.borrow_mut() = Vec::new());
-    }
-
-    #[test]
-    fn objects_video_sets_are_capped_and_pruned_on_range_release() {
-        let mut objects = Objects::default();
-        for p in 0..=MAX_VIDEO_SETS {
-            assert!(!objects.record_video_set(p, 1, p as u64, [0x1000 + p as u64 * 0x100]));
-        }
-        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
-        assert!(!objects.last_set.contains_key(&0));
-        assert!(objects.record_video_set(1, 1, 100, [0x1100]));
-
-        objects.filled.insert(0x1100, Filled::default());
-        objects.filled.insert(0x9000, Filled::default());
-        objects.forget_range(0x1100, 0x1200);
-        assert!(!objects.filled.contains_key(&0x1100));
-        assert!(objects.filled.contains_key(&0x9000));
-        assert!(!objects.last_set.contains_key(&1));
-    }
 }
 
 /// Fed textures found changed after their event at a use, since the start:
@@ -4579,6 +4539,14 @@ pub(crate) struct Drained {
     pub(crate) remakes: Vec<u64>,
 }
 
+fn distinct_drain_requests(mirrors: &mut Vec<u64>, remakes: &mut Vec<u64>) {
+    if remakes.is_empty() {
+        distinct_handles(mirrors, None);
+    } else {
+        distinct_handles(remakes, Some(mirrors));
+    }
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -4632,11 +4600,9 @@ pub(crate) fn take() -> Option<Drained> {
         }
     };
     add(DRAINS, 1);
-    // These are requests to remake the *current* record, not snapshots.
-    // Both lists are processed as By::Drain after all uploads, with no
-    // publication in between. Keep each slot's first request. Uploads,
-    // unbinds, mip exchanges and later due flips are independent events.
-    distinct_handles(&mut mirrors, Some(&mut remakes));
+    // A forced level refresh takes precedence over a mirror of the same
+    // slot. Keep first-seen order within each group.
+    distinct_drain_requests(&mut mirrors, &mut remakes);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
@@ -6284,9 +6250,31 @@ mod registry_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texture_threads(12, Some(invalid)), 2);
         }
-        assert_eq!(shard_index(0x1000, 2), 1);
-        assert_eq!(shard_index(0x100_0000, 2), 1);
-        assert_eq!(shard_index(0x100_1000, 2), 0);
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 8), 1);
+        for count in 1..=8 {
+            for page in [0, 0x1000, 0x1000_0000, 1 << 48, u64::MAX & !0xfff] {
+                let index = shard_index(page, count);
+                assert!(index < count);
+                assert_eq!(shard_index(page + 0xfff, count), index);
+            }
+        }
+    }
+
+    #[test]
+    fn texture_shards_spread_aligned_addresses_across_available_readers() {
+        for expected in [
+            &[10, 6][..],
+            &[6, 5, 5],
+            &[6, 2, 4, 4],
+            &[0, 1, 2, 2, 6, 1, 2, 2],
+        ] {
+            let mut hits = vec![0; expected.len()];
+            for i in 0..16 {
+                hits[shard_index(0x1000_0000 + i * 0x1_0000, expected.len())] += 1;
+            }
+            assert_eq!(hits, expected);
+        }
     }
 
     #[test]
@@ -6294,11 +6282,17 @@ mod registry_tests {
         let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
         let shape = Arc::new(make_shape(&key, 0, true).unwrap());
         let hosted = Hosted::for_compaction_test(0);
-        let shards = [Shard::default(), Shard::default()];
-        let events = [0x1000, 0x2000, 0x3000, 0x1000, 0x2000, 0x1000]
+        let shards = [Arc::new(Shard::default()), Arc::new(Shard::default())];
+        let (a, b, c) = (0x1000_0000, 0x1001_0000, 0x1006_0000);
+        let events = [a, b, c, a, b, a]
             .map(|address| Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either));
+        let mut queue = Queue::default();
         for late in &events {
-            shards[shard_index(late.address, shards.len())].push(late.clone());
+            queue.enqueue(late.clone(), 0, &shards);
+        }
+        assert_eq!(queue.uploads.len(), events.len());
+        for (pending, event) in queue.uploads.iter().zip(&events) {
+            assert!(Arc::ptr_eq(&pending.late, event));
         }
         // Drain the second shard first. Same-address events and collisions
         // both retain their original order, independently of the first.
@@ -6307,6 +6301,85 @@ mod registry_tests {
             for &i in expected {
                 assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
             }
+        }
+    }
+
+    #[test]
+    fn texture_queue_keeps_drain_fallback_for_empty_and_partial_pools() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        for count in [0, 3] {
+            let shards: Vec<_> = (0..count).map(|_| Arc::new(Shard::default())).collect();
+            let mut queue = Queue::default();
+            let hosted = Hosted::for_compaction_test(0);
+            for i in 0..16 {
+                let address = 0x1000_0000 + i * 0x1_0000;
+                let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
+                queue.enqueue(late, 0, &shards);
+            }
+            assert_eq!(hosted.queued.load(Relaxed), 16);
+            assert_eq!(queue.uploads.len(), 16);
+            for pending in queue.uploads {
+                let late = pending.late;
+                if count != 0 {
+                    let shard = &shards[shard_index(late.address, count)];
+                    assert!(!lock(&shard.waiting).is_empty());
+                    assert!(Arc::ptr_eq(&shard.pop(), &late));
+                }
+                late.read_with(true, || Bytes::Read(None, 0));
+                assert!(matches!(*late.state(), Bytes::Read(..)));
+            }
+            assert!(shards.iter().all(|s| lock(&s.waiting).is_empty()));
+        }
+    }
+
+    #[test]
+    fn texture_worker_panic_hands_back_to_drain_and_cancelled_read_is_discarded() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        for cancel in [false, true] {
+            let hosted = Hosted::for_compaction_test(0);
+            let late = Late::new(hosted, shape.clone(), 0x1000, ReadBy::Either);
+            let event = late.clone();
+            let (started, reading) = sync_channel(1);
+            let (resume, go) = sync_channel(1);
+            let (done, finished) = sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                event.read_with(false, || {
+                    started.send(()).unwrap();
+                    go.recv_timeout(LIMIT).unwrap();
+                    if !cancel {
+                        panic!("simulated reader failure");
+                    }
+                    Bytes::Read(None, 0)
+                });
+                done.send(()).unwrap();
+            });
+            reading.recv_timeout(LIMIT).unwrap();
+            assert!(matches!(*late.state(), Bytes::Reading));
+            if cancel {
+                *late.state() = Bytes::Cancelled;
+            }
+            resume.send(()).unwrap();
+            if !cancel {
+                let (state, _) = late
+                    .settled
+                    .wait_timeout_while(late.state(), LIMIT, |s| matches!(s, Bytes::Reading))
+                    .unwrap();
+                assert!(matches!(*state, Bytes::Waiting));
+                drop(state);
+                late.read_with(true, || Bytes::Read(None, 0));
+            }
+            finished.recv_timeout(LIMIT).unwrap();
+            worker.join().unwrap();
+            assert!(matches!(
+                (cancel, &*late.state()),
+                (true, Bytes::Dropped) | (false, Bytes::Read(..))
+            ));
         }
     }
 
@@ -6515,6 +6588,80 @@ mod registry_tests {
     }
 
     #[test]
+    fn showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking() {
+        let address = crate::mips::HANDLE | (1 << 24) | 0x4b4;
+        let slots = [0u64; 8];
+        let slot = slots.as_ptr() as u64;
+        let other = slot + 32;
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 7]);
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        let view = View::Placed(false, key, desc);
+        let insert = |r: &mut Registry| {
+            let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+            let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            hosted.enter();
+            hosted.set_sent(1);
+            assert!(r.entries.insert(address, Entry {
+                key, first: 0, serial: 1, kind: LEVELS, shape, hosted, hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }).is_none());
+        };
+        let record = 1 << 32 | 42;
+        let drain = |same_key, force_level_refresh| {
+            hold(slot, record, &view, HoldFor::Drain { same_key, force_level_refresh })
+        };
+        with_registry(|r| {
+            insert(r);
+            let found = find(r, &view);
+            r.show(slot, &view, &found, None);
+            r.show(other, &view, &found, None);
+        });
+        let order = || with_registry(|r| collect_slots_showing(&[address], &r.by_address));
+        assert!(matches!(drain(true, false), Hold::Unchanged));
+        assert_eq!(order(), [slot, other]);
+        assert!(matches!(drain(true, true), Hold::Make(..)));
+        assert_eq!(order(), [other, slot]);
+        assert!(matches!(drain(false, false), Hold::Make(..)));
+
+        // The same record and resource can resolve to different mip words.
+        with_registry(|r| r.by_handle.get_mut(&slot).unwrap().resolved[4] = 2);
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        let hosted = with_registry(|r| r.entries[&address].hosted.clone());
+        hosted.ready.store(false, Relaxed);
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        hosted.set_sent(1);
+        held().insert(slot, Held {
+            key: record, hosted, started: 0, frame: 0, due: false, nothing: false,
+        });
+        HOLDING.fetch_add(1, Relaxed);
+        assert!(matches!(drain(true, false), Hold::Keep));
+        held().get_mut(&slot).unwrap().due = true;
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        assert!(!held().contains_key(&slot));
+
+        with_registry(|r| {
+            let shown = r.by_handle.remove(&slot).unwrap();
+            let (_, old) = r.by_address.get_mut(&address).unwrap().pop().unwrap();
+            r.lingering.insert(slot, (shown, old));
+        });
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        with_registry(|r| {
+            r.remove_entry(address);
+            insert(r);
+        });
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        with_registry(|r| {
+            r.forget_slot(slot);
+            r.forget_slot(other);
+            r.remove_entry(address);
+        });
+    }
+
+    #[test]
     fn rebind_updates_the_resource_and_view_without_losing_other_slots() {
         let mut registry = Registry::default();
         let make = || Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
@@ -6525,7 +6672,8 @@ mod registry_tests {
             desc[4] = level;
             let view = View::Placed(false, [0; 14], desc);
             let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
-            r.show(slot, &view, &found);
+            let position = r.by_address.get(&u64::from(address)).and_then(|v| v.iter().position(|(h, _)| *h == slot));
+            r.show(slot, &view, &found, position);
         };
         show(&mut registry, 1, 4096, 0, &first);
         show(&mut registry, 1, 4096, 1, &second);
@@ -6558,9 +6706,9 @@ mod slots_showing_batch_tests {
     fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
         let mut mirrors = vec![5, 2, 5, 3];
         let mut remakes = vec![2, 7, 3, 7];
-        distinct_handles(&mut mirrors, Some(&mut remakes));
-        assert_eq!(mirrors, [5, 2, 3]);
-        assert_eq!(remakes, [7]);
+        super::distinct_drain_requests(&mut mirrors, &mut remakes);
+        assert_eq!(mirrors, [5]);
+        assert_eq!(remakes, [2, 7, 3]);
 
         let mut ordered = vec![0, 0, 4, 6, 6, 8];
         distinct_handles(&mut ordered, None);
@@ -6596,7 +6744,84 @@ mod slots_showing_batch_tests {
 #[cfg(test)]
 mod filled_tests {
     use super::shown_from_levels;
-    use super::{NEVER_READ, NONE_THERE};
+    use super::{NEVER_READ, NONE_THERE, WATCH_MOST, Watches, first_complete, make_shape, retry_needed};
+
+    #[test]
+    fn every_permanent_watch_including_late_tail_is_polled_within_one_rotation() {
+        // A linear texture whose coarse levels arrive ahead of the top mip.
+        let key = [3, 0, 0, 0, 1024, 0, 1024, 0x70001, 28, 1, 0, 1, 0, 0];
+        let shape = make_shape(&key, 0, false).unwrap();
+        let coarse = shape.layout.bytes_from(1);
+        let present = first_complete(&shape, |at, len| at + len <= coarse);
+        assert_eq!(present, 1);
+        assert!(!retry_needed(NEVER_READ, 0, || unreachable!()));
+        assert!(!retry_needed(present, 1, || unreachable!()));
+        for n in [257usize, 513] {
+            let mut watches = Watches::new();
+            for i in 1..=n as u64 {
+                watches.arm(i, i);
+            }
+            for late in [false, true] {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut retries = Vec::new();
+                for _ in 0..n.div_ceil(WATCH_MOST) {
+                    let batch = watches.batch();
+                    let unique: std::collections::BTreeSet<_> = batch.iter().map(|p| p.0).collect();
+                    assert_eq!((unique.len(), batch.len()), (WATCH_MOST, WATCH_MOST));
+                    for (address, _) in batch {
+                        seen.insert(address);
+                        let bytes = if late && address == n as u64 { shape.layout.size } else { coarse };
+                        if retry_needed(present, 0, || first_complete(&shape, |at, len| at + len <= bytes)) {
+                            retries.push(address);
+                            assert_ne!(shown_from_levels(0, present, 7), shown_from_levels(0, 0, 7));
+                        }
+                    }
+                }
+                assert_eq!(seen.len(), n);
+                assert_eq!(retries.contains(&(n as u64)), late);
+                assert!(retries.iter().all(|&a| a == n as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_replacement_and_rearm_survive_stale_completion() {
+        let mut watches = Watches::new();
+        watches.arm(0, 1);
+        watches.arm(u64::MAX, 2);
+        let batch = watches.batch();
+        assert_eq!(batch.len(), 2);
+        watches.finish(0, batch[0].1);
+        assert!(!watches.entries.contains_key(&0));
+        watches.arm(0, 3);
+        watches.arm(u64::MAX, 2);
+        for (address, old) in batch {
+            watches.finish(address, old);
+        }
+        assert_eq!(watches.entries[&0].serial, 3);
+        assert_eq!(watches.entries[&u64::MAX].serial, 2);
+        assert_eq!(watches.batch().len(), 2);
+    }
+
+    #[test]
+    fn rearm_if_advances_matching_watch_without_overwriting_newer_arm() {
+        let mut watches = Watches::new();
+        watches.arm(0x1000, 1);
+        let original = watches.batch()[0].1;
+        // Same-entry serial bump: rearm_if advances serial and generation.
+        watches.rearm_if(0x1000, original, 2);
+        let updated = watches.entries[&0x1000];
+        assert_eq!(updated.serial, 2);
+        assert_ne!(updated.generation, original.generation);
+        // Stale finish from the earlier batch does not drop the re-armed watch.
+        watches.finish(0x1000, original);
+        assert_eq!(watches.entries.get(&0x1000), Some(&updated));
+        // If a newer arm arrives, a stale rearm_if leaves it untouched.
+        watches.arm(0x1000, 5);
+        let newer = watches.entries[&0x1000];
+        watches.rearm_if(0x1000, updated, 3);
+        assert_eq!(watches.entries.get(&0x1000), Some(&newer));
+    }
 
     #[test]
     fn views_start_at_the_first_level_with_bytes() {
@@ -6651,114 +6876,5 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod burst_bench_support {
-    use super::*;
-
-    thread_local! {
-        static BASE_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    pub(crate) fn bench_with_runs<R>(
-        src: &[u8],
-        bounded: bool,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> R {
-        if bounded {
-            return with_runs(
-                src.as_ptr() as u64,
-                src.len(),
-                &[(0, src.len() as u64)],
-                Reader::Thread,
-                f,
-            )
-            .0;
-        }
-        BASE_READ.with(|read| {
-            let mut read = read.borrow_mut();
-            let size = src.len();
-            if read.len() < size {
-                read.resize(size, 0);
-            }
-            let bytes = &mut read[..size];
-            let _ = crate::host::read_title(src.as_ptr(), bytes);
-            f(bytes)
-        })
-    }
-
-    pub(crate) fn bench_read_cap(bounded: bool) -> usize {
-        if bounded {
-            READ.with(|r| r.borrow().capacity())
-        } else {
-            BASE_READ.with(|r| r.borrow().capacity())
-        }
-    }
-
-    pub(crate) struct BenchObjects(BenchObjectsInner);
-
-    enum BenchObjectsInner {
-        Bounded(Objects),
-        Unbounded {
-            filled: BTreeMap<u64, Filled>,
-            last_set: crate::host::FastMap<usize, u32>,
-        },
-    }
-
-    impl BenchObjects {
-        pub(crate) fn new(bounded: bool) -> Self {
-            Self(if bounded {
-                BenchObjectsInner::Bounded(Objects::default())
-            } else {
-                BenchObjectsInner::Unbounded {
-                    filled: BTreeMap::new(),
-                    last_set: crate::host::FastMap::default(),
-                }
-            })
-        }
-
-        pub(crate) fn populate_and_release(&mut self, total: usize, release_count: usize) {
-            const BASE_ADDR: u64 = 0x1_0000_0000;
-            const STRIDE: u64 = 0x10_000;
-            for p in 0..total {
-                let addr = BASE_ADDR + (p as u64) * STRIDE;
-                let filled = Filled {
-                    runs: vec![(0, 4096); 64],
-                    size: 4096,
-                    frame: p as u64,
-                    ..Default::default()
-                };
-                match &mut self.0 {
-                    BenchObjectsInner::Bounded(o) => {
-                        o.filled.insert(addr, filled);
-                        let _ = o.record_video_set(
-                            p,
-                            (p & 3) as u32,
-                            p as u64,
-                            [addr, addr + 0x1000],
-                        );
-                    }
-                    BenchObjectsInner::Unbounded { filled: f, last_set } => {
-                        f.insert(addr, filled);
-                        let _ = last_set.insert(p, (p & 3) as u32);
-                    }
-                }
-            }
-            if let BenchObjectsInner::Bounded(o) = &mut self.0 {
-                let end = BASE_ADDR + (release_count as u64) * STRIDE;
-                o.forget_range(BASE_ADDR, end);
-            }
-        }
-
-        pub(crate) fn counts(&self) -> (usize, usize) {
-            match &self.0 {
-                BenchObjectsInner::Bounded(o) => (o.filled.len(), o.last_set.len()),
-                BenchObjectsInner::Unbounded { filled, last_set } => {
-                    (filled.len(), last_set.len())
-                }
-            }
-        }
     }
 }

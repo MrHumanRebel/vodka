@@ -248,6 +248,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::lifecycle::drain_saves();
     super::gameinput::shutdown();
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::dlss::nr::clean_exit(code as u32);
     host::exit(code)
 }
 
@@ -352,6 +353,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::lifecycle::drain_saves();
         super::gameinput::shutdown();
+        larp_gpu::dlss::nr::clean_exit(code);
         larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)

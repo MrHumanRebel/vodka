@@ -57,6 +57,7 @@ import {
   selectedRuntimes,
   tx,
 } from './render'
+import { profileEditBlocked, refreshProfileControls, renderProfileControls, runProfileAction } from './profiles'
 import { state } from './state'
 import { type ProcessKind, type Tab } from './types'
 import { esc } from './ui'
@@ -135,6 +136,12 @@ function updateSystemBadge(): void {
 }
 
 function updateChrome(): void {
+  const profileSelect = el<HTMLSelectElement>('play-profile')
+  const profileControls = el<HTMLFieldSetElement>('profile-controls')
+  if (profileSelect) profileSelect.disabled = profileEditBlocked()
+  if (profileControls) profileControls.disabled = profileEditBlocked()
+  const pane = el('pane')
+  if (pane) pane.inert = state.editingProfile || state.updateInstalling
   syncRunnerControls()
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.rail-nav [role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === state.tab
@@ -168,7 +175,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
     const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || !requiredSetupFailure())
-    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !valid
+    btn.disabled = state.editingProfile || isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !valid
     if (kind === 'shaders') {
       btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
     }
@@ -327,6 +334,11 @@ function renderPane(): void {
   const canvas = el('canvas')
   const pane = el('pane')
   if (!canvas || !pane) return
+  const profiles = el('settings-profile-bar')
+  if (profiles) {
+    profiles.hidden = state.tab !== 'Settings'
+    profiles.innerHTML = state.tab === 'Settings' ? renderProfileControls() : ''
+  }
 
   canvas.classList.toggle('is-console', state.tab === 'Logs')
   pane.setAttribute('aria-labelledby', 'tab-' + state.tab)
@@ -341,7 +353,7 @@ function renderPane(): void {
 }
 
 async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
-  if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
+  if (state.editingProfile || isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
   if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
   if (kind === 'profile' && state.boot?.platform?.profile === false) return
   if (!pathsReady(kind, state.pathStates)) return
@@ -434,6 +446,12 @@ function selectTab(destination: string, focus = false): void {
 }
 
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
+  if (name === 'manage-profiles') {
+    selectTab('Settings')
+    el('settings-profile')?.focus()
+    return
+  }
+  if (name.startsWith('profile-')) return runProfileAction(name)
   switch (name) {
     case 'mods-refresh':
     case 'mods-open':
@@ -726,6 +744,7 @@ function mountShell(): void {
               <div id="pane" role="tabpanel"></div>
             </div>
           </main>
+          <div id="settings-profile-bar" hidden></div>
         </div>
       </div>
 
@@ -787,6 +806,7 @@ async function changeLanguage(value: string): Promise<void> {
 
 connectViews({
   renderPane,
+  refreshProfileControls,
   updateChrome,
   updateTopbarLiveChip,
   updateQuickGraphics,

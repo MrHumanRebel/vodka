@@ -376,6 +376,9 @@ pub(super) fn build(
     // Auto inherits both overrides, including a disabled HID reader. Native
     // wins over SDL in the runtime, so reset that preference when requesting
     // SDL. Auto mode still allows HID fallback if SDL cannot open the pad.
+    // `LARP_SDL` (`0` keeps SDL3.dll unloaded, for triage of a pad crash) is
+    // set by hand and never set or cleared here, as with `LARP_SDL_PATH`:
+    // managing it would clear it before every launch.
     match launch.ds_input {
         PlayStationInput::Auto => {}
         PlayStationInput::Native => {
@@ -484,4 +487,43 @@ pub(super) fn build(
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+#[cfg(all(windows, test))]
+mod sdl_switch_tests {
+    use super::*;
+
+    /// `LARP_SDL=0` rules SDL out of a pad crash from the user's own
+    /// environment: no input mode sets or removes it, and the launcher does
+    /// not clear it as one of its own.
+    #[test]
+    fn larp_sdl_triage_switch_passes_through_every_input_mode() {
+        const KEY: &str = "LARP_SDL";
+        assert!(!is_managed_larp_env(KEY), "{KEY} must reach the game when set by hand");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for mode in [PlayStationInput::Auto, PlayStationInput::Native, PlayStationInput::Sdl] {
+            config.launch.ds_input = mode;
+            for kind in [Kind::Play, Kind::Shaders] {
+                let child = prepare_command(&config, &root, kind).unwrap();
+                assert!(
+                    !child.get_envs().any(|(key, _)| key.eq_ignore_ascii_case(KEY)),
+                    "{KEY} named by the launch in {mode:?} for {kind:?}"
+                );
+            }
+        }
+    }
 }

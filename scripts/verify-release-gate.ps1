@@ -1,21 +1,21 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Checks the release without packaging it. Only Full with -BenchScript or -Virage launches the game.
+Collects preflight evidence only. Only Full with -BenchScript or -Virage launches the game.
 .DESCRIPTION
 Use the release DXC and a warm shader cache. Fast checks the build tree or the
 package selected by VODKA_SHADER_REPLACE_DIR. Full checks the executable's
 adjacent shader-replace directory. Supply a frozen cache from Base for runtime
 checks. Each run gets its own copy. -AllowShaderRebuild skips only the source
 guard. -DryRun checks inputs and repository changes without building or launching.
-Virage uses external tools, optionally comparing against -VirageBaselineRun.
--VirageCaptureVisuals adds a separate unscored run for docs/visual-regression.md.
+Virage requires -VirageBaselineRun and the repository collector inputs in -VirageInputs.
+-VirageCaptureVisuals collects frames and video separately for docs/visual-regression.md.
 .EXAMPLE
-.\scripts\verify-release-gate.ps1 -TargetDir F:\DevCaches\vodka-gate
+.\scripts\verify-release-gate.ps1 -Base $shippedSha -TargetDir F:\DevCaches\vodka-gate
 .EXAMPLE
-.\scripts\verify-release-gate.ps1 -Mode Full -ExePath F:\Build\vodka.exe -BenchScript F:\Tools\Run-Bench.ps1 -CacheSeed F:\Seeds\v0.7.5
+.\scripts\verify-release-gate.ps1 -Base $shippedSha -Mode Full -ExePath F:\Build\vodka.exe -BenchScript F:\Tools\Run-Bench.ps1 -CacheSeed F:\Seeds\shipped
 .EXAMPLE
-.\scripts\verify-release-gate.ps1 -Mode Full -ExePath F:\Build\vodka.exe -Virage -CacheSeed F:\Seeds\v0.7.5 -VirageBaselineRun F:\Runs\reference
+.\scripts\verify-release-gate.ps1 -Base $shippedSha -Mode Full -ExePath F:\Build\vodka.exe -Virage -VirageInputs $inputs -CacheSeed F:\Seeds\shipped -VirageBaselineRun F:\Runs\reference
 #>
 [CmdletBinding()]
 param(
@@ -24,17 +24,29 @@ param(
     [string]$ExePath,
     [string]$BenchScript,
     [string]$CacheSeed,
-    [ValidateNotNullOrEmpty()][string]$Base = 'v0.7.5',
+    [ValidateNotNullOrEmpty()][string]$Base,
     [switch]$AllowShaderRebuild,
     [switch]$DryRun,
     [switch]$Virage,
-    [string]$VirageWrapper = 'F:\DevTools\VODKA\virage\run-vodka-virage.ps1',
+    [string]$VirageWrapper = "$PSScriptRoot\virage\run-vodka-virage.ps1",
+    [hashtable]$VirageInputs,
+    [string]$Review,
     [string]$VirageBaselineRun,
     [string]$VirageTrack,
-    [switch]$VirageCaptureVisuals
+    [switch]$VirageCaptureVisuals,
+    [string]$Dist, [string]$Evidence, [string]$JsonOut
 )
 
 $ErrorActionPreference = 'Stop'
+$handoff = $PSBoundParameters.ContainsKey('Dist') -or $PSBoundParameters.ContainsKey('Evidence') -or
+    $PSBoundParameters.ContainsKey('JsonOut')
+if ($handoff -and ([string]::IsNullOrWhiteSpace($Dist) -or [string]::IsNullOrWhiteSpace($Evidence) -or
+        [string]::IsNullOrWhiteSpace($JsonOut))) {
+    throw 'Supply -Dist, -Evidence and -JsonOut together for the release check.'
+}
+if ($handoff -and ($Mode -ne 'Full' -or $DryRun)) {
+    throw 'Release handoff requires -Mode Full without -DryRun.'
+}
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 
@@ -125,7 +137,7 @@ function Read-BenchResult([string[]]$Lines, [int]$Rain, [int[]]$GpuSamples) {
 }
 
 function Invoke-WithCache([scriptblock]$Action) {
-    if (Get-Process -Name 'vodka', 'vodka-launcher', 'larp' -ErrorAction SilentlyContinue) {
+    if (Get-Process -Name 'vodka*', 'larp*' -ErrorAction Stop) {
         throw 'Exit the active session before benchmarking.'
     }
     $bytes = (Get-ChildItem -LiteralPath $CacheSeed -Recurse -File -Force | Measure-Object Length -Sum).Sum
@@ -201,68 +213,41 @@ function Assert-Performance($Off, $On) {
     if ($On.Gpu -lt $Off.Gpu * 0.95) { throw 'Rain reduced GPU utilization by more than 5%.' }
 }
 
-function Read-VirageReport([string]$Run) {
-    $report = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Run 'run.json') | ConvertFrom-Json
-    if ($report.status -ne 'complete' -or -not $report.track.sha256 -or -not $report.passes) {
-        throw "Incomplete Virage run: $Run"
-    }
-    foreach ($pass in $report.passes) {
-        if ([double]$pass.summary.fps_mean -le 0) { throw "Missing Virage pass FPS in $Run." }
-    }
-    return $report
-}
-
 function Invoke-VirageRun([string]$Cache, [switch]$CaptureVisuals) {
     # A per-invocation parent prevents a stale or concurrent run being selected.
     $runs = Join-Path $TargetDir ('virage-' + [guid]::NewGuid().ToString('N'))
     $options = @{ Executable = $ExePath; CacheDir = $Cache; RunsDir = $runs }
-    if ($VirageTrack) { $options.Track = $VirageTrack }
-    if ($CaptureVisuals) { $options.CaptureVisuals = $true }
+    foreach ($key in 'Inventory','GameExe','SuiteRoot','VirageDir','TitleSettingsDir','DlssDir','RuntimeSha256') {
+        $options[$key] = $VirageInputs[$key]
+    }
+    $options.Role = 'B'
+    $options.Track = if ($VirageTrack) { $VirageTrack } else { 'vodka-gate' }
+    if ($CaptureVisuals -and $options.Track -eq 'vodka-gate') { $options.Track = 'vodka-visual-all-zones' }
+    if ($CaptureVisuals) { $options.CaptureVisuals = $true; $options.CaptureVideo = $true }
     $global:LASTEXITCODE = 0
     & $VirageWrapper @options | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Virage failed (exit $LASTEXITCODE). See $runs" }
-    $reports = @(Get-ChildItem -LiteralPath $runs -Directory | ForEach-Object {
-        Get-Item -LiteralPath (Join-Path $_.FullName 'run.json') -ErrorAction SilentlyContinue
-    })
-    if ($reports.Count -ne 1) { throw "Expected one Virage run in $runs." }
+    $reports = @(Get-ChildItem -LiteralPath $runs -File -Filter evidence.json -Recurse)
+    if ($reports.Count -ne 1) { throw "Expected one sealed recording in $runs." }
     $candidate = $reports[0].DirectoryName
-    $report = Read-VirageReport $candidate
-    $portLog = if ($report.launch.port_log) { Join-Path $candidate $report.launch.port_log }
-    Assert-RuntimeLog -Path (Join-Path $candidate 'victory.log') -PortLog $portLog
     if ($CaptureVisuals) {
-        $manifest = Join-Path $candidate 'visuals\manifest.json'
-        if (-not (Get-Content -Raw -Encoding UTF8 -LiteralPath $manifest | ConvertFrom-Json).captures) {
-            throw "Missing Virage visual captures in $candidate."
-        }
-        Write-Host "Unscored Virage visuals for review: $candidate"
-    } else {
-        Write-Host "Virage candidate: $candidate"
-        if ($VirageBaselineRun) {
-            $reference = Read-VirageReport $VirageBaselineRun
-            if ($reference.diagnostic -or $report.diagnostic -or $reference.track.sha256 -ne $report.track.sha256 -or
-                $reference.passes.Count -ne $report.passes.Count) { throw 'Virage runs are not comparable.' }
-            # The external comparator has a literal percent sign in argparse
-            # help text that Python 3.14 rejects before reading the run files.
-            $python = Get-Command python3.13.exe -ErrorAction SilentlyContinue
-            if (-not $python) { $python = Get-Command python -ErrorAction Stop }
-            Invoke-Checked $python.Source @('-B', $compare, $VirageBaselineRun, $candidate)
-            # Some comparator versions read intervals from presents.csv, but
-            # the recorder writes raw ticks there. Check its measured summaries.
-            for ($i = 0; $i -lt $report.passes.Count; $i++) {
-                $before = [double]$reference.passes[$i].summary.fps_mean
-                $after = [double]$report.passes[$i].summary.fps_mean
-                Write-Host ("Virage pass {0} mean FPS from run.json: {1:N2} -> {2:N2}" -f ($i + 1), $before, $after)
-                if ($after -lt $before * 0.97) { throw "Virage pass $($i + 1) reduced FPS by more than 3%." }
-            }
-        }
+        Write-Host "Unscored frames and video for review in $candidate"
+        return
     }
+    # The comparator stores references relative to the verdict's parent.
+    $comparison = Join-Path $comparisonRoot ((Split-Path -Leaf $runs) + '-comparison.json')
+    $argv = @('-I','-B',$compare,$VirageBaselineRun,$candidate,'--json-out',$comparison)
+    if ($Review) { $argv += @('--review',$Review) }
+    & python @argv | Out-Host
+    $script:comparisonExit = $LASTEXITCODE
+    if ($comparisonExit -notin 0,1,2,3 -or -not (Test-Path -LiteralPath $comparison -PathType Leaf)) {
+        throw 'Comparator failed to produce a verdict.'
+    }
+    Write-Host "Virage comparison saved in $comparison"
 }
 
 function Assert-Repository {
-    if ($Base -eq 'v0.7.5' -and -not (Invoke-Checked 'git' @('tag', '--list', $Base))) {
-        $Base = '926b76c'
-        Write-Warning "Missing v0.7.5 tag. Using $Base."
-    }
+    if (-not $Base) { throw 'Specify the shipped base using -Base.' }
     $Base = Invoke-Checked 'git' @('rev-parse', '--verify', '--end-of-options', "$Base^{commit}")
     Invoke-Checked 'git' @('diff', '--check', $Base, '--')
     $guarded = @('shaders/', 'crates/larp-shader/', 'crates/larp-gpu/src/shader_cache.rs',
@@ -284,7 +269,7 @@ function Assert-Repository {
     $encoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $forbidden = '(?i)gta[\s\u002D\u2010-\u2015_]*(?:6|vi)|grand[\s\u002D\u2010-\u2015_]*theft'
+        $forbidden = '(?i)gta[\s\u002D\u2010-\u2015_]*(?:6|vi)|grand[\s\u002D\u2010-\u2015_]*theft|\u2014'
         $added = Invoke-Checked 'git' @('diff', '--no-color', '-U0', $Base, '--') |
             Where-Object { $_ -match '^\+' -and $_ -match $forbidden }
         if ($added) { throw "Forbidden title in added lines since $Base." }
@@ -315,17 +300,23 @@ if ($Mode -eq 'Full') {
     if ($Virage) {
         $VirageWrapper = Get-WorkPath $VirageWrapper
         if (-not (Test-Path -LiteralPath $VirageWrapper -PathType Leaf)) { throw "Missing $VirageWrapper." }
-        if ($VirageTrack) {
-            $VirageTrack = Get-WorkPath $VirageTrack
-            if (-not (Test-Path -LiteralPath $VirageTrack -PathType Leaf)) { throw "Missing $VirageTrack." }
+        if (-not $VirageBaselineRun -or -not $VirageInputs) { throw 'Supply a baseline and -VirageInputs.' }
+        foreach ($key in 'Inventory','GameExe','SuiteRoot','VirageDir','TitleSettingsDir','DlssDir','RuntimeSha256') {
+            if (-not $VirageInputs[$key]) { throw "Missing collector input $key." }
         }
-        if ($VirageBaselineRun) {
-            $VirageBaselineRun = Get-WorkPath $VirageBaselineRun
-            $compare = Join-Path (Split-Path -Parent $VirageWrapper) 'compare-virage-runs.py'
-            foreach ($file in $compare, (Join-Path $VirageBaselineRun 'run.json')) {
-                if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file." }
+        $VirageBaselineRun = Get-WorkPath $VirageBaselineRun
+        if ($Review) { $Review = Get-WorkPath $Review }
+        $comparisonRoot = $TargetDir
+        foreach ($inputPath in $VirageBaselineRun, $Review) {
+            if (-not $inputPath) { continue }
+            while (-not $inputPath.StartsWith($comparisonRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                $comparisonRoot = Split-Path -Parent $comparisonRoot
             }
-        } else { Write-Warning 'No -VirageBaselineRun supplied. Virage comparison skipped.' }
+        }
+        $compare = Join-Path $PSScriptRoot 'virage\compare-virage-runs.py'
+        foreach ($file in $compare, (Join-Path $VirageBaselineRun 'evidence.json')) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file." }
+        }
     }
     if ($BenchScript -or $Virage) {
         if (-not $CacheSeed) { throw "Supply -CacheSeed with a frozen, version-pinned cache from $Base." }
@@ -375,7 +366,7 @@ try {
 
     Invoke-Suite 'larp' @('--bin', 'vodka') 'rain::'
     Invoke-Suite 'larp-gpu' @('--test', 'v072_cache_compat') ''
-    foreach ($filter in @('barriers::', 'descriptor::', 'framewarp::', 'overlay::', 'pipeline::', 'list::', 'draw::')) {
+    foreach ($filter in @('barriers::', 'descriptor::', 'framewarp::', 'overlay::', 'pipeline::', 'vendor::', 'list::', 'draw::')) {
         Invoke-Suite 'larp-gpu' @('--lib') $filter
     }
     foreach ($filter in @('runtime::', 'apu::', 'dstorage::', 'placement::', 'gameinput::', 'settings::')) {
@@ -415,7 +406,8 @@ try {
             Write-Warning 'No -BenchScript supplied. Rain off/on comparison skipped.'
         } else { Write-Warning 'No -BenchScript or -Virage supplied. Runtime cache and performance checks skipped.' }
     }
-    Write-Host "$Mode release checks passed."
+    Write-Host "$Mode preflight collection only. Use release-check.ps1 for approval."
+    if ($Virage -and $comparisonExit -ne 0) { exit $comparisonExit }
 } finally {
     Pop-Location
     Get-ChildItem Env: | Where-Object Name -Match '^(LARP|DARNER)_' | ForEach-Object {
@@ -424,4 +416,9 @@ try {
     foreach ($name in $saved.Keys) {
         [Environment]::SetEnvironmentVariable($name, $saved[$name])
     }
+}
+
+if ($handoff) {
+    & "$PSScriptRoot\release-check.ps1" -Dist $Dist -Evidence $Evidence -JsonOut $JsonOut
+    exit $LASTEXITCODE
 }

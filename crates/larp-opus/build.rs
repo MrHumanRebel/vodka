@@ -75,7 +75,23 @@ fn main() {
         avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_AVX2"));
         avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_FLOAT_AVX2"));
     }
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+
+    // Prefer clang-cl for the native Windows release decoder when installed.
+    // Keep cc's explicit CC / CC_PREFER_CLANG_CL_OVER_MSVC choices and the
+    // normal cl.exe fallback. Never change the compiler for cross builds.
+    let prefer_clang = release
+        && std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc")
+        && std::env::var("HOST") == std::env::var("TARGET")
+        && std::process::Command::new("clang-cl.exe")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if release && x86 && msvc {
+        add_decoder_dispatch(&mut common, &mut avx2);
+    }
     let setup = |b: &mut cc::Build| {
+        b.prefer_clang_cl_over_msvc(prefer_clang);
         b.include(root.join("include"))
             .include(&root)
             .include(root.join("celt"))
@@ -86,9 +102,14 @@ fn main() {
             .define("USE_ALLOCA", None)
             .define("HAVE_LRINTF", None)
             .define("HAVE_LRINT", None)
-            .define("ENABLE_HARDENING", None)
             .warnings(false)
             .opt_level(2);
+        if !release {
+            b.define("ENABLE_HARDENING", None);
+        }
+        if release && x86 && msvc && b.get_compiler().is_like_clang_cl() {
+            b.flag("/clang:-fno-math-errno");
+        }
         if x86 {
             b.define("OPUS_HAVE_RTCD", None)
                 .define("CPU_INFO_BY_C", None)
@@ -115,7 +136,16 @@ fn main() {
         let mut b = cc::Build::new();
         setup(&mut b);
         if msvc {
+            // Only the dispatched transform and the upstream AVX2 files
+            // (pitch_avx, NSQ_del_dec_avx2 and inner_product_FLP_avx2).
+            // /O2 already enables /Oi and /Ot. Preserve the reference
+            // transform's rounding while allowing explicit FMA intrinsics.
             b.flag("/arch:AVX2");
+            if release && b.get_compiler().is_like_clang_cl() {
+                b.flag("/clang:-ffp-contract=off");
+            } else if release {
+                b.flag("/fp:precise");
+            }
         } else {
             b.flag("-mavx2").flag("-mfma").flag("-mavx");
         }
@@ -124,4 +154,76 @@ fn main() {
     let mut b = cc::Build::new();
     setup(&mut b);
     b.files(&common).compile("larp_opus");
+}
+
+/// Keep the generated translation units in OUT_DIR, leaving the reference
+/// sources untouched. Index 4 is the AVX2 + FMA slot in x86_celt_map.c.
+fn add_decoder_dispatch(common: &mut Vec<PathBuf>, avx2: &mut Vec<PathBuf>) {
+    // libopus 1.5.2 passes its runtime architecture to the inverse MDCT,
+    // but ships no x86 dispatch for it. Build a private transform pair.
+    // Give *all* its external symbols distinct names so no baseline call
+    // can accidentally resolve to the AVX2 object, in either link order.
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let dispatch = out.join("mdct_dispatch.c");
+    std::fs::write(
+        &dispatch,
+        r#"
+#define clt_mdct_backward_c larp_mdct_base
+#include "celt/mdct.c"
+#undef clt_mdct_backward_c
+#define ARGS const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scalar *out, \
+             const opus_val16 *window, int overlap, int shift, int stride, int arch
+void larp_mdct_avx2(ARGS);
+void clt_mdct_backward_c(ARGS) {
+    if (arch == 4)
+        larp_mdct_avx2(l, in, out, window, overlap, shift, stride, arch);
+    else
+        larp_mdct_base(l, in, out, window, overlap, shift, stride, arch);
+}
+"#,
+    )
+    .unwrap();
+    common.retain(|src| !src.ends_with("celt/mdct.c"));
+    common.push(dispatch);
+
+    let transform = out.join("mdct_avx2.c");
+    std::fs::write(
+        &transform,
+        r#"
+#define clt_mdct_backward_c larp_mdct_avx2
+#define clt_mdct_forward_c larp_mdct_forward_avx2
+#define opus_fft_impl larp_fft_impl_avx2
+#define opus_fft_c larp_fft_avx2
+#define opus_ifft_c larp_ifft_avx2
+#include "celt/kiss_fft.c"
+#include "celt/mdct.c"
+"#,
+    )
+    .unwrap();
+    avx2.push(transform);
+
+    // The upstream probe checks AVX2 and FMA but omits OSXSAVE and
+    // XCR0. Downgrade to SSE4.1 when the OS cannot preserve YMM state.
+    let probe = out.join("cpu_probe.c");
+    std::fs::write(
+        &probe,
+        r#"
+#define opus_select_arch larp_cpu_arch
+#include "celt/x86/x86cpu.c"
+#undef opus_select_arch
+int opus_select_arch(void) {
+    int arch = larp_cpu_arch();
+    if (arch == 4) {
+        int regs[4];
+        __cpuid(regs, 1);
+        if (!(regs[2] & (1 << 27)) || (_xgetbv(0) & 6) != 6)
+            return 3;
+    }
+    return arch;
+}
+"#,
+    )
+    .unwrap();
+    common.retain(|src| !src.ends_with("celt/x86/x86cpu.c"));
+    common.push(probe);
 }

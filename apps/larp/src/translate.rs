@@ -930,7 +930,10 @@ fn worker_threads(
 }
 
 mod discovery;
+mod journal;
+pub(crate) mod digests;
 mod prepare;
+pub(crate) use journal::{activate_startup_journal, install_startup_journal};
 pub use prepare::{PrepareMode, prepare_shaders};
 
 // Adapted from readmet3xt-lab/Beer-by-Foxhound 3a862ed (GPL-3.0-or-later).
@@ -982,15 +985,79 @@ impl Skipped {
     }
 }
 
-fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
-    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
+// Adapted from @fantastic-candy (#3028). Resolve only the explicit roots.
+// WalkDir still owns link traversal and reports entries in the original spelling.
+fn input_files<'a>(paths: &'a [PathBuf], cache: Option<&Path>) -> impl Iterator<Item = walkdir::DirEntry> + 'a {
+    let cache = cache.and_then(|dir| dir.canonicalize().ok());
+    paths.iter().flat_map(move |root| {
+        let skip = cache.as_ref().and_then(|cache| nested_output(root, cache));
+        walkdir::WalkDir::new(root).into_iter().filter_entry(move |entry| {
+            entry.depth() == 0 || !entry.file_type().is_dir() || skip.as_ref().is_none_or(|skip| {
+                let mut parts = skip.components();
+                !entry.path().components().all(|part| parts.next().is_some_and(|p| same_component(part, p)))
+                    || parts.next().is_some()
+            })
+        })
+    }).filter_map(Result::ok).filter(|entry| {
         entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
     })
+}
+
+fn nested_output(root: &Path, resolved_cache: &Path) -> Option<PathBuf> {
+    let canonical = root.canonicalize().ok()?;
+    let mut tail = resolved_cache.components();
+    for part in canonical.components() {
+        if !same_component(part, tail.next()?) {
+            return None;
+        }
+    }
+    let tail = tail.as_path();
+    (!tail.as_os_str().is_empty()).then(|| root.join(tail))
+}
+
+fn same_component(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    #[cfg(not(windows))]
+    { a == b }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let (a, b) = (a.as_os_str(), b.as_os_str());
+        if a == b || (a.is_ascii() && b.is_ascii()) {
+            return a.eq_ignore_ascii_case(b);
+        }
+        unsafe extern "system" {
+            fn CompareStringOrdinal(a: *const u16, na: i32, b: *const u16, nb: i32, ignore_case: i32) -> i32;
+        }
+        let a: Vec<_> = a.encode_wide().collect();
+        let b: Vec<_> = b.encode_wide().collect();
+        // SAFETY: both buffers cover the indicated counts of UTF-16 units.
+        unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_output_maps_back_to_the_walks_junction_spelling() {
+        use std::os::windows::fs::MetadataExt;
+        // Use existing junctions read-only. Creating reparse points may be
+        // unavailable on Wine or forbidden by the volume hosting TEMP.
+        for (base, link, child) in [
+            ("USERPROFILE", ".cargo", "bin"),
+            ("SystemDrive", r"\Users\All Users", "Microsoft"),
+        ] {
+            let Some(parent) = std::env::var_os(base) else { continue };
+            let alias = PathBuf::from(parent).join(link);
+            if !std::fs::symlink_metadata(&alias).is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
+                continue;
+            }
+            let Ok(target) = alias.join(child).canonicalize() else { continue };
+            assert_eq!(nested_output(&alias, &target), Some(alias.join(child)));
+        }
+    }
 
     #[test]
     fn skipped_groups_offsets_and_sorts_by_count_then_reason() {

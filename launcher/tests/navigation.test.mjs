@@ -50,6 +50,7 @@ function fixture() {
       return { focus: () => calls.push('focus ' + id), scrollIntoView: () => calls.push('scroll ' + id) }
     },
     updateChrome() {},
+    renderProfileControls: () => 'PROFILE BAR',
     refreshPcChecks: async () => calls.push('checks'),
     selectedRuntimes: () => ({ pending: [] }), setupChecks: [], t: (text, ...args) => text.replace(/\{(\d+)\}/g, (_, i) => args[i]),
     refreshSettings() {},
@@ -145,4 +146,19 @@ test('finishing a PC fix unlocks imports if the player switched to Saves', async
   assert.equal(await done, true)
   assert.equal(s.setupBusy, null)
   assert.equal(s.pane.innerHTML, 'saves')
+})
+
+test('Manage profiles opens Settings, focuses the selector and removes the bar when leaving', async () => {
+  const s = fixture()
+  const bar = {}
+  const el = s.el
+  s.el = id => id === 'settings-profile-bar' ? bar : el(id)
+  await s.runAction('manage-profiles')
+  assert.equal(s.tab, 'Settings')
+  assert.equal(bar.hidden, false)
+  assert.equal(bar.innerHTML, 'PROFILE BAR')
+  assert.deepEqual(s.calls, ['focus settings-profile'])
+  s.selectTab('Play')
+  assert.equal(bar.hidden, true)
+  assert.equal(bar.innerHTML, '')
 })

@@ -51,11 +51,12 @@
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
-//!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
+//!   them (`Host::pieces_send`, [`take_into`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   afterwards ([`upload`]). The ready queue has its own lock. A queued
+//!   copy pins its sparse mapping through submission completion.
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -132,14 +133,8 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds. 1 MiB: at 4 MiB a 6 GB card's run had 764 MB of chunks
-/// mapped for 417-517 MB of pieces, a chunk staying for the last small
-/// piece in it; the mappings are made and undone behind an idle time
-/// (`crate::sparse`), so the churn stays small. (LarpCity PR #5692.)
-const CHUNK: u64 = 1 << 20;
-/// Free runs of a large buffer looked at for room in chunks that already
-/// have memory ([`State::held_fit`]) before the first fit is taken.
-const FIT_LOOK: usize = 128;
+/// buffer holds.
+pub(crate) const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -218,7 +213,7 @@ fn kind_of(vtable: usize) -> Kind {
 }
 
 struct Piece {
-    /// Which making this is (a copy queued for an older one is dropped).
+    /// Which making this is (an older upload still preparing cannot publish).
     id: u64,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
@@ -237,7 +232,7 @@ struct Piece {
     written: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
-    span: Option<crate::sparse::Span>,
+    span: Option<Arc<crate::sparse::Span>>,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
@@ -255,7 +250,7 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<Free>,
+    free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -265,7 +260,7 @@ struct Buffer {
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
-    Units(u32, u32, u32, Option<crate::sparse::Span>),
+    Units(u32, u32, u32, Option<Arc<crate::sparse::Span>>),
     /// An own buffer's slots.
     Own(u32),
 }
@@ -290,9 +285,6 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -303,75 +295,14 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Signalled when a submission took what waited.
+/// Only publication nests locks, always STATE then PENDING. In particular
+/// a host drain never waits for the piece table to become available.
+static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
+/// Signalled when a submission or cancellation made room in PENDING.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-const ABOVE_NORMAL: i32 = 1;
-const HIGHEST: i32 = 2;
-const NO_PRIORITY: i32 = 0x7fff_ffff;
-
-/// A thread under the frame's threads (below above-normal) holds the
-/// state at the highest priority, so a preempted holder does not stall
-/// the submission waiting on the lock.
-fn raised_from(priority: i32) -> Option<i32> {
-    (priority != NO_PRIORITY && priority < ABOVE_NORMAL).then_some(HIGHEST)
-}
-
-/// The thread's priority before it was raised, put back on drop.
-struct Raised(Option<i32>);
-
-impl Raised {
-    fn now() -> Raised {
-        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY};
-        // SAFETY: the current thread's pseudo handle.
-        unsafe {
-            let was = GetThreadPriority(GetCurrentThread());
-            match raised_from(was) {
-                Some(to) if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(to)).is_ok() => Raised(Some(was)),
-                _ => Raised(None),
-            }
-        }
-    }
-}
-
-impl Drop for Raised {
-    fn drop(&mut self) {
-        if let Some(was) = self.0 {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
-            // SAFETY: the current thread's pseudo handle.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(was)) };
-        }
-    }
-}
-
-/// The state's lock, held raised ([`raised_from`]). The lock is let go
-/// before the priority goes back.
-struct Held {
-    state: std::sync::MutexGuard<'static, Option<State>>,
-    _raised: Raised,
-}
-
-impl std::ops::Deref for Held {
-    type Target = Option<State>;
-
-    fn deref(&self) -> &Option<State> {
-        &self.state
-    }
-}
-
-impl std::ops::DerefMut for Held {
-    fn deref_mut(&mut self) -> &mut Option<State> {
-        &mut self.state
-    }
-}
-
-fn held() -> Held {
-    let raised = Raised::now();
-    Held { state: state(), _raised: raised }
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -392,6 +323,10 @@ impl State {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
     }
 
+    fn current(&self, address: u64, id: u64) -> Option<&Piece> {
+        self.pieces.get(&address).filter(|p| p.id == id)
+    }
+
     /// Live pieces whose system range meets `[a, b)`, by address.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
         let mut found = Vec::new();
@@ -399,6 +334,25 @@ impl State {
             let Some(there) = self.by_system.get(&part) else { continue };
             found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
         }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// The caller releases every returned address under the same lock.
+    /// Every piece indexed in a fully returned page overlaps the release.
+    /// Take its list once instead of filtering it again for each piece.
+    /// `release` still removes crossing pieces from neighbouring pages.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // Match meeting's order and release a piece spanning pages only once.
         found.sort_unstable();
         found.dedup();
         found
@@ -413,7 +367,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        free.give(first, n);
+                        give(free, first, n);
                     }
                     drop(span);
                 }
@@ -505,7 +459,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| Free::whole(UNITS));
+        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -527,14 +481,12 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = self.held_fit(n);
-        if found.is_none() {
-            for (&slot, b) in &mut self.buffers {
-                let Some(free) = b.free.as_mut() else { continue };
-                if let Some(first) = free.take(n) {
-                    found = Some((slot, first));
-                    break;
-                }
+        let mut found = None;
+        for (&slot, b) in &mut self.buffers {
+            let Some(free) = b.free.as_mut() else { continue };
+            if let Some(first) = take_units(free, n) {
+                found = Some((slot, first));
+                break;
             }
         }
         let (slot, first) = match found {
@@ -542,7 +494,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, free.take(n)?)
+                (slot, take_units(free, n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -552,7 +504,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        free.give(first, n);
+                        give(free, first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -561,31 +513,6 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
-    }
-
-    /// Room for `n` units in chunks of a reserved large buffer that have
-    /// memory already: its slot and first unit, taken. Each free run that
-    /// holds them is tried at its start and at its end (beside the next
-    /// piece), the first [`FIT_LOOK`] of a buffer. A piece placed so maps
-    /// nothing new, and the chunks a released piece left partly used fill
-    /// again before an empty one is mapped: the first fit alone took the
-    /// lowest free units, whether their chunk had memory or not.
-    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
-        let len = u64::from(n) * UNIT;
-        for (&slot, b) in &mut self.buffers {
-            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
-            let tries = fit_tries(free, n, FIT_LOOK);
-            if tries.is_empty() {
-                continue;
-            }
-            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
-            if let Some(i) = sparse.first_held(&ranges) {
-                let (run, at) = tries[i];
-                take_at(free, run, at, n);
-                return Some((slot, at));
-            }
-        }
-        None
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -679,7 +606,7 @@ fn make_upload(want: Want) -> Option<Made> {
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
 /// CPU writes them. `STATE` protects the table only: memory to be made (a
 /// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
-/// with the lock let go ([`make_upload`]), so that a submission's [`take`]
+/// with the lock let go ([`make_upload`]), so that a submission's [`take_into`]
 /// is not held up by a creation; then the lock is taken again and the cut
 /// made with the new memory, which replaces the current buffer only if that
 /// still lacks room (another cut may have made one meanwhile; the spare is
@@ -700,106 +627,30 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// Units per block of [`Free::longest`].
-const BLOCK: u32 = 4096;
-
-/// A large buffer's free units: first unit → units, apart; and per block
-/// of [`BLOCK`] units, the longest run starting in it, so a search skips
-/// blocks of slivers.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Free {
-    runs: BTreeMap<u32, u32>,
-    longest: Vec<u32>,
+/// `n` units from the first free run that has them.
+fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+    free.remove(&first);
+    if len > n {
+        free.insert(first + n, len - n);
+    }
+    Some(first)
 }
 
-impl Free {
-    fn whole(units: u32) -> Free {
-        let mut free = Free { runs: BTreeMap::new(), longest: vec![0; units.div_ceil(BLOCK) as usize] };
-        free.insert(0, units);
-        free
+/// Units `[first, first + n)` free again, joined with their neighbours.
+fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+    if let Some((&a, &len)) = free.range(..first).next_back()
+        && a + len == first
+    {
+        free.remove(&a);
+        first = a;
+        n += len;
     }
-
-    #[cfg(test)]
-    fn from_runs(runs: BTreeMap<u32, u32>) -> Free {
-        let mut free = Free::default();
-        for (first, len) in runs {
-            free.insert(first, len);
-        }
-        free
+    if let Some(&len) = free.get(&(first + n)) {
+        free.remove(&(first + n));
+        n += len;
     }
-
-    fn insert(&mut self, first: u32, len: u32) {
-        self.runs.insert(first, len);
-        let block = (first / BLOCK) as usize;
-        if block >= self.longest.len() {
-            self.longest.resize(block + 1, 0);
-        }
-        self.longest[block] = self.longest[block].max(len);
-    }
-
-    fn remove(&mut self, first: u32) -> Option<u32> {
-        let len = self.runs.remove(&first)?;
-        let block = first / BLOCK;
-        if self.longest[block as usize] == len {
-            let from = block * BLOCK;
-            self.longest[block as usize] =
-                self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
-        }
-        Some(len)
-    }
-
-    /// `n` units from the first free run that has them.
-    fn take(&mut self, n: u32) -> Option<u32> {
-        let block = self.longest.iter().position(|&len| len >= n)? as u32;
-        let (&first, &len) = self.runs.range(block * BLOCK..).find(|&(_, &len)| len >= n)?;
-        self.remove(first);
-        if len > n {
-            self.insert(first + n, len - n);
-        }
-        Some(first)
-    }
-
-    /// Units `[first, first + n)` free again, joined with their neighbours.
-    fn give(&mut self, mut first: u32, mut n: u32) {
-        if let Some((&a, &len)) = self.runs.range(..first).next_back()
-            && a + len == first
-        {
-            self.remove(a);
-            first = a;
-            n += len;
-        }
-        if let Some(len) = self.remove(first + n) {
-            n += len;
-        }
-        self.insert(first, n);
-    }
-}
-
-/// Where `n` units may go, from the first `most` free runs that hold them:
-/// (the run's first unit, the first unit taken), at the run's start and,
-/// where it is longer, at its end.
-fn fit_tries(free: &Free, n: u32, most: usize) -> Vec<(u32, u32)> {
-    let mut tries = Vec::new();
-    for (&run, &len) in free.runs.iter().filter(|&(_, &len)| len >= n).take(most) {
-        tries.push((run, run));
-        if len > n {
-            tries.push((run, run + len - n));
-        }
-    }
-    tries
-}
-
-/// Units `[at, at + n)` taken from the free run that starts at `run` (and
-/// holds them): what is left of the run before and after them stays free.
-fn take_at(free: &mut Free, run: u32, at: u32, n: u32) {
-    let Some(len) = free.remove(run) else { return };
-    debug_assert!(run <= at && at + n <= run + len);
-    if at > run {
-        free.insert(run, at - run);
-    }
-    if run + len > at + n {
-        free.insert(at + n, run + len - at - n);
-    }
+    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -824,7 +675,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = held().as_mut()
+        if let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
             s.release(old);
@@ -838,7 +689,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let (address, id) = {
-        let mut g = held();
+        let mut g = state();
         let s = g.get_or_insert_with(State::default);
         s.settle();
         // The same object made again with no end between: its piece is
@@ -847,21 +698,22 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.release(old);
             add(REMADE, 1);
         }
-        let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
-            add(OVER_LIVE, 1);
-            let twice: usize = meeting
-                .iter()
-                .filter_map(|a| s.pieces.get(a))
-                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                .max()
-                .unwrap_or(0);
-            add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = s.pieces.get(old) {
-                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+        #[cfg(feature = "diagnostics")]
+        {
+            let meeting = s.meeting(system, system + len.max(1));
+            if !meeting.is_empty() {
+                add(OVER_LIVE, 1);
+                let twice: usize = meeting
+                    .iter()
+                    .filter_map(|a| s.pieces.get(a))
+                    .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                    .max()
+                    .unwrap_or(0);
+                add(OVER_BYTES, twice as u64);
+                for old in &meeting {
+                    if let Some(p) = s.pieces.get(old) {
+                        made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                    }
                 }
             }
         }
@@ -885,7 +737,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
-                span,
+                span: span.map(Arc::new),
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
@@ -909,7 +761,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let mut g = held();
+    let mut g = state();
     if let Some(s) = g.as_mut() {
         s.release(address);
     }
@@ -923,7 +775,7 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = held();
+    let mut g = state();
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
@@ -936,18 +788,17 @@ pub fn ended(object: usize, system: usize) {
 }
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
+/// piece `id` at `address`. Only publish if the same piece is still live
+/// after preparing the upload.
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
+    let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -955,64 +806,328 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
-    let mut g = held();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
-        return;
-    };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let g = state();
+    let Some(s) = g.as_ref() else { return };
+    let Some(piece) = s.current(address, id) else { return };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return };
+    let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
-        to,
+        to: destination.resource.clone(),
         from: buffer,
         offset,
-        at: offset_in + at,
+        at: piece.offset + at,
         len: len as u64,
-    });
+    };
+    // Do not let release or reuse intervene between validation and publication.
+    reservation.publish(copy, piece.span.clone());
+    drop(g);
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
-        add(WAITS, 1);
+/// Only queued bytes leave with a drain. Other producers may still be
+/// preparing uploads outside both locks (#3009).
+struct PendingUploads<R = ID3D12Resource, S = crate::sparse::Span> {
+    copies: Vec<crate::host::CopyUp<R>>,
+    // A resource reference alone cannot prevent an unsent mapping from
+    // disappearing when a piece is released before the first drain.
+    holds: Vec<Arc<S>>,
+    preparing: u64,
+    queued: u64,
+}
+
+impl<R, S> PendingUploads<R, S> {
+    const fn new() -> Self {
+        Self { copies: Vec::new(), holds: Vec::new(), preparing: 0, queued: 0 }
+    }
+
+    fn outstanding(&self) -> u64 {
+        self.preparing.saturating_add(self.queued)
+    }
+
+    fn busy(&self, len: u64) -> bool {
+        let pending = self.outstanding();
+        pending != 0 && pending.saturating_add(len) > MOST
+    }
+}
+
+/// Declared before the final table guard in go_up. A stale piece, failed
+/// upload or unwind cancels the charge after releasing both locks.
+struct PreparingGuard<'a, R, S> {
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+}
+
+impl<R, S> PreparingGuard<'_, R, S> {
+    fn publish(&mut self, copy: crate::host::CopyUp<R>, hold: Option<Arc<S>>) {
+        debug_assert_eq!(self.len, copy.len);
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Reserve both before appending either, so unwind cannot leave an
+        // uncharged copy or a copy without its sparse mapping.
+        p.copies.reserve(1);
+        if let Some(span) = hold {
+            p.holds.reserve(1);
+            p.holds.push(span);
+        }
+        p.copies.push(copy);
+        p.preparing -= self.len;
+        p.queued += self.len;
+        self.len = 0;
+    }
+}
+
+impl<R, S> Drop for PreparingGuard<'_, R, S> {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).preparing -= self.len;
+            self.drained.notify_all();
+        }
+    }
+}
+
+fn reserve<'a, R, S>(
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+    on_wait: impl FnOnce(),
+) -> PreparingGuard<'a, R, S> {
+    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if p.busy(len) {
+        on_wait();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while p.busy(len) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            p = drained.wait_timeout(p, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    p.preparing += len;
+    PreparingGuard { pending, drained, len }
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+fn try_settle(table: &Mutex<Option<State>>) {
+    let mut g = match table.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    if let Some(s) = g.as_mut() {
+        s.settle();
     }
 }
 
-/// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
-    if had != 0 {
-        DRAINED.notify_all();
+/// Take every copy published before the swap, even if maintenance had
+/// to skip a busy piece table. The caller returns empty scratch vectors.
+pub(crate) fn take_into(copies: &mut Vec<crate::host::CopyUp>, holds: &mut Vec<Arc<crate::sparse::Span>>) {
+    drain_into(&STATE, &PENDING, &DRAINED, copies, holds);
+}
+
+fn drain_into<R, S>(
+    table: &Mutex<Option<State>>,
+    pending: &Mutex<PendingUploads<R, S>>,
+    drained: &Condvar,
+    copies: &mut Vec<crate::host::CopyUp<R>>,
+    holds: &mut Vec<Arc<S>>,
+) {
+    debug_assert!(copies.is_empty() && holds.is_empty());
+    try_settle(table);
+    let bytes = {
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(copies, &mut p.copies);
+        std::mem::swap(holds, &mut p.holds);
+        std::mem::take(&mut p.queued)
+    };
+    if bytes != 0 {
+        drained.notify_all();
     }
-    copies
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    type Queue = PendingUploads<u64, ()>;
+
+    fn copy(from: u64, len: u64) -> crate::host::CopyUp<u64> {
+        crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from, offset: 0, at: 0, len }
+    }
+
+    #[test]
+    fn submission_only_releases_queued_bytes_while_producer_prepares() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, 192 << 20, || unreachable!());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut fast = reserve(&pending, &drained, 64 << 20, || unreachable!());
+                fast.publish(copy(1, 64 << 20), None);
+                {
+                    let p = pending.lock().unwrap();
+                    assert_eq!(p.outstanding(), MOST);
+                    assert!(p.busy(1));
+                }
+                let mut copies = Vec::new();
+                for bytes in [64 << 20, 0] {
+                    drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+                    assert_eq!(copies.drain(..).map(|c| c.len).sum::<u64>(), bytes);
+                }
+                let p = pending.lock().unwrap();
+                assert_eq!(p.outstanding(), 192 << 20);
+                assert!(!p.busy(64 << 20));
+                assert!(p.busy((64 << 20) + 1));
+                assert!(p.busy(u64::MAX));
+            });
+        });
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn cancellation_wakes_blocked_producer_on_oom_stale_piece_and_unwind() {
+        for reason in ["oom", "stale", "panic"] {
+            let pending = Mutex::new(Queue::new());
+            let drained = Condvar::new();
+            let (waiting, ready) = mpsc::channel();
+            let (done, woke) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let guard = reserve(&pending, &drained, MOST, || unreachable!());
+                scope.spawn(|| {
+                    let _next = reserve(&pending, &drained, 1, || waiting.send(()).unwrap());
+                    done.send(()).unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                let result = std::panic::catch_unwind(move || {
+                    let _guard = guard;
+                    if reason == "oom" {
+                        return;
+                    }
+                    let table = Mutex::new(State::default());
+                    let mut s = table.lock().unwrap();
+                    tests::insert(&mut s, UNIT, 0, 1);
+                    s.release(UNIT);
+                    tests::insert(&mut s, UNIT, 0, 1);
+                    s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+                    assert!(s.current(UNIT, UNIT).is_none());
+                    assert!(s.current(UNIT, UNIT + 1).is_some());
+                    if reason == "panic" {
+                        panic!("cancel during preparation");
+                    }
+                });
+                assert_eq!(result.is_err(), reason == "panic");
+                woke.recv_timeout(Duration::from_millis(750)).unwrap();
+            });
+            let p = pending.lock().unwrap();
+            assert_eq!((p.preparing, p.queued), (0, 0));
+            assert!(p.copies.is_empty() && p.holds.is_empty());
+        }
+    }
+
+    #[test]
+    fn lone_oversize_and_soft_timeout_keep_later_batch_charged() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, MOST + 1, || unreachable!());
+        let mut copies = Vec::new();
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert!(copies.is_empty());
+        let start = Instant::now();
+        let mut later = reserve(&pending, &drained, 1, || {});
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        later.publish(copy(1, 1), None);
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 1);
+        assert!(pending.lock().unwrap().busy(MOST));
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies[0].len, 1);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn paused_table_owner_cannot_block_ready_drain_and_late_publication() {
+        let mut s = State::default();
+        s.resting.push_back((0, Rest::Units(0, 0, 1, None)));
+        s.resting.push_back((u64::MAX, Rest::Units(0, 1, 1, None)));
+        let table = Mutex::new(Some(s));
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        reserve(&pending, &drained, 7, || unreachable!()).publish(copy(1, 7), None);
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut late = reserve(&pending, &drained, 9, || unreachable!());
+            let g = table.lock().unwrap();
+            scope.spawn(|| {
+                let mut copies = Vec::with_capacity(16);
+                drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+                sent.send(copies).unwrap();
+            });
+            // A blocking maintenance lock would time out here. Unwinding
+            // releases the table before the scope joins its worker.
+            let first = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!((first[0].from, first[0].len), (1, 7));
+            assert_eq!(g.as_ref().unwrap().resting.len(), 2);
+            assert_eq!(pending.lock().unwrap().outstanding(), 9);
+            late.publish(copy(2, 9), None);
+            drop(g);
+        });
+        let mut copies = Vec::new();
+        drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].from, copies[0].len), (2, 9));
+        assert!(copies.capacity() >= 16);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+        let g = table.lock().unwrap();
+        let resting = &g.as_ref().unwrap().resting;
+        assert_eq!(resting.len(), 1);
+        assert_eq!(resting[0].0, u64::MAX);
+    }
+
+    #[test]
+    fn empty_drain_reclaims_finished_releases_without_another_make() {
+        let mut s = State::default();
+        for first in 0..2048 {
+            s.resting.push_back((0, Rest::Units(0, first, 1, None)));
+        }
+        let table = Mutex::new(Some(s));
+        let pending = Mutex::new(Queue::new());
+        let mut copies = Vec::new();
+        drain_into(&table, &pending, &Condvar::new(), &mut copies, &mut Vec::new());
+        assert!(copies.is_empty());
+        assert!(table.lock().unwrap().as_ref().unwrap().resting.is_empty());
+    }
+
+    #[test]
+    fn released_sparse_mapping_survives_reuse_and_fifo_drain_until_retirement() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let old = Arc::new(());
+        let mapping = Arc::downgrade(&old);
+        let new = Arc::new(());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                reserve(&pending, &drained, 8, || unreachable!()).publish(copy(1, 8), Some(old.clone()));
+            });
+        });
+        drop(old); // Last logical piece released and settled before the first drain.
+        assert_eq!(mapping.strong_count(), 1);
+        reserve(&pending, &drained, 4, || unreachable!()).publish(copy(2, 4), Some(new.clone()));
+        assert_eq!(pending.lock().unwrap().queued, 12);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 1, 8), (42, 2, 4)]);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+        assert_eq!(holds.len(), 2);
+        assert!(Arc::ptr_eq(&holds[1], &new));
+        drop(copies);
+        assert_eq!(mapping.strong_count(), 1);
+        drop(holds); // Completion releases the retired batch.
+        assert!(mapping.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&new), 1);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -1023,7 +1138,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         return;
     }
     let found: Vec<(u64, u64, usize, usize, u64)> = {
-        let mut g = held();
+        let mut g = state();
         let Some(s) = g.as_mut() else { return };
         let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
@@ -1058,11 +1173,101 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = held();
+    let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.take_for_release(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn insert(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|(_, rest)| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("expected a piece of the shared buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn partial_page_release_preserves_unrelated_pieces() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 0, 4096);
+        insert(&mut s, 32 * UNIT, 4096, 4096);
+        insert(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+
+    #[test]
+    fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
+        let mut s = State::default();
+        for i in (0..2048).rev() {
+            insert(&mut s, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+        }
+        let expected = s.meeting(0, 3 * REACH);
+        assert_eq!(expected.len(), 2048);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected);
+        assert!(s.by_system.is_empty());
+        for address in expected {
+            s.release(address);
+        }
+        assert_eq!(s.resting.len(), 2048);
+        assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
 }
 
@@ -1297,6 +1502,7 @@ mod at {
     pub(super) const MADE_BYTES: usize = 3;
     #[cfg(feature = "diagnostics")]
     pub(super) const MADE_US: usize = 4;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -1333,6 +1539,7 @@ mod at {
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
@@ -1524,16 +1731,16 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting) = state().as_ref().map_or((0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
         )
     });
+    let waiting = PENDING.lock().unwrap_or_else(|e| e.into_inner()).outstanding();
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
@@ -1686,29 +1893,5 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
-    }
-}
-
-#[cfg(test)]
-mod held_fit_tests {
-    use super::{Free, fit_tries, take_at};
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
-        // Runs: 0..4, 10..30, 40..42 (too short for 3).
-        let mut free = Free::from_runs(BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
-        assert_eq!(fit_tries(&free, 3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
-        assert_eq!(fit_tries(&free, 3, 1), vec![(0, 0), (0, 1)]);
-        // Taken at a run's end: the start stays free; in its middle: both sides.
-        take_at(&mut free, 10, 27, 3);
-        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
-        take_at(&mut free, 10, 12, 3);
-        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
-        // Given back, the units join their neighbours again.
-        free.give(12, 3);
-        free.give(27, 3);
-        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
-        assert_eq!(free.take(5), Some(10));
     }
 }

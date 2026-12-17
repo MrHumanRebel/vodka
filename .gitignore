@@ -39,3 +39,16 @@ node_modules/
 *.vkt
 *.vkt.*.partial
 /replay-output/
+
+# Private instructions, outcomes and generated cache data.
+!/AGENTS.md
+/AGENTS.local.md
+/CLAUDE.local.md
+/.agents/local/
+/evals/runs/
+/pipelines/
+/shaders-cache/
+/warm-manifest-v1.bin
+/warm-manifest-v2-*.bin
+/blobs/
+/blobs-*/

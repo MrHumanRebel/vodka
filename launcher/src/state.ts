@@ -41,6 +41,7 @@ class LauncherState {
   process: DiagnosticStatus | undefined
   starting = false
   stopping = false
+  editingProfile = false
   runtimeBusy = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined
@@ -54,6 +55,7 @@ class LauncherState {
   runtimesChecked = false
   runtimeRequest = 0
   settingsRequest = 0
+  pendingPaths: Set<Promise<boolean>> | undefined
   cacheEdit: CacheEdit | undefined
   cacheWrite: { value: string; done: Promise<void> } | undefined
   configQueue: Promise<void> = Promise.resolve()

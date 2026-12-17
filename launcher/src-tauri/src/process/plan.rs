@@ -64,6 +64,17 @@ pub(super) fn planned(
     kind: Kind,
     translate: bool,
 ) -> Result<Command> {
+    planned_with_writes(ctx, config, root, kind, translate, true)
+}
+
+fn planned_with_writes(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    translate: bool,
+    write: bool,
+) -> Result<Command> {
     let warp = ctx.warp();
     let create = |write| -> Result<Command> {
         let mut child = build(ctx, config, root, kind, warp.as_deref(), write)?;
@@ -77,5 +88,59 @@ pub(super) fn planned(
             return Ok(dry);
         }
     }
-    create(true)
+    create(write)
+}
+
+#[cfg(windows)]
+pub(super) fn playtest_command(mut config: Config, kind: Kind, vendor: u32) -> Result<Command> {
+    // Match Config::load's Windows launch migrations without saving the preview.
+    // Validation below rejects unsupported languages instead of guessing a fallback.
+    let exe = std::env::current_exe()?;
+    crate::platform::migrate_core(&mut config.paths, exe.parent());
+    let workers = &mut config.launch.subrender_workers;
+    if *workers != 0 {
+        *workers = (*workers).clamp(5, 8);
+    }
+    config.launch.rt = "hardware".into();
+    config.validate()?;
+    if kind == Kind::Shaders {
+        config.launch.prepare_mode = "full".into();
+    }
+    let ctx = LaunchContext::new(&mut config, kind)?;
+    let root = runtime_dir(&config.paths.larp_exe)?;
+    configure_for_vendor(&mut config, kind, Some(vendor))?;
+    planned_with_writes(&ctx, &config, &root, kind, false, false)
+}
+
+// Read the saved configuration without settings writes or UI startup.
+// Command::get_envs includes explicit removals and never enumerates inherited values.
+#[cfg(windows)]
+pub(crate) fn export_playtest_plan() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    ensure!(args.len() == 1, "Expected a launcher settings directory");
+    let config = Config::read_saved(Path::new(&args[0]))?.context("No saved settings")?;
+    let hardware = crate::hardware::detect();
+    let vendor = hardware.vendor_id.context("Unknown graphics adapter")?;
+    ensure!(matches!(vendor, 0x10de | 0x1002), "Unsupported vendor");
+    let command = |kind| -> Result<_> {
+        let cmd = playtest_command(config.clone(), kind, vendor)?;
+        let utf8 = |s: &std::ffi::OsStr| s.to_str().map(str::to_owned).context("Non-UTF8 plan");
+        let mut env = std::collections::BTreeMap::new();
+        for (key, value) in cmd.get_envs() {
+            env.insert(utf8(key)?, value.map(utf8).transpose()?);
+        }
+        Ok(serde_json::json!({
+            "program": utf8(cmd.get_program())?,
+            "cwd": cmd.get_current_dir().context("No working directory")?,
+            "args": cmd.get_args().map(utf8).collect::<Result<Vec<_>>>()?,
+            "env": env
+        }))
+    };
+    let plan = serde_json::json!({
+        "adapter": hardware.gpu.context("Missing adapter name")?,
+        "prepare": command(Kind::Shaders)?,
+        "localWarm": command(Kind::Play)?
+    });
+    serde_json::to_writer(std::io::stdout().lock(), &plan)?;
+    Ok(())
 }

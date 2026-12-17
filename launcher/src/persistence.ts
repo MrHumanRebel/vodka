@@ -1,10 +1,10 @@
 import { segmentedTitleControls, titleSwitchOff } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
-import { el, formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
+import { el, formatChoiceLabel, frameGenerationOptions, isLaunchModified, settingValue } from './render'
 import { vendor } from './runtimePlan'
 import { state } from './state'
-import { type LinuxOptions, type Values } from './types'
+import type { LaunchOptions, LinuxOptions, Values } from './types'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 
@@ -24,8 +24,28 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
 
 type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
 
+function forkDefaultProfile(): void {
+  const names = Object.keys(state.config.profiles).map(name => name.toLowerCase())
+  let index = 1
+  while (names.includes(`profile ${index}`)) index++
+  state.config.activeProfile = `Profile ${index}`
+  views.refreshProfileControls()
+}
+
 function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
   if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
+  const localLaunchKeys = new Set<string>([
+    'mfgUnlocker',
+    'ultimateEdition',
+    'viceCityPack',
+    'gameLanguage',
+    'disableNativeMods',
+    'autoMinimize',
+    'gpuCrashDiagnostics',
+  ])
+  if (state.config.activeProfile === 'Default' && Object.keys(state.boot.defaultLaunch)
+    .some(key => !localLaunchKeys.has(key) && isLaunchModified(key as keyof LaunchOptions))) forkDefaultProfile()
+  const duringProfileEdit = !!state.editingProfile
   const snapshot = structuredClone(state.config)
   state.saveError = undefined
   state.savingCount++
@@ -33,6 +53,11 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
   const write = state.configQueue.then(async () => {
     // Resolve staged fields when the queued write starts. A failed edit must
     // never redirect an update or leak into a later, unrelated save.
+    if (duringProfileEdit) {
+      snapshot.activeProfile = state.config.activeProfile
+      snapshot.profiles = structuredClone(state.config.profiles)
+      snapshot.launch = structuredClone(state.config.launch)
+    }
     snapshot.paths.cacheDir = state.config.paths.cacheDir
     snapshot.paths.larpExe = state.config.paths.larpExe
     snapshot.paths.gameDir = state.config.paths.gameDir
@@ -90,7 +115,13 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   const request = ++state.settingsRequest
   updateSyncPill()
   const dataDir = state.config.paths.dataDir
-  const write = state.settingsQueue.then(() => invoke<Values>('save_settings', { dataDir, changes: batch }))
+  const write = state.settingsQueue.then(async () => {
+    if (state.config.activeProfile === 'Default' && Object.values(batch).some(value => value !== 'default')) {
+      forkDefaultProfile()
+      await saveConfig()
+    }
+    return invoke<Values>('save_settings', { dataDir, changes: batch })
+  })
   let failed = false
   state.settingsQueue = write
     .then(result => {

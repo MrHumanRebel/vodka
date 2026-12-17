@@ -1,9 +1,18 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub(crate) use crate::platform::detect;
 pub(crate) use detect as for_diagnostics;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdditionalAdapter {
+    pub gpu: String,
+    pub vram_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
@@ -13,6 +22,10 @@ pub struct Hardware {
     pub logical_cores: usize,
     pub os: String,
     pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) additional_adapters: Vec<AdditionalAdapter>,
 }
 
 pub(crate) fn architecture(name: Option<&str>) -> String {
@@ -67,6 +80,26 @@ fn adapter_family(adapter: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_json_round_trips_with_and_without_driver_version() {
+        let mut json = serde_json::json!({
+            "gpu": "RTX 3070", "arch": "ampere", "vendorId": 0x10de,
+            "vramBytes": 8589934592u64, "logicalCores": 8, "os": "Windows",
+            "driver": "572.42",
+        });
+        let old: Hardware = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.driver_version.is_none());
+        assert_eq!(serde_json::to_value(old).unwrap(), json);
+
+        json["driverVersion"] = "32.0.15.7242 (NVIDIA 572.42)".into();
+        json["additionalAdapters"] = serde_json::json!([
+            {"gpu": "Intel Arc", "vramBytes": 0, "driverVersion": "32.0.101.6559"},
+            {"gpu": "Other", "vramBytes": 1024},
+        ]);
+        let current: Hardware = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(current).unwrap(), json);
+    }
 
     #[test]
     fn adapter_names_identify_only_known_families() {
@@ -126,6 +159,8 @@ mod tests {
                 logical_cores: 8,
                 os: "Windows".into(),
                 driver: None,
+                driver_version: None,
+                additional_adapters: vec![],
             };
             let json = serde_json::to_value(hardware).unwrap();
             assert_eq!(json["gpu"].as_str(), name);

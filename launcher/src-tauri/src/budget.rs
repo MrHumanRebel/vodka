@@ -6,6 +6,8 @@ use crate::{Config, hardware::Hardware, settings::Values};
 use serde::Serialize;
 
 const TIGHT_MARGIN: u64 = 55;
+const MINIMUM_VRAM_ADVICE: &str =
+    "Below 8 GB minimum VRAM. Settings are already trimmed as low as possible.";
 
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct Segment {
@@ -229,7 +231,7 @@ pub(crate) fn evaluate_config_fit(hw: &Hardware, config: &Config, settings: &Val
     let mut values = settings.clone();
     #[cfg(target_os = "linux")]
     values.extend(config.linux.pins.clone());
-    let fit = measure(hw, config, &values);
+    let mut fit = measure(hw, config, &values);
     if fit.verdict == "fits" {
         return fit;
     }
@@ -273,10 +275,23 @@ pub(crate) fn evaluate_config_fit(hw: &Hardware, config: &Config, settings: &Val
         actions.push(TrimAction { key, value });
         updated = Some(measure(hw, &next, &values));
     }
-    ConfigFit {
-        trim_actions: actions,
-        ..fit
+    // Match Play's first reason, allowing nominal 8 GB cards down to 7.5 GiB.
+    if fit.verdict == "over"
+        && actions.is_empty()
+        && hw
+            .vram_bytes
+            .is_some_and(|bytes| bytes < 7680 * 1024 * 1024)
+    {
+        fit.reasons.insert(
+            0,
+            Reason {
+                key: MINIMUM_VRAM_ADVICE,
+                params: vec![],
+            },
+        );
     }
+    fit.trim_actions = actions;
+    fit
 }
 
 #[cfg(test)]
@@ -293,6 +308,8 @@ mod tests {
             logical_cores: 8,
             os: String::new(),
             driver: None,
+            driver_version: None,
+            additional_adapters: vec![],
         }
     }
 
@@ -331,6 +348,38 @@ mod tests {
             let keys: Vec<_> = fit.trim_actions.iter().map(|a| a.key).collect();
             assert_eq!(serde_json::json!(keys), case["trim"], "{name}");
             assert!(fit.reasons.len() <= 3);
+        }
+    }
+
+    #[test]
+    fn below_minimum_advice_only_when_over_and_out_of_trims() {
+        let mut config = Config::default();
+        config.launch.console = "series-s".into();
+        #[cfg(target_os = "linux")]
+        config.linux.pins.clear();
+        let hw = adapter("GeForce RTX 2060", 6.0);
+        let mut values = Values::from([("texture_detail".into(), "2 levels down".into())]);
+        let before = evaluate_config_fit(&hw, &config, &values);
+        assert_eq!(before.verdict, "over");
+        assert_eq!(before.trim_actions.len(), 1);
+        assert_eq!(before.trim_actions[0].key, "upscaler_mode");
+        assert_ne!(before.reasons[0].key, MINIMUM_VRAM_ADVICE);
+
+        values.insert("upscaler_mode".into(), "performance".into());
+        let after = evaluate_config_fit(&hw, &config, &values);
+        assert_eq!(after.verdict, "over");
+        assert_eq!((after.estimated_gb, after.budget_gb), (5.4, 5.28));
+        assert!(after.trim_actions.is_empty());
+        assert_eq!(after.reasons[0].key, MINIMUM_VRAM_ADVICE);
+        assert!(after.reasons[0].params.is_empty());
+        assert_eq!(after.reasons[1].params, ["5.28"]);
+
+        config.launch.resolution = "7680x4320".into();
+        for memory in [7.5, 8.0] {
+            let fit = evaluate_config_fit(&adapter("GeForce RTX 3070", memory), &config, &values);
+            assert_eq!(fit.verdict, "over");
+            assert!(fit.trim_actions.is_empty());
+            assert_ne!(fit.reasons[0].key, MINIMUM_VRAM_ADVICE);
         }
     }
 

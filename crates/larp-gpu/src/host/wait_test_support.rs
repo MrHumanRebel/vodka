@@ -84,14 +84,10 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     let ordered = host.tiles_after_copies();
     host.tiles_send(false, |graphics| {
-        let waited = host.copy_waited[crate::queues::GRAPHICS].published.load(Ordering::Acquire);
+        let waited = host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS];
         assert_eq!(waited == pending, ordered, "new mapping copy policy");
         unsafe { graphics.Signal(&progress, 1) }.unwrap()
     });
-    // A repeat may reuse the enqueued wait, but must not pass the gated copy.
-    let before = COPY_WAITS[0].load(Ordering::Relaxed);
-    host.tiles_send(false, |_| {});
-    assert_eq!(COPY_WAITS[0].load(Ordering::Relaxed), before);
     if !ordered {
         wait_for_marker(&progress, 1);
     }
@@ -99,7 +95,7 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     host.tiles_send(true, |graphics| {
         assert_eq!(
-            host.copy_waited[crate::queues::GRAPHICS].published.load(Ordering::Acquire),
+            host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
             pending,
             "the unmap reached the graphics queue before the copy wait"
         );
@@ -155,7 +151,7 @@ fn sparse_idle_geometry_unmap_orders_later_copy() {
     assert!(hardware_adapter(&desc), "requires a hardware adapter");
     let setting = std::env::var("LARP_TILES_AFTER_COPIES").ok();
     let ordered = match setting.as_deref().map(str::trim) {
-        None => desc.VendorId == 0x1002,
+        None => crate::vendor::Vendor::from(desc.VendorId) == crate::vendor::Vendor::Amd,
         Some("0") => false,
         Some("1") => true,
         _ => panic!("unset LARP_TILES_AFTER_COPIES or use 0 or 1"),

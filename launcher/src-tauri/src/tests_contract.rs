@@ -70,6 +70,7 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 fn empty_config_has_the_windows_wire_defaults() {
     let defaults: serde_json::Value = serde_json::from_str(
         r#"{
+        "activeProfile": "Default", "profiles": {},
         "language": "auto",
         "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},

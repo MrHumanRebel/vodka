@@ -2,7 +2,7 @@
 //! row of the performance panel, F9, and of the settings menu, F10), and
 //! alerts in the middle of the top of the picture for problems the player
 //! can fix: the card's memory full, the PC's memory (RAM and pagefile) or
-//! the shared GPU memory nearly gone, and heavy shader compilation in the
+//! the shared GPU memory nearly gone, and a large pipeline backlog in the
 //! world.
 //!
 //! Adapted conceptually from TrustNo1/Darner at revision `04007a3`,
@@ -19,13 +19,13 @@
 //! layer's own atomics, never on the recording threads. Healthy with
 //! `perf_alerts = auto` (the default) nothing is shown, so the present
 //! still reads one flag. An alert shows only after its problem lasted
-//! [`SUSTAIN`] ([`SHADERS_SUSTAIN`] for shader compilation) and clears
+//! [`SUSTAIN`] ([`SHADERS_SUSTAIN`] for pending pipelines) and clears
 //! after [`RECOVER`] without it, so a single slow sample never pops
 //! anything up. While it clears it keeps saying what raised it. After
 //! clearing, only that kind of alert waits out [`COOLDOWN`] before it
 //! can start building up again. The limiter remains live.
 //!
-//! Full memory and compilation count as problems only when they hurt: a
+//! Full memory and a pipeline backlog count as problems only when they hurt: a
 //! card nearly full or a few pipelines queued while the frames keep to
 //! the cap (or to [`UNCAPPED_IMPAIRED`] without one) raise nothing, and
 //! the limiter stays `FPS cap`. Only the card past its budget (Windows
@@ -54,7 +54,7 @@ pub const DISMISS_KEY: &str = "F11";
 pub const TICK: Duration = Duration::from_millis(500);
 /// A memory problem lasts this long before its alert shows.
 pub const SUSTAIN: Duration = Duration::from_secs(5);
-/// Heavy shader compilation lasts this long before its alert shows.
+/// A large pipeline backlog lasts this long before its alert shows.
 pub const SHADERS_SUSTAIN: Duration = Duration::from_secs(3);
 /// An alert clears after its problem is gone this long.
 pub const RECOVER: Duration = Duration::from_secs(3);
@@ -287,7 +287,7 @@ pub enum Diagnosis {
     CpuBound { busy: f32, frame_generation: bool },
 }
 
-/// Classifies `s`: the card's memory, then the PC's, then compilation,
+/// Classifies `s`: the card's memory, then the PC's, then pending pipelines,
 /// the frame cap, and last which of the GPU and the CPU the frames wait on.
 pub fn diagnose(s: &AdvisorSample) -> Diagnosis {
     if vram_full(s) {
@@ -507,7 +507,7 @@ impl Diagnosis {
             Diagnosis::LowMemory { left, shared: true } => {
                 format!("LOW MEMORY ({:.1} GB shared GPU left) - close background apps", gb(left))
             }
-            Diagnosis::CompilingShaders { left } => format!("Compiling shaders ({left} left)"),
+            Diagnosis::CompilingShaders { left } => format!("Preparing pipelines ({left} left)"),
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
                 format!("Capped at {cap} FPS (F10 -> Frame-rate cap)")
             }
@@ -540,7 +540,8 @@ impl Diagnosis {
             Diagnosis::VramFull { usage: None, .. } => "VRAM full".into(),
             Diagnosis::LowMemory { left, shared: false } => format!("RAM {:.1} GB left", gb(left)),
             Diagnosis::LowMemory { left, shared: true } => format!("shared {:.1} GB left", gb(left)),
-            Diagnosis::CompilingShaders { left } => format!("shaders {} left", left.min(99_999)),
+            Diagnosis::CompilingShaders { left } if left > 999_999 => "999k+ pipelines left".into(),
+            Diagnosis::CompilingShaders { left } => format!("{left} pipelines left"),
             Diagnosis::FrameCap { cap } => format!("FPS cap {cap}"),
             Diagnosis::GpuBound { busy, .. } => format!("GPU {busy:.0}% busy"),
             Diagnosis::CpuBound { busy, .. } => format!("CPU (GPU {busy:.0}%)"),
@@ -615,7 +616,7 @@ pub enum Cause {
 }
 
 /// Which alerts' problems `s` has, by [`AlertKind`], and their figures.
-/// Shader compilation under the startup hold has its own progress bar.
+/// Pipeline preparation under the startup hold has its own progress bar.
 pub fn conditions(s: &AdvisorSample) -> [Option<Cause>; KINDS.len()] {
     let vram = vram_full(s).then_some(Cause::Vram { usage: s.vram, fix: vram_fix(s) });
     // Each cause sustains and recovers independently. A single shared-memory
@@ -805,8 +806,8 @@ pub fn alert_lines(cause: Cause) -> [String; 3] {
             MEMORY_FIX,
         ),
         Cause::Shaders { left } => (
-            format!("COMPILING SHADERS ({left} left) - brief stutters or pop-in until done"),
-            "Tip: Clears automatically; run Shader Preparation in the launcher to avoid this",
+            format!("PREPARING PIPELINES ({left} left) - brief stutters or pop-in possible"),
+            "Tip: The queue clears automatically. Shader Preparation may help on the next run.",
         ),
     };
     [what, fix.to_owned(), format!("{DISMISS_KEY} to dismiss  |  F10 -> HDR & FX -> Perf Alerts to disable")]
@@ -1641,7 +1642,7 @@ mod tests {
         let shared = Cause::SharedFull { usage: Usage { used: 15 * GB, budget: 16 * GB } };
         assert!(alert_lines(shared)[0].starts_with("GPU SHARED MEMORY NEARLY FULL (15.0 / 16.0 GB)"));
         let shaders = Cause::Shaders { left: 42 };
-        assert_eq!(alert_lines(shaders)[0], "COMPILING SHADERS (42 left) - brief stutters or pop-in until done");
+        assert_eq!(alert_lines(shaders)[0], "PREPARING PIPELINES (42 left) - brief stutters or pop-in possible");
         // The largest figures still fit the banner.
         let big = Usage { used: 99_999 * GB / 10, budget: 99_999 * GB / 10 };
         for cause in [
@@ -1678,7 +1679,7 @@ mod tests {
             cases.push(Diagnosis::LowMemory { left: bytes, shared: false });
             cases.push(Diagnosis::LowMemory { left: bytes, shared: true });
         }
-        cases.extend([1, 42, 99_999, u64::MAX].map(|left| Diagnosis::CompilingShaders { left }));
+        cases.extend([1, 42, 99_999, 999_999, u64::MAX].map(|left| Diagnosis::CompilingShaders { left }));
         cases.extend([20, 30, 40, 60, 240].map(|cap| Diagnosis::FrameCap { cap }));
         cases.push(diagnose(&s));
         for d in cases {
@@ -1700,7 +1701,8 @@ mod tests {
             Diagnosis::VramFull { usage: usage(146 * GB / 10, 148 * GB / 10), fix }.summary(),
             "VRAM FULL (14.6/14.8 GB) - lower Texture detail or DLSS"
         );
-        assert_eq!(Diagnosis::CompilingShaders { left: 42 }.summary(), "Compiling shaders (42 left)");
+        assert_eq!(Diagnosis::CompilingShaders { left: 42 }.summary(), "Preparing pipelines (42 left)");
+        assert_eq!(Diagnosis::CompilingShaders { left: 42 }.short(), "42 pipelines left");
         // Under the highest cap F10 offers, raising it helps; at it, not.
         assert_eq!(Diagnosis::FrameCap { cap: 30 }.summary(), "FPS cap (30 FPS) - raise cap in F10");
         assert_eq!(Diagnosis::FrameCap { cap: 30 }.tip(), Some("raise the cap in F10"));

@@ -4,6 +4,7 @@ import type { Config, Hardware, LaunchOptions, Values } from './types'
 type Segment = { id: string; labelKey: string; gb: number; kind: 'base' | 'feature' | 'experimental' }
 type Reason = { key: string; params: string[] }
 export const presetAdvice = 'DLSS preset {0} is demanding on this GPU. Try preset K.'
+export const minimumVramAdvice = 'Below 8 GB minimum VRAM. Settings are already trimmed as low as possible.'
 const tightMargin = 55
 const trims = [
   ['neural_rendering', 'off'], ['ray_reconstruction', 'off'], ['frame_warp', 'off'],
@@ -118,6 +119,11 @@ export function evaluateConfigFit(hw: Hardware | undefined, config: Config, sett
     else values[key] = value
     fit.trim_actions.push({ key, value })
     current = measure(hw, launch, values, !!config.linux)
+  }
+  // Play shows the first reason. Keep the numeric warning in the Settings meter.
+  // Allow for nominal 8 GB cards reporting slightly less dedicated memory.
+  if (fit.verdict === 'over' && !fit.trim_actions.length && hw?.vramBytes && hw.vramBytes < 7.5 * 2 ** 30) {
+    fit.reasons.unshift({ key: minimumVramAdvice, params: [] })
   }
   return fit
 }

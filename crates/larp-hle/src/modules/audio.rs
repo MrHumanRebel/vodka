@@ -859,7 +859,10 @@ impl Xma {
         // TEMPORARY (phone audio): a voice that decoded bad frames or wrote nothing but zeros.
         {
             static SAID: AtomicU32 = AtomicU32::new(0);
-            if (t.bad_frames > 0 || t.peak == 0) && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            if tracing::enabled!(tracing::Level::DEBUG)
+                && (t.bad_frames > 0 || t.peak == 0)
+                && SAID.fetch_add(1, Ordering::Relaxed) < 200
+            {
                 tracing::debug!(
                     index,
                     ms = t.since.elapsed().as_millis(),
@@ -1070,12 +1073,10 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
         return None;
     }
     let write = context.field(0, 27, 5) % size;
-    let mut samples = [0i16; SAMPLES_PER_BLOCK];
-    let mut peak = voice.trace.peak;
-    for (out, &sample) in samples.iter_mut().zip(&voice.pcm) {
-        *out = sample.to_le();
-        peak = peak.max(sample.saturating_abs());
-    }
+    let (front, back) = voice.pcm.as_slices();
+    let front = &front[..front.len().min(SAMPLES_PER_BLOCK)];
+    let back = &back[..back.len().min(SAMPLES_PER_BLOCK - front.len())];
+    let count = front.len() + back.len();
     // Do not wait behind a decoder on the real-time thread. advance_read
     // always wakes the owning decoder after an opportunistic refill.
     let heap = match writer {
@@ -1085,19 +1086,40 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
     // Check the entire ring against its original allocation. A later block
     // must never land in a different allocation even if it is adjacent.
     heap.with_writable(context.get(7), size as usize * BLOCK_BYTES, writer, |ring| {
-        // SAFETY: write < size, the whole ring is mapped and protected from
-        // pins and writes, and the title reads only after publication.
+        // SAFETY: write < size and the entire ring is mapped and protected
+        // from pins and writes. The two private slices total at most one
+        // block. Only an ended voice can have a short final block.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                samples.as_ptr().cast::<u8>(),
-                ring.add(write as usize * BLOCK_BYTES),
-                BLOCK_BYTES,
-            );
+            let dst = ring.add(write as usize * BLOCK_BYTES);
+            #[cfg(target_endian = "little")]
+            {
+                std::ptr::copy_nonoverlapping(front.as_ptr().cast::<u8>(), dst, size_of_val(front));
+                if !back.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        back.as_ptr().cast::<u8>(),
+                        dst.add(size_of_val(front)),
+                        size_of_val(back),
+                    );
+                }
+            }
+            #[cfg(target_endian = "big")]
+            for (i, &sample) in front.iter().chain(back).enumerate() {
+                dst.add(i * 2).cast::<i16>().write_unaligned(sample.to_le());
+            }
+            if count < SAMPLES_PER_BLOCK {
+                dst.add(count * 2).write_bytes(0, BLOCK_BYTES - count * 2);
+            }
         }
     })?;
     drop(heap);
-    voice.pcm.drain(..voice.pcm.len().min(SAMPLES_PER_BLOCK));
-    voice.trace.peak = peak;
+    if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
+        for &sample in front.iter().chain(back) {
+            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+        }
+    }
+    // Draining a VecDeque prefix advances its head without moving the
+    // remaining PCM. Commit only after the guest write succeeded.
+    voice.pcm.drain(..count);
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     Some(advance_block(write, 1, size))
 }
@@ -1647,6 +1669,52 @@ mod tests {
         assert!(!step_tuned(0, context, &mut voice, &ring, &tuning));
         assert!(voice.dry_since.is_some());
         assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        heap_free(ptr);
+    }
+
+    #[test]
+    fn wrapped_pcm_blocks_match_vec_drain_through_reuse_and_padded_tails() {
+        let (ptr, apu) = heap_alloc(BLOCK_BYTES * 3, 256).unwrap();
+        let mut words = [0; 16];
+        words[7] = apu;
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 22, 5, 3);
+        context.set_field(1, 31, 1, 1);
+        let mut voice = Voice::new((VecDeque::with_capacity(271), vec![], vec![]), 0);
+        let mut reference = Vec::new();
+        let mut wrapped = false;
+        let mut write = 0;
+        for step in 0..100 {
+            if step == 50 {
+                voice = Voice::new(voice.into_buffers(), 0);
+                reference.clear();
+                assert!(voice.pcm.is_empty());
+            }
+            let n = if reference.is_empty() { 181 } else { SAMPLES_PER_BLOCK };
+            let samples = (0..n).map(|i| ((step * 257 + i) as i16).wrapping_mul(193));
+            voice.pcm.extend(samples.clone());
+            reference.extend(samples);
+            wrapped |= voice.pcm.as_slices().0.len() < SAMPLES_PER_BLOCK;
+            voice.ended = step % 17 == 16;
+            while reference.len() >= SAMPLES_PER_BLOCK || (voice.ended && !reference.is_empty()) {
+                context.set_field(0, 27, 5, write);
+                let next = fill_block(context, &mut voice, Writer::Decoder).unwrap();
+                assert_eq!(next, (write + 1) % 3);
+                let mut expected = [0; BLOCK_BYTES];
+                let count = reference.len().min(SAMPLES_PER_BLOCK);
+                for (dst, sample) in expected.chunks_exact_mut(2).zip(reference.drain(..count)) {
+                    dst.copy_from_slice(&sample.to_le_bytes());
+                }
+                // SAFETY: the test owns the three blocks and the write finished.
+                let actual = unsafe {
+                    std::slice::from_raw_parts(ptr.add(write as usize * BLOCK_BYTES), BLOCK_BYTES)
+                };
+                assert_eq!(actual, expected);
+                assert_eq!(voice.pcm, reference);
+                write = next;
+            }
+        }
+        assert!(wrapped);
         heap_free(ptr);
     }
 

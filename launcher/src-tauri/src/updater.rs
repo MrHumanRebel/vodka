@@ -328,6 +328,38 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
     );
 }
 
+// Only for idempotent GETs before a response body or file transaction exists.
+fn retry_interrupted_get<T, E: std::error::Error + 'static>(
+    send: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    retry_interrupted_get_with(send, std::thread::sleep)
+}
+
+fn retry_interrupted_get_with<T, E: std::error::Error + 'static>(
+    mut send: impl FnMut() -> Result<T, E>,
+    wait: impl FnOnce(Duration),
+) -> Result<T, E> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    let error = match send() {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    let mut cause: &(dyn std::error::Error + 'static) = &error;
+    loop {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+        {
+            // Back off once, then leave any further failure to the source fallback.
+            wait(Duration::from_millis(250));
+            return send();
+        }
+        let Some(next) = cause.source() else {
+            return Err(error);
+        };
+        cause = next;
+    }
+}
+
 fn download_verified_zip(
     app: &AppHandle,
     client: &Client,
@@ -359,9 +391,7 @@ fn download_verified_zip(
         0,
         info.asset_size,
     );
-    let sums_resp = client
-        .get(checksums_url)
-        .send()
+    let sums_resp = retry_interrupted_get(|| client.get(checksums_url).send())
         .context("Downloading SHA256SUMS.txt")?;
     ensure!(
         sums_resp.status().is_success(),
@@ -379,9 +409,7 @@ fn download_verified_zip(
         0,
         info.asset_size,
     );
-    let mut response = client
-        .get(asset_url)
-        .send()
+    let mut response = retry_interrupted_get(|| client.get(asset_url).send())
         .context("Downloading vodka-win64.zip")?;
     ensure!(
         response.status().is_success(),
@@ -819,6 +847,85 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_only_broken_download_connections_once() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [
+            (ErrorKind::ConnectionReset, 2),
+            (ErrorKind::ConnectionAborted, 2),
+            (ErrorKind::BrokenPipe, 2),
+            (ErrorKind::TimedOut, 1),
+            (ErrorKind::PermissionDenied, 1),
+            (ErrorKind::ConnectionRefused, 1),
+            (ErrorKind::UnexpectedEof, 1),
+            (ErrorKind::InvalidData, 1),
+        ] {
+            let mut calls = 0;
+            let mut waits = Vec::new();
+            let result = retry_interrupted_get_with(
+                || {
+                    calls += 1;
+                    Err::<(), _>(Error::from(kind))
+                },
+                |delay| waits.push(delay),
+            );
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, expected);
+            assert_eq!(waits, vec![Duration::from_millis(250); expected - 1]);
+        }
+    }
+
+    #[test]
+    fn interrupted_get_returns_the_second_result_without_retrying_again() {
+        use std::io::{Error, ErrorKind};
+        for second in [Ok(42), Err(ErrorKind::BrokenPipe)] {
+            let mut attempts = [Err(ErrorKind::ConnectionReset), second].into_iter();
+            let result = retry_interrupted_get_with(
+                || attempts.next().unwrap().map_err(Error::from),
+                |_| {},
+            );
+            assert_eq!(result.map_err(|e| e.kind()), second);
+            assert_eq!(attempts.len(), 0);
+        }
+        // HTTP errors arrive as responses. Status and body handling stay outside the retry.
+        for status in [200, 403, 503] {
+            let response = retry_interrupted_get_with(
+                || Ok::<_, Error>(status),
+                |_| panic!("unexpected backoff"),
+            );
+            assert_eq!(response.unwrap(), status);
+        }
+    }
+
+    #[test]
+    fn retry_finds_a_broken_connection_below_wrapping_errors() {
+        // reqwest reports a reset as its own error with the io::Error further down the
+        // source chain (reqwest -> hyper -> io), so only walking the chain finds it.
+        #[derive(Debug)]
+        struct Wrapped(Box<dyn std::error::Error + 'static>);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        use std::io::{Error, ErrorKind};
+        let nested = |kind| Wrapped(Box::new(Wrapped(Box::new(Error::from(kind)))));
+        for (kind, expected) in [(ErrorKind::ConnectionReset, 2), (ErrorKind::TimedOut, 1)] {
+            let mut calls = 0;
+            let result = retry_interrupted_get(|| {
+                calls += 1;
+                Err::<(), _>(nested(kind))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, expected, "{kind:?}");
+        }
+    }
+
     #[test]
     fn cleanup_leaves_unrelated_backups_and_runners_untouched() {
         let folder = tempfile::tempdir().unwrap();

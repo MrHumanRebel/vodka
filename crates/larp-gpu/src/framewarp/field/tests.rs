@@ -96,7 +96,9 @@ fn nvidia_device() -> windows::core::Result<ID3D12Device> {
         for i in 0.. {
             let adapter = factory.EnumAdapters1(i)?;
             let desc = adapter.GetDesc1()?;
-            if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            if crate::vendor::Vendor::from(desc.VendorId) != crate::vendor::Vendor::Nvidia
+                || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+            {
                 continue;
             }
             let name = String::from_utf16_lossy(&desc.Description);

@@ -1,24 +1,16 @@
-//! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content, by the translator
-//! that translated it (the BLAKE3 of its sources and settings, [`build`]),
-//! and by the rules by hash that apply to the container's program
-//! (`larp_shader::emit::rules_for`), so a changed translator never serves
-//! an old translation, one that did not change keeps its translations
-//! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. The screen effects the screen effect
-//! options leave out of a program are part of its key too, and only of the
-//! keys of the programs they change ([`postfx_key`]). Entries go through
-//! `larp-pipeline`'s content-addressed cache, which writes them
-//! atomically. An unreadable entry is translated again, and a failed
-//! write leaves the translation usable by its caller.
-//!
-//! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! Persist original translations by verified per-profile output when possible.
+//! Otherwise use the complete translator source and settings fingerprint.
+//! Both paths include variant, per-program rules, strips and container.
+//! Manifest framework adapted from ka1qux / Clancy. VSH5 stays key-bound.
 
+use larp_shader::emit::{
+    self,
+    key::{self, Covered, Expected, Manifest},
+};
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Once, OnceLock};
 
 use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
@@ -28,7 +20,8 @@ use larp_shader::{HwStage, RootType};
 static CACHE: ShaderCache = ShaderCache::new();
 
 struct ShaderCache {
-    disk: OnceLock<Cache>,
+    disk: OnceLock<Opened>,
+    canaries: Canaries,
     hits: AtomicU64,
     misses: AtomicU64,
     store_failures: AtomicU64,
@@ -40,6 +33,7 @@ impl ShaderCache {
     const fn new() -> Self {
         Self {
             disk: OnceLock::new(),
+            canaries: Canaries::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             store_failures: AtomicU64::new(0),
@@ -49,9 +43,13 @@ impl ShaderCache {
     }
 
     fn open(&self, dir: PathBuf) {
-        match Cache::open(dir) {
+        match Cache::open(dir.clone()) {
             Ok(cache) => {
-                let _ = self.disk.set(cache);
+                let _ = self.disk.set(Opened {
+                    cache,
+                    root: dir,
+                    trusts: Mutex::new(Vec::new()),
+                });
             }
             Err(e) => self.warn_open.call_once(|| {
                 self.store_failures.fetch_add(1, Ordering::Relaxed);
@@ -174,15 +172,9 @@ pub fn stats() -> (u64, u64) {
     counts()
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`translation_key`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 /// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
-/// inconsequential whitespace stripped so comment-only edits never invalidate
-/// the translated shader cache.
+/// inconsequential whitespace stripped. The separate complete source stamp
+/// also covers the rule tables and conservatively detects local edits.
 fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     let bytes = source.as_bytes();
     let mut norm = Vec::with_capacity(bytes.len());
@@ -273,107 +265,173 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     hash.update(&norm);
 }
 
-// Shared by the translation cache and the warm pipeline manifest.
-// Include the *effective* kill policy, which varies by Radeon generation
-// even when the environment is identical (vodka-rdna 48f5910).
-pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
-    if larp_shader::emit::host_is_amd() {
-        hash.update(b"amd");
-        // RDNA 2 needs per-lane descriptor indices in one additional program,
-        // even if a kill-policy override makes both generations look identical.
-        hash.update(&[larp_shader::emit::host_is_rdna2() as u8]);
-        if let Some(value) = larp_shader::emit::kills_go_on_key() {
-            hash.update(b"LARP_KILLS_GO_ON=");
-            hash.update(value.as_bytes());
-            hash.update(&[0]);
+struct BuildState {
+    generation: u64,
+    warp: bool,
+    settings: emit::EffectiveSettings,
+    signature: [u8; 16],
+    settings_hash: [u8; 32],
+    source: [u8; 32],
+    profile: Option<u16>,
+    ready: bool,
+}
+
+fn source_stamp(settings: &[u8; 32], warp: bool) -> [u8; 32] {
+    static NORMALIZED: OnceLock<[u8; 32]> = OnceLock::new();
+    let normalized = NORMALIZED.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        for file in larp_shader::sources().iter().copied().chain([
+            include_str!("../../larp-shader/translation_format.rs"),
+            include_str!("shader_cache.rs"),
+        ]) {
+            hash_source_normalized(&mut hash, file);
         }
+        *hash.finalize().as_bytes()
+    });
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"vodka source\0");
+    hash.update(normalized);
+    hash.update(&key::unhex::<32>(key::SOURCES_DIGEST).unwrap());
+    hash.update(settings);
+    hash.update(&[u8::from(warp)]);
+    *hash.finalize().as_bytes()
+}
+
+fn matching_profile(
+    table: Option<&Manifest>,
+    sources: &str,
+    s: &emit::EffectiveSettings,
+    signature: &[u8; 16],
+    eligible: bool,
+) -> Option<u16> {
+    if !eligible
+        || s.diagnostics
+        || s.custom()
+        || !matches!(s.max_wave, 32 | 64)
+        || s.view_heap == 0
+        || s.view_title == 0
+    {
+        return None;
+    }
+    table?.profile_for(sources, signature, &s.text())
+}
+
+// Host selection and the view probe have their own publication barriers.
+// The generation only invalidates snapshots after those barriers complete.
+fn build() -> Arc<BuildState> {
+    static STATE: RwLock<Option<Arc<BuildState>>> = RwLock::new(None);
+    loop {
+        let warp = offline_warp();
+        let selected = crate::vendor::selected();
+        if selected && !warp {
+            crate::descriptor::host::probe_view_limit();
+        }
+        let generation = emit::settings_generation();
+        if let Some(state) = STATE.read().unwrap().as_ref().filter(|s| s.generation == generation && s.warp == warp) {
+            return state.clone();
+        }
+        let settings = emit::effective_settings();
+        let ready = warp || (selected && settings.view_heap != 0 && settings.view_title != 0);
+        let settings_hash = emit::settings_hash(&settings);
+        let signature = settings_hash[..16].try_into().unwrap();
+        let eligible = ready
+            && !warp
+            && key::release_build()
+            && !cfg!(feature = "diagnostics")
+            && crate::vendor::policy().translation_supported;
+        let profile = matching_profile(key::manifest(), key::SOURCES_DIGEST, &settings, &signature, eligible);
+        let source = source_stamp(&settings_hash, warp);
+        let state = Arc::new(BuildState {
+            generation,
+            warp,
+            settings,
+            signature,
+            settings_hash,
+            source,
+            profile,
+            ready,
+        });
+        if generation != emit::settings_generation() || warp != offline_warp() || selected != crate::vendor::selected()
+        {
+            continue;
+        }
+        if ready {
+            let mut cache = STATE.write().unwrap();
+            if generation != emit::settings_generation() || warp != offline_warp() {
+                continue;
+            }
+            if let Some(current) = cache.as_ref().filter(|s| s.generation == generation && s.warp == warp) {
+                return current.clone();
+            }
+            let reason = if !eligible {
+                "host or build"
+            } else if state.settings.custom() {
+                "custom settings"
+            } else if key::manifest().is_none() {
+                "missing or invalid manifest"
+            } else if profile.is_none() {
+                "source or settings mismatch"
+            } else {
+                "verified table"
+            };
+            tracing::info!(?profile,signature=%key::hex(&signature),reason,"shader cache: translation identity");
+            *cache = Some(state.clone());
+        }
+        return state;
     }
 }
 
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let limit = larp_shader::emit::loop_limit();
-        if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::info!(
-                limit,
-                "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash_source_normalized(&mut hash, source);
-        }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) plus its reported max wave size for wave-bound folds:
-        // known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        hash_amd_settings(&mut hash);
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
-    })
+pub(crate) fn translation_settings() -> [u8; 32] {
+    build().settings_hash
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one.
+pub(crate) fn warm_index_allowed() -> bool {
+    let state = build();
+    if !state.ready || offline_warp() {
+        return false;
+    }
+    if state.profile.is_some() {
+        let Some(opened) = CACHE.disk.get() else { return false };
+        if !opened.trust(state.signature).trusted() {
+            return false;
+        }
+    }
+    state.generation == emit::settings_generation()
+}
+
+pub(crate) fn check_warm_index() -> bool {
+    let state = build();
+    if state.profile.is_some()
+        && let Some(disk) = CACHE.disk.get()
+    {
+        disk.trust(state.signature).check_marker();
+    }
+    warm_index_allowed() && state.generation == emit::settings_generation()
+}
+
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, Variant::Base, translate)
+    translation(container, Variant::Base)
 }
-
-/// Stock-interface translation (`LARP_PROMOTE_CBVS`, `LARP_PROMOTE_SRVS`, and
-/// `LARP_PACKED_SHIFTS` disabled) cached separately for hand-written HLSL
-/// replacements and 64-DWORD root-signature fallback pipelines.
 pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
-    };
-    translation(container, Variant::BaseUnpromoted, translate)
+    translation(container, Variant::BaseUnpromoted)
 }
-
-/// The quad mask variant of a pixel program's translation
-/// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, Variant::Quad, translate)
+    translation(container, Variant::Quad)
+}
+pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    translation(container, Variant::QuadUnpromoted)
 }
 
-/// Retain the per-pixel coverage test even when promotions were the
-/// reason the masked graphics pipeline exceeded the device root limit.
-/// Never share cache entries with the normal or promoted mask variants.
-pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
-            .map_err(|e| e.to_string())
+fn translate_uncached(c: &[u8], variant: Variant, strips: Strips) -> Result<HostShader, String> {
+    let translate = || match variant {
+        Variant::Base | Variant::BaseUnpromoted => emit::translate(c),
+        Variant::Quad | Variant::QuadUnpromoted => emit::translate_quad_masked(c),
     };
-    translation(container, Variant::QuadUnpromoted, translate)
+    emit::with_postfx_strips(strips, || match variant {
+        Variant::BaseUnpromoted | Variant::QuadUnpromoted => emit::with_promote_cbvs_disabled(translate),
+        _ => translate(),
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -393,15 +451,103 @@ fn variant_id(variant: Variant) -> &'static str {
     }
 }
 
-fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
-    cache_key(
-        variant_id(variant),
-        build(),
-        larp_shader::emit::host_uses_wave32(),
-        larp_shader::emit::differs_by_diagnostics(container),
-        &postfx_key(larp_shader::emit::rules_for(container), strips),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyBasis {
+    Source,
+    Output {
+        profile: u16,
+        signature: [u8; 16],
+        digest: u64,
+    },
+}
+
+#[derive(Clone)]
+struct Lookup {
+    key: CacheKey,
+    source: CacheKey,
+    basis: KeyBasis,
+    generation: u64,
+    trust: Option<Arc<Trust>>,
+}
+
+impl Lookup {
+    fn current(&self) -> bool {
+        self.generation == emit::settings_generation()
+    }
+    fn allowed(&self) -> bool {
+        self.current() && self.trust.as_ref().is_none_or(|t| t.trusted())
+    }
+}
+
+fn basis(state: &BuildState, table: Option<&Manifest>, container: &[u8], variant: Variant, strips: Strips) -> KeyBasis {
+    let Some(profile) = state.profile else {
+        return KeyBasis::Source;
+    };
+    if !state.ready || strips.any() {
+        return KeyBasis::Source;
+    }
+    let covered = match variant {
+        Variant::Base => Covered::Base,
+        Variant::Quad => Covered::Quad,
+        Variant::BaseUnpromoted | Variant::QuadUnpromoted => return KeyBasis::Source,
+    };
+    match table.and_then(|m| m.expected(profile, blake3::hash(container).as_bytes(), covered)) {
+        Some(Expected::Digest(digest)) => KeyBasis::Output {
+            profile,
+            signature: state.signature,
+            digest,
+        },
+        _ => KeyBasis::Source,
+    }
+}
+
+fn output_key(
+    id: &str,
+    signature: &[u8; 16],
+    digest: u64,
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> CacheKey {
+    let input = [
+        b"vodka out\0".as_slice(),
+        &FORMAT.to_le_bytes(),
+        signature,
+        &digest.to_be_bytes(),
+        &[u8::from(wave32), u8::from(diagnostics)],
+        rules,
         container,
-    )
+    ]
+    .concat();
+    CacheKey::for_version(id, 3, &input)
+}
+
+fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strips: Strips) -> Lookup {
+    let id = variant_id(variant);
+    let wave32 = state.settings.wave32;
+    let diagnostics = emit::differs_by_diagnostics(container);
+    let rules = postfx_key(emit::rules_for(container), strips);
+    let source = cache_key(id, &state.source, wave32, diagnostics, &rules, container);
+    let mut lookup = Lookup {
+        key: source,
+        source,
+        basis: KeyBasis::Source,
+        generation: state.generation,
+        trust: None,
+    };
+    let basis = basis(state, key::manifest(), container, variant, strips);
+    if let KeyBasis::Output { signature, digest, .. } = basis
+        && let Some(disk) = CACHE.disk.get()
+    {
+        let trust = disk.trust(signature);
+        if trust.trusted() {
+            lookup.key = output_key(id, &signature, digest, wave32, diagnostics, &rules, container);
+            lookup.basis = basis;
+            lookup.trust = Some(trust);
+        }
+    }
+    lookup
 }
 
 /// Probe persistence before shedding DXIL. A miss must never translate,
@@ -418,23 +564,35 @@ pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool
         (false, true) => Variant::BaseUnpromoted,
         (true, true) => Variant::QuadUnpromoted,
     };
-    CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
+    CACHE.disk.get()?;
+    let state = build();
+    if !state.ready {
+        return None;
+    }
+    CACHE.cached_dxil(|| translation_key(&state, container, variant, postfx_strips(container)))
 }
 
-fn translation(
-    container: &[u8],
-    variant: Variant,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    // Use the same strips for the key and for translation on a miss,
-    // including an unreadable entry, or when no cache is available.
+fn translation(container: &[u8], variant: Variant) -> Result<HostShader, String> {
     let strips = postfx_strips(container);
-    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
-    let out = CACHE.cached(
-        container,
-        || translation_key(container, variant, strips),
-        translate,
-    );
+    let translate = |c: &[u8]| translate_uncached(c, variant, strips);
+    let out = loop {
+        if CACHE.disk.get().is_none() {
+            break translate(container);
+        }
+        let state = build();
+        if !state.ready {
+            break translate(container);
+        }
+        let result = CACHE.cached(
+            container,
+            variant,
+            || translation_key(&state, container, variant, strips),
+            translate,
+        );
+        if state.generation == emit::settings_generation() {
+            break result;
+        }
+    };
     if strips.any() {
         stripped(container, variant_id(variant), strips, &out);
     }
@@ -605,64 +763,290 @@ fn cache_key(
     CacheKey::for_version(id, 2, &input)
 }
 
-fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
+struct Opened {
+    cache: Cache,
+    root: PathBuf,
+    trusts: Mutex<Vec<([u8; 16], Arc<Trust>)>>,
+}
+impl Opened {
+    fn trust(&self, signature: [u8; 16]) -> Arc<Trust> {
+        let find =
+            |list: &Vec<([u8; 16], Arc<Trust>)>| list.iter().find(|(s, _)| *s == signature).map(|(_, t)| t.clone());
+        if let Some(t) = find(&self.trusts.lock().unwrap()) {
+            return t;
+        }
+        let trust = Arc::new(Trust::new(&self.root, key::SOURCES_DIGEST, signature));
+        let mut list = self.trusts.lock().unwrap();
+        if let Some(t) = find(&list) {
+            return t;
+        }
+        list.push((signature, trust.clone()));
+        trust
+    }
+}
+struct Trust {
+    marker: PathBuf,
+    rejected: AtomicBool,
+    publication: Mutex<()>,
+}
+impl Trust {
+    fn new(root: &Path, sources: &str, signature: [u8; 16]) -> Self {
+        let marker = root.join(format!(
+            "translation-distrust-{}-{}",
+            &sources[..16],
+            key::hex(&signature)
+        ));
+        let trust = Self {
+            marker,
+            rejected: AtomicBool::new(false),
+            publication: Mutex::new(()),
+        };
+        trust.check_marker();
+        trust
+    }
+    fn trusted(&self) -> bool {
+        !self.rejected.load(Ordering::Acquire)
+    }
+    fn check_marker(&self) {
+        if !matches!(std::fs::symlink_metadata(&self.marker),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            let _guard = self.publication.lock().unwrap();
+            self.rejected.store(true, Ordering::Release);
+        }
+    }
+    fn reject(&self, container: &[u8], variant: Variant, basis: KeyBasis, actual: Option<u64>) {
+        let KeyBasis::Output {
+            profile,
+            signature,
+            digest,
+        } = basis
+        else {
+            return;
+        };
+        {
+            let _guard = self.publication.lock().unwrap();
+            if self.rejected.swap(true, Ordering::AcqRel) {
+                return;
+            }
+        }
+        tracing::warn!(id=key::program_id(container),variant=variant_id(variant),profile,
+            signature=%key::hex(&signature),expected=digest,?actual,"shader cache: output verification failed");
+        if let Err(error) = std::fs::File::create_new(&self.marker)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            tracing::warn!(%error,"shader cache: cannot persist distrust marker");
+        }
+    }
+}
+
+fn read_shader(path: &Path, lookup: &Lookup) -> Option<HostShader> {
     let _zone = larp_tracy::zone!("shader cache: read");
     let bytes = std::fs::read(path).ok()?;
-    let shader = decode(key, &bytes);
-    if shader.is_none() {
-        // Never unlink by name. A concurrent writer may already have
-        // replaced the corrupt entry with a complete one.
-        tracing::debug!(path = %path.display(), "shader cache: invalid entry");
+    let shader = decode(&lookup.key, &bytes)?;
+    if let KeyBasis::Output { digest, .. } = lookup.basis
+        && digest_body_bytes(&bytes[..bytes.len() - blake3::OUT_LEN]) != digest
+    {
+        return None;
     }
-    shader
+    lookup.allowed().then_some(shader)
 }
 
 impl ShaderCache {
-    fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
-        let cache = self.disk.get()?;
-        let key = key();
-        read_shader(&cache.path_for(&key), &key).map(|shader| shader.dxil)
+    fn cached_dxil(&self, key: impl FnOnce() -> Lookup) -> Option<Vec<u8>> {
+        let disk = self.disk.get()?;
+        let lookup = key();
+        let shader = read_shader(&disk.cache.path_for(&lookup.key), &lookup)?;
+        lookup.allowed().then_some(shader.dxil)
     }
 
     fn cached(
         &self,
         container: &[u8],
-        key: impl FnOnce() -> CacheKey,
+        variant: Variant,
+        key: impl FnOnce() -> Lookup,
         translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
     ) -> Result<HostShader, String> {
-        let Some(cache) = self.disk.get() else {
+        let Some(disk) = self.disk.get() else {
             return translate(container);
         };
-        let key = key();
-        let path = cache.path_for(&key);
-        if let Some(shader) = read_shader(&path, &key) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: from the cache");
+        let lookup = key();
+        if let Some(shader) = read_shader(&disk.cache.path_for(&lookup.key), &lookup) {
+            let _guard = lookup.trust.as_ref().map(|t| t.publication.lock().unwrap());
+            if lookup.allowed() {
+                if lookup.trust.is_some() {
+                    self.canaries.enqueue(container, variant, &lookup, &disk.cache);
+                }
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+        }
+        if !lookup.current() {
+            return Err("translation settings changed".into());
+        }
+        let shader = translate(container).inspect_err(|_| {
+            if lookup.current()
+                && let Some(t) = &lookup.trust
+            {
+                t.reject(container, variant, lookup.basis, None)
+            }
+        })?;
+        if !lookup.current() {
             return Ok(shader);
         }
-        // Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy), GPL-3.0-or-later.
-        // A write error must never make the runtime's OnceLock retain a failed
-        // translation, or keep offline preparation from checking the pipeline.
-        let shader = translate(container)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let bytes = {
-            let _zone = larp_tracy::zone!("shader cache: encode");
-            encode(&key, &shader)
+        let body = encode_body(&shader);
+        if let KeyBasis::Output { digest, .. } = lookup.basis
+            && let Some(t) = &lookup.trust
+        {
+            let actual = digest_body_bytes(&body);
+            if actual != digest && lookup.current() {
+                t.reject(container, variant, lookup.basis, Some(actual))
+            }
+        }
+        // Only the final decision is serialized. A store already in flight
+        // when trust is withdrawn can no longer be read through this profile.
+        let key = {
+            let _guard = lookup.trust.as_ref().map(|t| t.publication.lock().unwrap());
+            if !lookup.current() {
+                return Ok(shader);
+            }
+            if lookup.allowed() { lookup.key } else { lookup.source }
         };
-        if let Err(error) = cache.store(&key, &bytes) {
+        if let Err(error) = disk.cache.store(&key, &bind_body(&key, body)) {
             self.store_failures.fetch_add(1, Ordering::Relaxed);
-            self.warn_write.call_once(|| {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "shader cache: write failed, using the translation in memory"
-                );
-            });
-        } else {
-            tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+            self.warn_write
+                .call_once(|| tracing::warn!(%error,"shader cache: write failed, using the translation in memory"));
         }
         Ok(shader)
     }
+}
+
+const CANARY_LIMIT: usize = 8;
+struct Canary {
+    container: Vec<u8>,
+    variant: Variant,
+    lookup: Lookup,
+    cache: Cache,
+}
+impl Canary {
+    /// Returns `Ok(true)` if verified, `Ok(false)` if stale/invalidated and
+    /// discarded, or `Err` on a real digest mismatch or cache-write failure.
+    fn replay(&self, translate: impl FnOnce() -> Result<HostShader, String>) -> Result<bool, String> {
+        let lookup = &self.lookup;
+        if !lookup.allowed() {
+            return Ok(false);
+        }
+        let KeyBasis::Output { digest, .. } = lookup.basis else {
+            return Ok(false);
+        };
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate().map(|s| encode_body(&s))))
+            .ok()
+            .and_then(Result::ok);
+        if !lookup.current() {
+            return Ok(false);
+        }
+        let actual = body.as_deref().map(digest_body_bytes);
+        if actual != Some(digest) {
+            lookup
+                .trust
+                .as_ref()
+                .unwrap()
+                .reject(&self.container, self.variant, lookup.basis, actual);
+            if let Some(bytes) = body {
+                self.cache
+                    .store(&lookup.source, &bind_body(&lookup.source, bytes))
+                    .map_err(|e| e.to_string())?;
+            }
+            return Err("translation canary mismatch".into());
+        }
+        Ok(true)
+    }
+}
+struct Worker {
+    tx: std::sync::mpsc::SyncSender<Canary>,
+    join: std::thread::JoinHandle<Result<usize, String>>,
+}
+impl Worker {
+    fn start() -> Result<Self, String> {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Canary>(CANARY_LIMIT);
+        let join = crate::pipeline::worker_builder()
+            .name("translation-canary".into())
+            .spawn(move || {
+                // SAFETY: only change the current background worker's priority.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let mut completed = 0;
+                for job in rx.into_iter().take(CANARY_LIMIT) {
+                    if job.replay(|| translate_uncached(&job.container, job.variant, Strips::default()))? {
+                        completed += 1;
+                    }
+                }
+                Ok(completed)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { tx, join })
+    }
+}
+
+struct Canaries {
+    eligible: std::sync::atomic::AtomicUsize,
+    worker: Mutex<Option<Result<Worker, String>>>,
+    result: OnceLock<Result<usize, String>>,
+}
+impl Canaries {
+    const fn new() -> Self {
+        Self {
+            eligible: std::sync::atomic::AtomicUsize::new(0),
+            worker: Mutex::new(None),
+            result: OnceLock::new(),
+        }
+    }
+    fn enqueue(&self, container: &[u8], variant: Variant, lookup: &Lookup, cache: &Cache) {
+        if self.eligible.fetch_add(1, Ordering::Relaxed) >= CANARY_LIMIT {
+            return;
+        }
+        let mut worker = self.worker.lock().unwrap();
+        if let Ok(worker) = worker.get_or_insert_with(Worker::start) {
+            let job = Canary {
+                container: container.to_vec(),
+                variant,
+                lookup: lookup.clone(),
+                cache: cache.clone(),
+            };
+            if worker.tx.try_send(job).is_err() {
+                tracing::warn!("translation canary worker stopped early");
+            }
+        }
+    }
+    // Offline only, after all producers have returned. Never join on a hit.
+    fn finish(&self) -> Result<usize, String> {
+        self.result
+            .get_or_init(|| {
+                let expected = self.eligible.load(Ordering::Acquire).min(CANARY_LIMIT);
+                let worker = self.worker.lock().unwrap().take().transpose()?;
+                let completed = if let Some(Worker { tx, join }) = worker {
+                    drop(tx);
+                    join.join().map_err(|_| "translation canary panicked")??
+                } else {
+                    0
+                };
+                if completed != expected {
+                    return Err(format!("incomplete translation canaries: {completed}/{expected}"));
+                }
+                Ok(completed)
+            })
+            .clone()
+    }
+}
+pub fn finish_canaries() -> Result<usize, String> {
+    let count = CACHE.canaries.finish()?;
+    if let Some(disk) = CACHE.disk.get()
+        && disk.trusts.lock().unwrap().iter().any(|(_, t)| !t.trusted())
+    {
+        return Err("translation manifest distrusted".into());
+    }
+    Ok(count)
 }
 
 /// The cache file format's name. `VSH5`: adds promoted root/table bindings,
@@ -713,8 +1097,30 @@ fn entry_digest(key: &CacheKey, body: &[u8]) -> blake3::Hash {
     hash.finalize()
 }
 
-/// Little-endian words and length-prefixed lists followed by the digest.
-fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
+pub const FORMAT: u32 = key::BODY_FORMAT;
+
+fn digest_body_bytes(body: &[u8]) -> u64 {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"vodka translation body\0");
+    hash.update(&FORMAT.to_le_bytes());
+    hash.update(body);
+    u64::from_be_bytes(hash.finalize().as_bytes()[..8].try_into().unwrap())
+}
+
+pub fn body_digest(shader: &HostShader) -> u64 {
+    digest_body_bytes(&encode_body(shader))
+}
+
+pub fn abi_digest(shader: &HostShader) -> [u8; 32] {
+    let mut abi = shader.clone();
+    abi.dxil.clear();
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"vodka translation abi\0");
+    hash.update(&encode_body(&abi));
+    *hash.finalize().as_bytes()
+}
+
+fn encode_body(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -825,6 +1231,15 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, u32::from(s.packed_shifts));
     word(&mut out, u32::from(s.raw_uav_shift_base));
+    out
+}
+
+#[cfg(test)]
+fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
+    bind_body(key, encode_body(s))
+}
+
+fn bind_body(key: &CacheKey, mut out: Vec<u8>) -> Vec<u8> {
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
     out
@@ -996,6 +1411,30 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
 mod tests {
     use super::*;
 
+    fn source_lookup(key: CacheKey) -> Lookup {
+        Lookup {
+            key,
+            source: key,
+            generation: emit::settings_generation(),
+            basis: KeyBasis::Source,
+            trust: None,
+        }
+    }
+
+    impl ShaderCache {
+        fn test_cached(
+            &self,
+            c: &[u8],
+            key: impl FnOnce() -> CacheKey,
+            translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
+        ) -> Result<HostShader, String> {
+            self.cached(c, Variant::Base, || source_lookup(key()), translate)
+        }
+        fn test_probe(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
+            self.cached_dxil(|| source_lookup(key()))
+        }
+    }
+
     #[test]
     fn preparation_and_live_translation_choose_the_same_binding_abi() {
         for actual in ["vertex", "pixel", "compute", "mesh"] {
@@ -1009,7 +1448,12 @@ mod tests {
                 }
             }
         }
-        assert!(!use_replacement_abi(None, |_| false, || unreachable!(), || unreachable!()));
+        assert!(!use_replacement_abi(
+            None,
+            |_| false,
+            || unreachable!(),
+            || unreachable!()
+        ));
     }
 
     struct Fixture {
@@ -1020,8 +1464,7 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("larp-shader-cache-{name}-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("larp-shader-cache-{name}-{}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
             let cache = ShaderCache::new();
             cache.open(root.clone());
@@ -1031,7 +1474,7 @@ mod tests {
             input.extend([7; 32]);
             input.extend(b"container");
             let key = CacheKey::for_version("shader.dxil", 2, &input);
-            let path = cache.disk.get().unwrap().path_for(&key);
+            let path = cache.disk.get().unwrap().cache.path_for(&key);
             Self { root, cache, path }
         }
 
@@ -1043,11 +1486,8 @@ mod tests {
             self.cache.store_failures.load(Ordering::Relaxed)
         }
 
-        fn load(
-            &self,
-            translate: impl FnOnce() -> Result<HostShader, String>,
-        ) -> Result<HostShader, String> {
-            self.cache.cached(b"container", Self::key, |bytes| {
+        fn load(&self, translate: impl FnOnce() -> Result<HostShader, String>) -> Result<HostShader, String> {
+            self.cache.test_cached(b"container", Self::key, |bytes| {
                 assert_eq!(bytes, b"container");
                 translate()
             })
@@ -1094,13 +1534,13 @@ mod tests {
         std::fs::write(&blocked, b"file").unwrap();
         let cache = ShaderCache::new();
         let no_key = || -> CacheKey { panic!("unexpected cache key computation") };
-        assert_eq!(cache.cached_dxil(no_key), None);
+        assert_eq!(cache.test_probe(no_key), None);
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 0);
         cache.open(blocked.clone());
         cache.open(blocked);
-        let result = cache.cached(b"container", no_key, |_| Ok(shader()));
+        let result = cache.test_cached(b"container", no_key, |_| Ok(shader()));
         assert_eq!(result.unwrap(), shader());
-        assert_eq!(cache.cached_dxil(no_key), None);
+        assert_eq!(cache.test_probe(no_key), None);
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 1);
     }
 
@@ -1108,13 +1548,19 @@ mod tests {
     fn disk_probe_reads_only_the_persisted_variant_without_changing_stats() {
         let fixture = Fixture::new("probe");
         let cache = &fixture.cache;
-        assert_eq!(cache.cached_dxil(Fixture::key), None);
+        assert_eq!(cache.test_probe(Fixture::key), None);
         assert!(!fixture.path.exists());
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
-        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        assert_eq!(cache.test_probe(Fixture::key), Some(shader().dxil));
         let normal = variant_id(Variant::Base);
         let quad = variant_id(Variant::Quad);
-        let stripped = postfx_key([7; 32], Strips { dof: true, ..Strips::default() });
+        let stripped = postfx_key(
+            [7; 32],
+            Strips {
+                dof: true,
+                ..Strips::default()
+            },
+        );
         for (id, wave, diagnostics, rules) in [
             (quad, true, false, [7; 32]),
             (normal, false, false, [7; 32]),
@@ -1123,30 +1569,30 @@ mod tests {
             (normal, true, false, stripped),
         ] {
             let key = || cache_key(id, &[3; 32], wave, diagnostics, &rules, b"container");
-            assert_eq!(cache.cached_dxil(key), None);
+            assert_eq!(cache.test_probe(key), None);
         }
         let quad_key = || cache_key(quad, &[3; 32], true, false, &[7; 32], b"container");
         let mut masked = shader();
         masked.dxil = vec![8, 9];
-        let disk = cache.disk.get().unwrap();
+        let disk = &cache.disk.get().unwrap().cache;
         let key = quad_key();
         disk.store(&key, &encode(&key, &masked)).unwrap();
-        assert_eq!(cache.cached_dxil(quad_key), Some(masked.dxil));
-        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        assert_eq!(cache.test_probe(quad_key), Some(masked.dxil));
+        assert_eq!(cache.test_probe(Fixture::key), Some(shader().dxil));
         // A valid DXIL prefix with truncated metadata is not a usable entry.
         let mut corrupt = encode(&Fixture::key(), &shader());
         corrupt.truncate(corrupt.len() - blake3::OUT_LEN - 1);
         let digest = entry_digest(&Fixture::key(), &corrupt);
         corrupt.extend_from_slice(digest.as_bytes());
         std::fs::write(&fixture.path, &corrupt).unwrap();
-        assert_eq!(cache.cached_dxil(Fixture::key), None);
+        assert_eq!(cache.test_probe(Fixture::key), None);
         assert_eq!(std::fs::read(&fixture.path).unwrap(), corrupt);
         assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
         assert_eq!(cache.misses.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.failures(), 0);
         // The gameplay path can still translate again and repair the entry.
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
-        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        assert_eq!(cache.test_probe(Fixture::key), Some(shader().dxil));
         assert_eq!(cache.misses.load(Ordering::Relaxed), 2);
     }
 
@@ -1156,20 +1602,27 @@ mod tests {
         let cache = &fixture.cache;
         // A loop barrier can require pairing even when no rule by hash applies.
         let key = |build, wave32| {
-            cache_key(variant_id(Variant::Base), &[build; 32], wave32, false, &[0; 32], b"container")
+            cache_key(
+                variant_id(Variant::Base),
+                &[build; 32],
+                wave32,
+                false,
+                &[0; 32],
+                b"container",
+            )
         };
         let previous = || key(1, true);
         let wave64 = || key(2, false);
         let wave32 = || key(2, true);
         for existing in [previous(), wave64()] {
-            cache.cached(b"container", || existing, |_| Ok(shader())).unwrap();
+            cache.test_cached(b"container", || existing, |_| Ok(shader())).unwrap();
         }
-        assert_eq!(cache.cached_dxil(wave32), None);
-        let refused = cache.cached(b"container", wave32, |_| Err("lane pairs refused".into()));
+        assert_eq!(cache.test_probe(wave32), None);
+        let refused = cache.test_cached(b"container", wave32, |_| Err("lane pairs refused".into()));
         assert_eq!(refused.unwrap_err(), "lane pairs refused");
-        assert_eq!(cache.cached_dxil(wave32), None);
-        assert_eq!(cache.cached_dxil(wave64), Some(shader().dxil));
-        assert_eq!(cache.cached_dxil(previous), Some(shader().dxil));
+        assert_eq!(cache.test_probe(wave32), None);
+        assert_eq!(cache.test_probe(wave64), Some(shader().dxil));
+        assert_eq!(cache.test_probe(previous), Some(shader().dxil));
     }
 
     #[test]
@@ -1192,11 +1645,11 @@ mod tests {
             let mut damaged = clean.clone();
             damaged[offset] ^= 1;
             std::fs::write(&fixture.path, &damaged).unwrap();
-            assert_eq!(cache.cached_dxil(Fixture::key), None);
+            assert_eq!(cache.test_probe(Fixture::key), None);
             assert_eq!(std::fs::read(&fixture.path).unwrap(), damaged);
             assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
             assert_eq!(std::fs::read(&fixture.path).unwrap(), clean);
-            assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+            assert_eq!(cache.test_probe(Fixture::key), Some(shader().dxil));
             assert_eq!(fixture.load(|| panic!("expected warm hit")).unwrap(), shader());
         }
         assert_eq!(cache.misses.load(Ordering::Relaxed), 4);
@@ -1208,7 +1661,7 @@ mod tests {
     fn valid_base_and_quad_entries_cannot_be_swapped() {
         let fixture = Fixture::new("swapped");
         let cache = &fixture.cache;
-        let disk = cache.disk.get().unwrap();
+        let disk = &cache.disk.get().unwrap().cache;
         let quad = || cache_key(variant_id(Variant::Quad), &[3; 32], true, false, &[7; 32], b"container");
         let mut masked = shader();
         masked.dxil[0] ^= 1;
@@ -1218,13 +1671,13 @@ mod tests {
         assert_eq!(decode(&quad(), &quad_bytes), Some(masked.clone()));
         disk.store(&Fixture::key(), &quad_bytes).unwrap();
         disk.store(&quad(), &base_bytes).unwrap();
-        assert_eq!(cache.cached_dxil(Fixture::key), None);
-        assert_eq!(cache.cached_dxil(quad), None);
+        assert_eq!(cache.test_probe(Fixture::key), None);
+        assert_eq!(cache.test_probe(quad), None);
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
-        let rebuilt = cache.cached(b"container", quad, |_| Ok(masked.clone())).unwrap();
+        let rebuilt = cache.test_cached(b"container", quad, |_| Ok(masked.clone())).unwrap();
         assert_eq!(rebuilt, masked);
-        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
-        assert_eq!(cache.cached_dxil(quad), Some(masked.dxil));
+        assert_eq!(cache.test_probe(Fixture::key), Some(shader().dxil));
+        assert_eq!(cache.test_probe(quad), Some(masked.dxil));
         assert_eq!(cache.misses.load(Ordering::Relaxed), 2);
         assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
     }
@@ -1253,7 +1706,7 @@ mod tests {
         std::fs::write(shard, b"blocked").unwrap();
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         assert_eq!(fixture.failures(), 1);
-        assert_eq!(fixture.cache.cached_dxil(Fixture::key), None);
+        assert_eq!(fixture.cache.test_probe(Fixture::key), None);
         assert_eq!(
             fixture.load(|| Err("validation failed".into())).unwrap_err(),
             "validation failed"
@@ -1265,7 +1718,7 @@ mod tests {
         std::fs::create_dir_all(&fixture.path).unwrap();
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         assert_eq!(fixture.failures(), 2);
-        assert_eq!(fixture.cache.cached_dxil(Fixture::key), None);
+        assert_eq!(fixture.cache.test_probe(Fixture::key), None);
         std::fs::remove_dir(&fixture.path).unwrap();
         assert_eq!(std::fs::read_dir(shard).unwrap().count(), 0);
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
@@ -1274,7 +1727,7 @@ mod tests {
             encode(&Fixture::key(), &shader())
         );
         assert_eq!(fixture.load(|| panic!("expected a hit")).unwrap(), shader());
-        assert_eq!(fixture.cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        assert_eq!(fixture.cache.test_probe(Fixture::key), Some(shader().dxil));
         assert_eq!(fixture.failures(), 2);
     }
 
@@ -1285,10 +1738,7 @@ mod tests {
         corrupt.pop();
         std::fs::create_dir_all(fixture.path.parent().unwrap()).unwrap();
         std::fs::write(&fixture.path, &corrupt).unwrap();
-        assert_eq!(
-            fixture.load(|| Err("bad shader".into())).unwrap_err(),
-            "bad shader"
-        );
+        assert_eq!(fixture.load(|| Err("bad shader".into())).unwrap_err(), "bad shader");
         assert_eq!(std::fs::read(&fixture.path).unwrap(), corrupt);
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         assert_eq!(fixture.load(|| panic!("expected repair")).unwrap(), shader());
@@ -1325,9 +1775,30 @@ mod tests {
             postfx_key([7; 32], Strips { vignette: true, ..none }),
             postfx_key([7; 32], Strips { gradient: true, ..none }),
             postfx_key([7; 32], Strips { dof: true, ..none }),
-            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+            postfx_key(
+                [7; 32],
+                Strips {
+                    heat_haze: true,
+                    ..none
+                },
+            ),
+            postfx_key(
+                [7; 32],
+                Strips {
+                    vignette: true,
+                    gradient: true,
+                    ..none
+                },
+            ),
+            postfx_key(
+                [7; 32],
+                Strips {
+                    vignette: true,
+                    gradient: true,
+                    dof: true,
+                    heat_haze: true,
+                },
+            ),
         ];
         for (n, key) in keys.iter().enumerate() {
             assert_ne!(*key, [7; 32]);
@@ -1346,10 +1817,21 @@ mod tests {
         assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
         assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
         assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
-        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
+        assert_eq!(
+            strips_of(true, true, true, false),
+            Strips {
+                heat_haze: true,
+                ..none
+            }
+        );
         assert_eq!(
             strips_of(false, false, false, false),
-            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+            Strips {
+                vignette: true,
+                gradient: true,
+                dof: true,
+                heat_haze: true
+            }
         );
     }
 
@@ -1386,5 +1868,424 @@ mod tests {
         };
         assert_eq!(decode(&key, &encode(&key, &plain)).as_ref(), Some(&plain));
         assert!(!plain.has_promotions());
+    }
+
+    fn matched_fixture() -> (BuildState, Manifest) {
+        let mut s = emit::effective_settings();
+        s.max_wave = 64;
+        s.wave32 = false;
+        s.amd = true;
+        s.view_heap = 999999;
+        s.view_title = 606782;
+        let mut header = format!("format 1\nsources {}\n", key::SOURCES_DIGEST);
+        let mut files = Vec::new();
+        let full = blake3::hash(b"container").to_hex().to_string();
+        for (i, name) in key::PROFILES.iter().enumerate() {
+            let mut profile = s.clone();
+            profile.float_bits = i as u32;
+            header.push_str(&format!(
+                "profile {name} {} {}\n",
+                key::hex(&emit::signature_of(&profile)),
+                profile.text()
+            ));
+            files.push(format!("{} {:016x} E # {full}\n", &full[..16], 10 + i));
+        }
+        header.push_str("programs 1\n");
+        let (text, packed, ids) = key::assemble(&header, &files).unwrap();
+        let table = Manifest::parse(&text, &packed, &ids).unwrap();
+        let signature = emit::signature_of(&s);
+        let settings_hash = emit::settings_hash(&s);
+        let state = BuildState {
+            generation: emit::settings_generation(),
+            warp: false,
+            signature,
+            settings_hash,
+            settings: s,
+            source: [3; 32],
+            profile: Some(0),
+            ready: true,
+        };
+        (state, table)
+    }
+
+    #[test]
+    fn source_basis_when_sources_differ() {
+        let (s, t) = matched_fixture();
+        let select = |source| matching_profile(Some(&t), source, &s.settings, &s.signature, true);
+        assert_eq!(select("stale"), None);
+        if !s.settings.custom() && !s.settings.diagnostics {
+            assert_eq!(select(key::SOURCES_DIGEST), Some(0))
+        }
+        assert_ne!(
+            source_stamp(&s.settings_hash, false),
+            source_stamp(&s.settings_hash, true)
+        );
+    }
+
+    #[test]
+    fn source_basis_when_no_profile_matches() {
+        let (s, t) = matched_fixture();
+        let check = |settings: &emit::EffectiveSettings, eligible| {
+            matching_profile(Some(&t), key::SOURCES_DIGEST, settings, &s.signature, eligible)
+        };
+        assert_eq!(check(&s.settings, false), None);
+        for n in [0, 32, 128] {
+            let mut changed = s.settings.clone();
+            changed.max_wave = n;
+            assert_eq!(check(&changed, true), None);
+        }
+        let mut changed = s.settings.clone();
+        changed.diagnostics = true;
+        assert_eq!(check(&changed, true), None);
+        changed = s.settings.clone();
+        changed.switches[0].1 = Some("".into());
+        assert_eq!(check(&changed, true), None);
+        changed = s.settings.clone();
+        changed.facts.wine = true;
+        assert_eq!(check(&changed, true), None);
+        assert_eq!(
+            matching_profile(None, key::SOURCES_DIGEST, &s.settings, &s.signature, true),
+            None
+        );
+    }
+
+    #[test]
+    fn source_basis_for_unlisted_and_error_programs() {
+        let (mut s, t) = matched_fixture();
+        let plain = Strips::default();
+        assert!(matches!(
+            basis(&s, Some(&t), b"container", Variant::Base, plain),
+            KeyBasis::Output { digest: 10, .. }
+        ));
+        assert_eq!(
+            basis(&s, Some(&t), b"container", Variant::Quad, plain),
+            KeyBasis::Source
+        );
+        assert_eq!(basis(&s, Some(&t), b"unknown", Variant::Base, plain), KeyBasis::Source);
+        assert_eq!(basis(&s, None, b"container", Variant::Base, plain), KeyBasis::Source);
+        s.ready = false;
+        assert_eq!(
+            basis(&s, Some(&t), b"container", Variant::Base, plain),
+            KeyBasis::Source
+        );
+    }
+
+    #[test]
+    fn source_basis_with_any_postfx_strip() {
+        let (s, t) = matched_fixture();
+        for mask in 1..16 {
+            let strips = Strips {
+                dof: mask & 1 != 0,
+                gradient: mask & 2 != 0,
+                vignette: mask & 4 != 0,
+                heat_haze: mask & 8 != 0,
+            };
+            assert_eq!(
+                basis(&s, Some(&t), b"container", Variant::Base, strips),
+                KeyBasis::Source
+            );
+        }
+    }
+
+    #[test]
+    fn source_basis_for_unpromoted_variants() {
+        let (s, t) = matched_fixture();
+        for variant in [Variant::BaseUnpromoted, Variant::QuadUnpromoted] {
+            assert_eq!(
+                basis(&s, Some(&t), b"container", variant, Strips::default()),
+                KeyBasis::Source
+            );
+        }
+    }
+
+    fn out(signature: [u8; 16], digest: u64, variant: Variant) -> CacheKey {
+        output_key(
+            variant_id(variant),
+            &signature,
+            digest,
+            true,
+            false,
+            &[7; 32],
+            b"container",
+        )
+    }
+
+    #[test]
+    fn output_and_source_key_spaces_are_disjoint() {
+        assert_ne!(Fixture::key(), out([3; 16], 10, Variant::Base));
+        assert_ne!(out([3; 16], 10, Variant::Quad), out([3; 16], 10, Variant::Base));
+    }
+
+    #[test]
+    fn output_key_moves_iff_digest_moves() {
+        let keys = |changed| {
+            (0..5)
+                .flat_map(move |p| {
+                    [Variant::Base, Variant::Quad].map(|variant| {
+                        let digest = if changed && p == 1 && matches!(variant, Variant::Quad) {
+                            12
+                        } else {
+                            10
+                        };
+                        out([p; 16], digest, variant)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = keys(false);
+        let after = keys(true);
+        assert_eq!(
+            before
+                .iter()
+                .zip(&after)
+                .enumerate()
+                .filter_map(|(i, (a, b))| (a != b).then_some(i))
+                .collect::<Vec<_>>(),
+            [3]
+        );
+        assert_ne!(before[0], before[2]);
+    }
+
+    #[test]
+    fn body_digest_golden_per_format() {
+        let mut original = shader();
+        let word = body_digest(&original);
+        assert_eq!((FORMAT, word), (5, 1_422_054_117_863_366_099));
+        let encoded = encode(&Fixture::key(), &original);
+        assert_eq!(word, digest_body_bytes(&encoded[..encoded.len() - 32]));
+        let abi = abi_digest(&original);
+        original.dxil.push(7);
+        assert_ne!(word, body_digest(&original));
+        assert_eq!(abi, abi_digest(&original));
+        original.dxil.pop();
+        original.raw_uav_shift_base += 1;
+        assert_ne!(word, body_digest(&original));
+        assert_ne!(abi, abi_digest(&original));
+        let other = encode(&out([1; 16], word, Variant::Base), &shader());
+        assert_ne!(other, encoded);
+        assert_eq!(digest_body_bytes(&other[..other.len() - 32]), word);
+    }
+
+    fn verified(f: &Fixture, digest: u64) -> Lookup {
+        let signature = [5; 16];
+        Lookup {
+            key: out(signature, digest, Variant::Base),
+            source: Fixture::key(),
+            basis: KeyBasis::Output {
+                profile: 0,
+                signature,
+                digest,
+            },
+            generation: emit::settings_generation(),
+            trust: Some(f.cache.disk.get().unwrap().trust(signature)),
+        }
+    }
+
+    #[test]
+    fn read_tripwire_rejects_forged_entry() {
+        let f = Fixture::new("forged");
+        let lookup = verified(&f, body_digest(&shader()));
+        let disk = &f.cache.disk.get().unwrap().cache;
+        let mut forged = shader();
+        forged.dxil.push(1);
+        disk.store(&lookup.key, &encode(&lookup.key, &forged)).unwrap();
+        disk.store(&lookup.source, &encode(&lookup.source, &forged)).unwrap();
+        assert!(f.cache.cached_dxil(|| lookup.clone()).is_none());
+        assert_eq!(f.cache.misses.load(Ordering::Relaxed), 0);
+        let mut calls = 0;
+        let actual = f
+            .cache
+            .cached(
+                b"container",
+                Variant::Base,
+                || lookup.clone(),
+                |_| {
+                    calls += 1;
+                    Ok(shader())
+                },
+            )
+            .unwrap();
+        assert_eq!(actual, shader());
+        assert_eq!(calls, 1);
+        assert_eq!(f.cache.cached_dxil(|| lookup.clone()), Some(shader().dxil));
+        assert!(lookup.allowed());
+        assert_eq!(f.cache.canaries.finish(), Ok(0));
+    }
+
+    #[test]
+    fn write_tripwire_stores_under_source_and_distrusts() {
+        let f = Fixture::new("mismatch");
+        let lookup = verified(&f, 99);
+        f.cache
+            .cached(b"container", Variant::Base, || lookup.clone(), |_| Ok(shader()))
+            .unwrap();
+        assert!(!lookup.allowed());
+        assert_eq!(f.cache.test_probe(Fixture::key), Some(shader().dxil));
+        assert!(!f.cache.disk.get().unwrap().cache.path_for(&lookup.key).exists());
+        let other = Fixture::new("error");
+        let expected = verified(&other, 99);
+        assert!(
+            other
+                .cache
+                .cached(
+                    b"container",
+                    Variant::Base,
+                    || expected.clone(),
+                    |_| Err("failed".into())
+                )
+                .is_err()
+        );
+        assert!(!expected.allowed());
+        assert!(!other.path.exists());
+        assert_eq!(other.cache.misses.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn distrust_marker_persists() {
+        let f = Fixture::new("marker");
+        let lookup = verified(&f, 99);
+        let trust = lookup.trust.as_ref().unwrap();
+        trust.reject(b"container", Variant::Base, lookup.basis, None);
+        assert!(!Trust::new(&f.root, key::SOURCES_DIGEST, [5; 16]).trusted());
+        assert!(Trust::new(&f.root, key::SOURCES_DIGEST, [6; 16]).trusted());
+        assert!(Trust::new(&f.root, &"0".repeat(64), [5; 16]).trusted());
+        let blocked = Trust::new(&f.root.join("absent"), key::SOURCES_DIGEST, [5; 16]);
+        blocked.reject(b"container", Variant::Base, lookup.basis, None);
+        assert!(!blocked.trusted());
+        assert!(!blocked.marker.exists());
+    }
+
+    #[test]
+    fn canary_mismatch_distrusts() {
+        for (case, panic) in [("canary", false), ("canary-panic", true)] {
+            let f = Fixture::new(case);
+            let lookup = verified(&f, 99);
+            let job = Canary {
+                container: b"container".to_vec(),
+                variant: Variant::Base,
+                lookup: lookup.clone(),
+                cache: f.cache.disk.get().unwrap().cache.clone(),
+            };
+            assert!(
+                job.replay(|| {
+                    assert!(!panic);
+                    Ok(shader())
+                })
+                .is_err()
+            );
+            assert!(!lookup.allowed());
+            assert_eq!(f.path.exists(), !panic);
+            assert_eq!(f.cache.misses.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn canaries_stop_at_eight_and_drain_short_runs() {
+        // One wave32 compute group containing only s_endpgm.
+        let container=key::unhex::<172>("445842430000000000000000000000000000000001000000ac00000001000000240000004458494c800000000000000000000000000000000000000000000000000000005844415401000000240000000d0000003000000050000000584243480300000038000000000000001401000000000000789c730b0ef66564646060616400033608c5f07edfda7ba460a83638c0259e016340ed6341925340574c2300b21a863141e37e00d8763027").unwrap();
+        let shader = translate_uncached(&container, Variant::Base, Strips::default()).unwrap();
+        for (n, case) in [(2, "short-drain"), (12, "bounded-drain")] {
+            let f = Fixture::new(case);
+            let lookup = verified(&f, body_digest(&shader));
+            let disk = &f.cache.disk.get().unwrap().cache;
+            disk.store(&lookup.key, &encode(&lookup.key, &shader)).unwrap();
+            for _ in 0..n {
+                f.cache
+                    .cached(&container, Variant::Base, || lookup.clone(), |_| panic!())
+                    .unwrap();
+            }
+            assert_eq!(f.cache.canaries.finish(), Ok(n.min(8)));
+            assert_eq!(f.cache.canaries.finish(), Ok(n.min(8)));
+            assert_eq!(f.cache.hits.load(Ordering::Relaxed), n as u64);
+            assert_eq!(f.cache.misses.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn pre_init_key_recomputed_after_init() {
+        const CHILD: &str = "TEST_EARLY_SHADER_KEY";
+        if std::env::var_os(CHILD).is_none() {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            for name in larp_shader::SWITCHES
+                .iter()
+                .chain(key::LATER_SWITCHES)
+                .chain(key::EMULATION)
+            {
+                cmd.env_remove(name);
+            }
+            let child = cmd
+                .args(["--exact", "shader_cache::tests::pre_init_key_recomputed_after_init"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let early = build();
+        assert!(!early.ready && early.profile.is_none());
+        assert!(!crate::vendor::selected());
+        assert!(!warm_index_allowed());
+        let before = translation_key(&early, b"container", Variant::Base, Strips::default());
+        crate::stand_in_for(crate::TranslationProfile::Amd).unwrap();
+        let fixture = build();
+        assert!(!fixture.ready && fixture.profile.is_none());
+        assert!(!before.current());
+        assert_ne!(early.source, fixture.source);
+        assert_ne!(early.signature, fixture.signature);
+        assert_ne!(
+            before.source,
+            translation_key(&fixture, b"container", Variant::Base, Strips::default()).source
+        );
+        assert!(!warm_index_allowed());
+    }
+
+    #[test]
+    fn concurrent_rejection_prevents_a_late_hit_or_output_write() {
+        let f = Fixture::new("late-trust");
+        let lookup = verified(&f, body_digest(&shader()));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (done, wait) = std::sync::mpsc::channel();
+            let cache = &f.cache;
+            let late = lookup.clone();
+            let job = scope.spawn(move || {
+                cache.cached(
+                    b"container",
+                    Variant::Base,
+                    || late,
+                    |_| {
+                        tx.send(()).unwrap();
+                        wait.recv().unwrap();
+                        Ok(shader())
+                    },
+                )
+            });
+            rx.recv().unwrap();
+            lookup
+                .trust
+                .as_ref()
+                .unwrap()
+                .reject(b"container", Variant::Base, lookup.basis, None);
+            done.send(()).unwrap();
+            assert_eq!(job.join().unwrap().unwrap(), shader());
+        });
+        let disk = &f.cache.disk.get().unwrap().cache;
+        assert!(!disk.path_for(&lookup.key).exists());
+        assert_eq!(f.cache.test_probe(Fixture::key), Some(shader().dxil));
+        disk.store(&lookup.key, &encode(&lookup.key, &shader())).unwrap();
+        assert!(f.cache.cached_dxil(|| lookup.clone()).is_none());
+    }
+
+    #[test]
+    fn stale_local_edit_never_reads_old_entries() {
+        let f = Fixture::new("stale");
+        let mut lookup = verified(&f, body_digest(&shader()));
+        let disk = &f.cache.disk.get().unwrap().cache;
+        disk.store(&lookup.key, &encode(&lookup.key, &shader())).unwrap();
+        assert_eq!(f.cache.test_probe(Fixture::key), None);
+        lookup.generation = lookup.generation.wrapping_add(1);
+        assert_eq!(f.cache.cached_dxil(|| lookup.clone()), None);
+        assert_eq!(f.cache.hits.load(Ordering::Relaxed), 0);
     }
 }

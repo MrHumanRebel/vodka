@@ -537,8 +537,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        // Per source card buffer, not a null UAV barrier (larp #3569).
-        list.ResourceBarrier(&crate::host::uav_barriers_for(copies.iter().map(|c| &c.shadow.buffer)));
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
@@ -578,17 +577,6 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     last.defer_readback_backs(backs);
 }
 
-/// Maximum per-thread scratch capacity retained between [`title_hash`] calls.
-const MAX_RETAINED_SCRATCH: usize = 1024 * 1024;
-
-/// Drops oversized scratch allocations deterministically so retained capacity
-/// never depends on allocator `shrink_to` behavior.
-fn shrink_scratch(buf: &mut Vec<u8>) {
-    if buf.capacity() > MAX_RETAINED_SCRATCH {
-        *buf = Vec::new();
-    }
-}
-
 /// The hash of the object's title memory now; `None` if not readable.
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     thread_local! {
@@ -597,9 +585,7 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
         s.resize(rb.len, 0);
-        let hash = crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes());
-        shrink_scratch(&mut s);
-        hash
+        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
     })
 }
 
@@ -970,75 +956,4 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
-}
-
-#[cfg(test)]
-mod scratch_tests {
-    use super::*;
-
-    #[test]
-    fn shrink_scratch_drops_oversized_capacity_only() {
-        let mut small = Vec::with_capacity(64 * 1024);
-        small.resize(64 * 1024, 1);
-        shrink_scratch(&mut small);
-        assert!(small.capacity() <= MAX_RETAINED_SCRATCH);
-        assert_eq!(small.len(), 64 * 1024);
-
-        let mut at_cap = Vec::with_capacity(MAX_RETAINED_SCRATCH);
-        at_cap.resize(1024, 1);
-        shrink_scratch(&mut at_cap);
-        assert_eq!(at_cap.capacity(), MAX_RETAINED_SCRATCH);
-        assert_eq!(at_cap.len(), 1024);
-
-        let mut big = Vec::with_capacity(MAX_RETAINED_SCRATCH + 4096);
-        big.resize(MAX_RETAINED_SCRATCH + 1, 1);
-        shrink_scratch(&mut big);
-        assert!(big.is_empty());
-        assert_eq!(big.capacity(), 0);
-        assert!(big.capacity() <= MAX_RETAINED_SCRATCH);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn bench_title_hash(buf: &[u8], bounded: bool) -> Option<[u8; 32]> {
-    if bounded {
-        let rb = Readback {
-            start: buf.as_ptr() as usize,
-            len: buf.len(),
-            #[cfg(feature = "diagnostics")]
-            coherent: true,
-            alive: Mutex::new(true),
-            #[cfg(feature = "diagnostics")]
-            copy: Mutex::new(Weak::new()),
-            buffers: Mutex::default(),
-            in_air: Mutex::default(),
-            landed_sent: AtomicU64::new(0),
-            sent: AtomicU64::new(0),
-            seq: AtomicU64::new(0),
-            hash: Mutex::new(None),
-            #[cfg(feature = "diagnostics")]
-            landings: AtomicU64::new(0),
-            #[cfg(feature = "diagnostics")]
-            reads: [const { AtomicU64::new(0) }; FOUND],
-            #[cfg(feature = "diagnostics")]
-            cpu_writes: AtomicU64::new(0),
-            #[cfg(feature = "diagnostics")]
-            verify: Mutex::new(None),
-            #[cfg(feature = "diagnostics")]
-            verified: AtomicU64::new(0),
-            #[cfg(feature = "diagnostics")]
-            checked: AtomicU64::new(0),
-            #[cfg(feature = "diagnostics")]
-            said: AtomicBool::new(false),
-        };
-        return title_hash(&rb);
-    }
-    thread_local! {
-        static BASE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    BASE_SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        s.resize(buf.len(), 0);
-        crate::host::read_title(buf.as_ptr(), &mut s).then(|| *blake3::hash(&s).as_bytes())
-    })
 }

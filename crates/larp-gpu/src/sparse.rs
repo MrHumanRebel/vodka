@@ -22,7 +22,7 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
+//! back at once: nothing on a queue maps it. A mapped chunk idle for [`idle_timeout_us`] is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
@@ -75,31 +75,40 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
-/// The same while the card's use is past its target (`crate::cardmem`): an empty chunk's
-/// memory is what the card lacks then, and a quarter of a second still spares the chunks a
-/// structure freed and built again a frame later. (LarpCity PR #5692, `9f0a1e6f`.)
-const IDLE_TIGHT_US: u64 = 250_000;
+const NORMAL_IDLE_US: u64 = 2_000_000;
+const PRESSURE_IDLE_US: u64 = 500_000;
 
-/// Whether the card's use is past its target, as the frame's pressure step last saw it
-/// ([`set_tight`]).
-static TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The card's use is (or is no longer) past its target: called once a frame
-/// (`crate::cardmem::pressure_tick`).
-pub(crate) fn set_tight(tight: bool) {
-    TIGHT.store(tight, Ordering::Relaxed);
+fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
+    if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
 }
 
-/// How long a chunk with no user stands mapped, by whether the card's use is past its target.
-fn idle_us(tight: bool) -> u64 {
-    if tight { IDLE_TIGHT_US } else { IDLE_US }
+fn idle_timeout_us() -> u64 {
+    idle_timeout_for(crate::cardmem::pressure_level(), || {
+        // Avoid taking the card figures lock on every calm submission.
+        // Like cardmem's frame sample, expire the hint even if frames stop.
+        thread_local! {
+            static CALM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        let frame = crate::frame::current();
+        let now = crate::host::now_us();
+        if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
+            return false;
+        }
+        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+        if !over {
+            CALM.set(Some((frame, now + 50_000)));
+        }
+        over
+    })
 }
 
-/// [`idle_us`] now.
-fn idle_now() -> u64 {
-    idle_us(TIGHT.load(Ordering::Relaxed))
+/// Last idle start eligible this submission. Sample pressure only once
+/// the oldest chunk could expire, before taking the registry lock.
+fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
+    if now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+        return None;
+    }
+    now.checked_sub(timeout()).filter(|&cutoff| oldest <= cutoff)
 }
 
 /// What a buffer is for, for the counts.
@@ -206,9 +215,8 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// set under [`SPARSE`]'s lock, read without it.
 static URGENT: AtomicBool = AtomicBool::new(false);
 
-/// Earliest `crate::host::now_us()` timestamp at which the oldest entry in
-/// `idle` becomes eligible to unmap (`u64::MAX`: `idle` is empty). Avoids
-/// locking [`SPARSE`] on every submission during the 2 s idle grace period.
+/// Start of the oldest idle interval (`u64::MAX` when empty). Keeping
+/// the start lets pressure changes advance or postpone an existing wake.
 static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
@@ -226,6 +234,11 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Backing bytes, including idle chunks that have not been unmapped yet.
+pub(crate) fn held(class: Class) -> u64 {
+    HELD[class as usize].load(Ordering::Relaxed)
+}
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
@@ -240,10 +253,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
     // NVIDIA's driver can exhaust GPU address mappings under vkd3d
     // (PR #204). Leave Radeon and native Windows on their existing path.
-    let whole = std::env::var("LARP_WINE_NO_SPARSE").map_or_else(
-        |_| crate::host::on_wine() && larp_shader::emit::host_nvidia(),
-        |v| v.trim() != "0",
-    );
+    let whole = crate::vendor::policy().whole_buffers;
     if whole && tier >= D3D12_TILED_RESOURCES_TIER_1.0 {
         tracing::info!(tier, "LARP_WINE_NO_SPARSE: using whole buffers");
         TIER.store(0, Ordering::Relaxed);
@@ -336,18 +346,6 @@ impl Sparse {
     }
 
     /// The buffer (its width the size asked for, on its chunk).
-    /// The first of `ranges` (bytes at, length) whose every chunk has memory now (taken or
-    /// mapped): a span of it maps nothing new. One look under the lock for all of them.
-    /// (LarpCity PR #5692, `9f0a1e6f`.)
-    pub(crate) fn first_held(&self, ranges: &[(u64, u64)]) -> Option<usize> {
-        let r = registry();
-        let entry = r.buffers.get(&self.id)?;
-        ranges.iter().position(|&(at, len)| {
-            span_chunks(self.width, self.chunk, at, len)
-                .is_some_and(|(first, last)| (first..=last).all(|c| entry.chunks.contains_key(&c)))
-        })
-    }
-
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.resource
     }
@@ -360,7 +358,8 @@ impl Sparse {
         if at >= self.width {
             return None;
         }
-        let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
+        let end = (at + len.max(1)).min(self.width);
+        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let host = crate::host::host()?;
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
@@ -460,8 +459,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(idle_now()), Ordering::Release);
+            if idle.len() == 1 {
+                NEXT_IDLE_US.store(now, Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -480,38 +479,23 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
-/// The chunks the `len` bytes at `at` touch in a buffer of `width` bytes cut in chunks of
-/// `chunk`: the first and the last; `None` for bytes past its end.
-fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
-    if at >= width {
-        return None;
-    }
-    let end = (at + len.max(1)).min(width);
-    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
-}
-
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`idle_timeout_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
-    let now = if urgent {
-        crate::host::now_us()
-    } else {
-        let next = NEXT_IDLE_US.load(Ordering::Acquire);
-        if next == u64::MAX {
-            return;
-        }
-        let now = crate::host::now_us();
-        #[cfg(all(test, windows))]
-        let now = idle_test::NOW.take().unwrap_or(now);
-        if now < next {
-            return;
-        }
-        now
-    };
-    let idle_for = idle_now();
+    let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
+    if !urgent && oldest == u64::MAX {
+        return;
+    }
+    let now = crate::host::now_us();
+    #[cfg(all(test, windows))]
+    let now = if urgent { now } else { idle_test::NOW.take().unwrap_or(now) };
+    let cutoff = idle_cutoff(now, oldest, idle_timeout_us);
+    if !urgent && cutoff.is_none() {
+        return;
+    }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -540,7 +524,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + idle_for > now {
+            if cutoff.is_none_or(|last| at > last) {
                 break;
             }
             idle.pop_front();
@@ -573,10 +557,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
-        NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(idle_for)),
-            Ordering::Release,
-        );
+        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -622,204 +603,6 @@ fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
         out.push(run);
     }
     out
-}
-
-// Moving chunks (the pieces' buffers only; LarpCity PR #5692, `9f0a1e6f`,
-// `02a1cad0`, `d07fc42f`). A chunk heap goes back only once its last chunk
-// does (`crate::heaps` `TILE_HEAP`), and chunks are let go in no order a heap
-// can follow: a 6 GB card held 360-540 MB free in its chunk heaps, none
-// empty. A chunk of the pieces' buffers can move, as nothing holds its
-// memory but its mapping: its bytes are copied to a piece of a fuller heap
-// and the chunk mapped there, on the graphics queue behind every copy-queue
-// write and compute flight sent so far, as an unmapping goes
-// (`Host::tiles_send`): a write sent before the move is in the bytes
-// copied, one sent after it lands in the new piece (the copy queue goes
-// behind the move's fence, `Host::geometry_tiles_sent`). The copy goes into
-// a scratch reserved buffer mapped to the new pieces for it, and unmapped
-// behind it. The old piece goes back once the submission has finished.
-// Structures' chunks do not move ("mapping a tile into or out of an
-// acceleration structure invalidates that tile's contents"); the
-// positions' pool is left as it is.
-
-/// The most chunk bytes moved for one submission: the scratch buffer's size.
-const MOVE_MOST: u64 = 16 << 20;
-/// Chunks move while the chunk heaps hold at least this much free and a
-/// quarter of their bytes is free; out of heaps at most three quarters taken
-/// (at half, a run kept 240-290 MB free in some 55 heaps).
-const MOVE_SLACK: u64 = 48 << 20;
-const MOVE_SPARSE_MILLI: u64 = 750;
-/// Submissions between two looks for chunks to move.
-const MOVE_EVERY: u64 = 2;
-/// Chunks with no room in a fuller heap a look passes over before it ends.
-const MOVE_MOST_REFUSED: u32 = 16;
-
-/// Chunks moved since the start, and their bytes.
-static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// For the card memory summary: [`MOVED`].
-pub(crate) fn moved() -> [u64; 2] {
-    [MOVED[0].load(Ordering::Relaxed), MOVED[1].load(Ordering::Relaxed)]
-}
-
-/// Whether the chunk heaps (each: number, free bytes, size) are worth moving
-/// chunks in ([`MOVE_SLACK`]), and if so the heaps to empty: their numbers,
-/// each with its free bytes. Near the card's target (`card_over`) the
-/// quarter free is not waited for.
-fn move_from(heaps: &[(usize, u64, u64)], card_over: bool) -> Option<Vec<(usize, u64)>> {
-    let (free, size) = heaps.iter().fold((0, 0), |(f, s), &(_, free, size)| (f + free, s + size));
-    if free < MOVE_SLACK || (!card_over && free * 4 < size) {
-        return None;
-    }
-    let from: Vec<(usize, u64)> = heaps
-        .iter()
-        .filter(|&&(_, free, size)| free < size && (size - free) * 1000 <= size * MOVE_SPARSE_MILLI)
-        .map(|&(i, free, _)| (i, free))
-        .collect();
-    (!from.is_empty()).then_some(from)
-}
-
-/// The scratch buffer moves copy through: reserved, [`MOVE_MOST`] bytes,
-/// made once (`None` where it cannot be).
-struct Scratch(Option<ID3D12Resource>);
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Scratch {}
-// SAFETY: as above.
-unsafe impl Sync for Scratch {}
-
-fn scratch() -> Option<ID3D12Resource> {
-    static SCRATCH: std::sync::OnceLock<Scratch> = std::sync::OnceLock::new();
-    SCRATCH
-        .get_or_init(|| {
-            let made = (|| {
-                let host = crate::host::host()?;
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: MOVE_MOST,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                };
-                let mut made: Option<ID3D12Resource> = None;
-                // SAFETY: plain creation of a buffer.
-                unsafe { host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
-                made
-            })();
-            Scratch(made)
-        })
-        .0
-        .clone()
-}
-
-/// Chunks to move for one submission ([`moves`]): each chunk's buffer, first
-/// tile and tiles, and the heap and its first tile it goes to; the pieces
-/// they leave (to go back once the submission has finished); the scratch
-/// buffer.
-pub(crate) struct Moves {
-    moves: Vec<Op>,
-    pub(crate) old: Vec<crate::heaps::Tiles>,
-    scratch: ID3D12Resource,
-}
-
-impl Moves {
-    /// The copies into the scratch buffer, recorded on `list`: each chunk
-    /// in turn from the scratch's start.
-    ///
-    /// # Safety
-    /// `list` is open; the buffers are live.
-    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
-        let mut at = 0;
-        for m in &self.moves {
-            let bytes = u64::from(m.tiles) * TILE;
-            // SAFETY: the caller's; both ranges lie in their buffers.
-            unsafe { list.CopyBufferRegion(&self.scratch, at, &m.resource, u64::from(m.tile) * TILE, bytes) };
-            at += bytes;
-        }
-    }
-
-    /// On `queue`, in order: the scratch mapped to the new pieces, `list`
-    /// (the copies, [`Moves::record`]), the chunks mapped to the new
-    /// pieces, the scratch mapped to NULL.
-    pub(crate) fn send(&self, queue: &ID3D12CommandQueue, list: &ID3D12CommandList) {
-        let mut scratch_maps = Vec::with_capacity(self.moves.len());
-        let mut at = 0;
-        for m in &self.moves {
-            scratch_maps.push(Op { resource: self.scratch.clone(), tile: at, tiles: m.tiles, heap: m.heap.clone() });
-            at += m.tiles;
-        }
-        update(queue, &mut scratch_maps);
-        // SAFETY: a closed list of ours.
-        unsafe { queue.ExecuteCommandLists(&[Some(list.clone())]) };
-        let mut chunks: Vec<Op> = self
-            .moves
-            .iter()
-            .map(|m| Op { resource: m.resource.clone(), tile: m.tile, tiles: m.tiles, heap: m.heap.clone() })
-            .collect();
-        update(queue, &mut chunks);
-        update(queue, &mut [Op { resource: self.scratch.clone(), tile: 0, tiles: at, heap: None }]);
-    }
-}
-
-/// Chunks of the pieces' buffers to move out of the emptiest chunk heaps
-/// into fuller ones (comment above), [`MOVE_MOST`] bytes at most, each
-/// already counted as lying where it goes; `None` with nothing to move.
-/// Under the submission lock, after [`send`], every [`MOVE_EVERY`]
-/// submissions.
-pub(crate) fn moves() -> Option<Moves> {
-    static LOOKS: AtomicU64 = AtomicU64::new(0);
-    if !LOOKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(MOVE_EVERY) {
-        return None;
-    }
-    // Near the card's target the quarter is not waited for (as the texture
-    // heaps' compaction): 32 heaps held 97 MB free (19%) with the card at
-    // its target and no chunk moving.
-    let card_over = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() / 2 > f.target());
-    let from = move_from(&crate::heaps::tile_heaps(), card_over)?;
-    let scratch = scratch()?;
-    let mut r = registry();
-    let (mut moves, mut old, mut bytes, mut refused) = (Vec::new(), Vec::new(), 0, 0);
-    'buffers: for e in r.buffers.values_mut().filter(|e| e.class == Class::Geometry && !e.dead) {
-        let tiles = (e.chunk / TILE) as u32;
-        for (&c, k) in &mut e.chunks {
-            if bytes + e.chunk > MOVE_MOST {
-                break 'buffers;
-            }
-            // Mapped and held: a chunk waiting for its mapping is mapped
-            // where it is, an idle one goes by itself.
-            if !k.mapped || k.users == 0 {
-                continue;
-            }
-            let Some(&(_, free)) = from.iter().find(|&&(i, _)| i == k.tiles.number()) else { continue };
-            // No fuller heap with room for this chunk: others may still
-            // have one. Ending the look here had the same first chunk end
-            // every look, and the moves stopped with 311 MB free in 48
-            // chunk heaps.
-            let Some(new) = crate::heaps::tiles_fuller(e.class.pool(), e.chunk, free) else {
-                refused += 1;
-                if refused >= MOVE_MOST_REFUSED {
-                    break 'buffers;
-                }
-                continue;
-            };
-            moves.push(Op {
-                resource: e.resource.clone(),
-                tile: c * tiles,
-                tiles,
-                heap: Some((new.heap().clone(), (new.at() / TILE) as u32)),
-            });
-            old.push(std::mem::replace(&mut k.tiles, new));
-            bytes += e.chunk;
-        }
-    }
-    drop(r);
-    if moves.is_empty() {
-        return None;
-    }
-    MOVED[0].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    MOVED[1].fetch_add(bytes, Ordering::Relaxed);
-    Some(Moves { moves, old, scratch })
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
@@ -890,7 +673,7 @@ pub(crate) fn counts(class: Class) -> Counts {
         tier: TIER.load(Ordering::Relaxed).max(0),
         buffers: get(&BUFFERS),
         reserved: get(&RESERVED),
-        held: get(&HELD),
+        held: held(class),
         mapped: get(&MAPPED),
         whole: get(&WHOLE),
         refused: get(&REFUSED),
@@ -913,7 +696,7 @@ pub(crate) mod idle_test {
         let buffer = Sparse::new(2 * TILE, TILE, D3D12_RESOURCE_STATE_COMMON, Class::Geometry)
             .expect("reserved geometry needs tiled resources tier 2");
         // Seed the two pending chunks from a 4 MiB heap instead of opening
-        // the normal 64/128 MiB geometry pool for this tiny fixture.
+        // a larger buffer heap for this tiny fixture.
         {
             let mut r = registry();
             for c in 0..2 {
@@ -940,7 +723,7 @@ pub(crate) mod idle_test {
 
     pub(crate) fn unmap_first(host: &Host, buffer: &Sparse, first: Span) {
         drop(first);
-        let deadline = NEXT_IDLE_US.load(Ordering::Acquire);
+        let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
         {
             let r = registry();
             assert!(!URGENT.load(Ordering::Acquire));
@@ -948,10 +731,10 @@ pub(crate) mod idle_test {
             assert_eq!(r.idle.len(), 1);
             let (at, id, chunk) = r.idle[0];
             assert_eq!((id, chunk), (buffer.id, 0));
-            assert_eq!(deadline, at + IDLE_US);
+            assert_eq!(oldest, at);
         }
         // Inject only the next non-urgent send's clock sample on this thread.
-        NOW.set(Some(deadline));
+        NOW.set(Some(oldest + NORMAL_IDLE_US));
         send(host);
         assert_eq!(NOW.take(), None, "missed the idle-only path");
         let r = registry();
@@ -964,7 +747,29 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+
+    #[test]
+    fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
+        assert_eq!(idle_timeout_for(0, || false), 2_000_000);
+        assert_eq!(idle_timeout_for(2, || false), 2_000_000);
+        assert_eq!(idle_timeout_for(0, || true), 500_000);
+        assert_eq!(idle_timeout_for(3, || unreachable!()), 500_000);
+        assert_eq!(idle_timeout_for(4, || unreachable!()), 500_000);
+    }
+
+    #[test]
+    fn pending_idle_wake_tracks_pressure_without_requeueing() {
+        let at = 100;
+        assert_eq!(idle_cutoff(at + 499_999, at, || unreachable!()), None);
+        assert_eq!(idle_cutoff(at + 2_000_000, u64::MAX, || unreachable!()), None);
+        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over));
+        assert_eq!(cutoff(500_000, false), None);
+        assert_eq!(cutoff(500_000, true), Some(at));
+        assert_eq!(cutoff(1_999_999, false), None);
+        assert_eq!(cutoff(2_000_000, false), Some(at));
+        assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {
@@ -996,42 +801,5 @@ mod tests {
                 TileRun { tile: 32, tiles: 32, heap_tile: Some(200) },
             ]
         );
-    }
-}
-
-#[cfg(test)]
-mod move_tests {
-    use super::{IDLE_TIGHT_US, IDLE_US, idle_us, move_from, span_chunks};
-
-    #[test]
-    fn chunks_move_only_out_of_emptier_heaps_while_the_chunk_heaps_hold_much_free() {
-        const M: u64 = 1 << 20;
-        // Too little free in all: nothing moves.
-        assert_eq!(move_from(&[(0, 8 * M, 16 * M), (1, 2 * M, 16 * M)], false), None);
-        // Enough free: the heaps at most three quarters taken, not an empty one.
-        let heaps = [(0, 14 * M, 16 * M), (1, 2 * M, 16 * M), (2, 16 * M, 16 * M), (3, 8 * M, 16 * M), (4, 12 * M, 16 * M)];
-        assert_eq!(move_from(&heaps, false), Some(vec![(0, 14 * M), (3, 8 * M), (4, 12 * M)]));
-        // A quarter free at least, whatever the bytes.
-        let full: Vec<_> = (0..40).map(|i| (i, M, 16 * M)).chain([(40, 12 * M, 16 * M)]).collect();
-        assert_eq!(move_from(&full, false), None);
-        // Near the card's target the slack alone decides: 32 heaps, 97 MB free.
-        let near: Vec<_> = (0..32).map(|i| (i, if i < 8 { 9 * M } else { M + M / 32 }, 16 * M)).collect();
-        assert_eq!(move_from(&near, false), None);
-        assert_eq!(move_from(&near, true).map(|from| from.len()), Some(8));
-    }
-
-    #[test]
-    fn empty_chunks_go_sooner_while_the_card_is_past_its_target() {
-        assert_eq!(idle_us(false), IDLE_US);
-        assert_eq!(idle_us(true), IDLE_TIGHT_US);
-        assert!(IDLE_TIGHT_US < IDLE_US && IDLE_TIGHT_US >= 100_000);
-    }
-
-    #[test]
-    fn a_span_names_the_chunks_its_bytes_touch() {
-        assert_eq!(span_chunks(16, 4, 3, 0), Some((0, 0)));
-        assert_eq!(span_chunks(16, 4, 3, 2), Some((0, 1)));
-        assert_eq!(span_chunks(16, 4, 12, 100), Some((3, 3)));
-        assert_eq!(span_chunks(16, 4, 16, 1), None);
     }
 }

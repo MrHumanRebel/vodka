@@ -9,6 +9,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use windows::{
+    Wdk::Graphics::Direct3D::{
+        D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
+        D3DKMT_WDDM_2_7_CAPS, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
+        D3DKMTQueryAdapterInfo, KMTQAITYPE_WDDM_2_7_CAPS,
+    },
+    Win32::Foundation::{LUID, NTSTATUS},
+};
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
@@ -81,61 +89,33 @@ pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
     }
     Ok(())
 }
+
+fn adapter_facts(
+    adapters: Vec<super::hardware::Adapter>,
+    query: impl FnOnce(LUID) -> Hags,
+) -> Facts {
+    let mut facts = Facts {
+        adapters: adapters.len(),
+        ..Facts::default()
+    };
+    if let Some(card) = adapters.into_iter().next() {
+        facts.gpu = card.gpu;
+        facts.vendor = card.vendor;
+        facts.vram_gb = card.vram as f64 / (1u64 << 30) as f64;
+        if card.vendor == 0x10de {
+            facts.nvidia_driver = card.umd.and_then(nvidia_version);
+            facts.hags = query(card.luid);
+        }
+    }
+    facts
+}
+
 #[cfg(windows)]
 pub(crate) fn facts() -> Facts {
-    use windows::Win32::{
-        Graphics::Dxgi::{
-            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
-        },
-        System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-    };
-    use windows::core::Interface;
-    let mut facts = Facts::default();
-    // SAFETY: plain DXGI queries; the descriptors are filled by DXGI.
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut facts = adapter_facts(super::hardware::adapters(), live_hags);
+    // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
     unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
-            if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-                let mut i = 0;
-                while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                    i,
-                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                ) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            } else {
-                let mut i = 0;
-                while let Ok(a) = factory.EnumAdapters1(i) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            }
-            let hardware: Vec<_> = adapters
-                .into_iter()
-                .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
-                .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-                // Real GPUs only: virtual display adapters (Parsec, remote
-                // desktop) have no video memory and are no choice for a game.
-                .filter(|(_, d)| {
-                    d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086)
-                })
-                .collect();
-            facts.adapters = hardware.len();
-            if let Some((adapter, desc)) = hardware.first() {
-                facts.gpu = String::from_utf16_lossy(&desc.Description)
-                    .trim_end_matches('\0')
-                    .to_owned();
-                facts.vendor = desc.VendorId;
-                facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de
-                    && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
-                {
-                    facts.nvidia_driver = Some(nvidia_version(umd as u64));
-                }
-            }
-        }
         let mut memory = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
@@ -149,11 +129,15 @@ pub(crate) fn facts() -> Facts {
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
-pub(crate) fn nvidia_version(umd: u64) -> (u32, u32) {
+pub(crate) fn nvidia_version(umd: u64) -> Option<(u32, u32)> {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
+    // Only decode a complete version whose suffix fits the five-digit scheme.
+    if umd >> 48 == 0 || c % 10 == 0 || d > 9999 {
+        return None;
+    }
     let joined = (c % 10) * 10000 + d;
-    (joined / 100, joined % 100)
+    Some((joined / 100, joined % 100))
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
@@ -365,24 +349,113 @@ pub(crate) fn hw_sch_mode() -> Option<u32> {
     (status.is_ok() && size == 4).then_some(data)
 }
 
-pub(crate) fn check_hags(facts: &Facts) -> Option<Check> {
-    (facts.vendor == 0x10de).then(|| hags_check(hw_sch_mode()))
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Hags {
+    #[default]
+    Unavailable,
+    Unsupported,
+    Disabled,
+    Enabled,
 }
 
-pub(crate) fn hags_check(mode: Option<u32>) -> Check {
-    let title = "Hardware-accelerated GPU scheduling";
-    match mode {
-        Some(2) => Check::new(
+fn live_hags(luid: LUID) -> Hags {
+    // SAFETY: each synchronous call borrows a correctly sized structure. The caps
+    // buffer stays alive until the query returns and the handle belongs to this call.
+    query_hags(
+        luid,
+        |open| unsafe { D3DKMTOpenAdapterFromLuid(open) },
+        |query| unsafe { D3DKMTQueryAdapterInfo(query) },
+        |close| unsafe { D3DKMTCloseAdapter(close) },
+    )
+}
+
+fn query_hags(
+    luid: LUID,
+    open: impl FnOnce(&mut D3DKMT_OPENADAPTERFROMLUID) -> NTSTATUS,
+    query: impl FnOnce(&mut D3DKMT_QUERYADAPTERINFO) -> NTSTATUS,
+    close: impl FnOnce(&D3DKMT_CLOSEADAPTER) -> NTSTATUS,
+) -> Hags {
+    let mut adapter = D3DKMT_OPENADAPTERFROMLUID {
+        AdapterLuid: luid,
+        hAdapter: 0,
+    };
+    if open(&mut adapter).is_err() {
+        return Hags::Unavailable;
+    }
+    let mut caps = D3DKMT_WDDM_2_7_CAPS::default();
+    let status = query(&mut D3DKMT_QUERYADAPTERINFO {
+        hAdapter: adapter.hAdapter,
+        Type: KMTQAITYPE_WDDM_2_7_CAPS,
+        pPrivateDriverData: (&raw mut caps).cast(),
+        PrivateDriverDataSize: std::mem::size_of_val(&caps) as u32,
+    });
+    let _ = close(&D3DKMT_CLOSEADAPTER {
+        hAdapter: adapter.hAdapter,
+    });
+    if status.is_err() {
+        return Hags::Unavailable;
+    }
+    // SAFETY: Value views the initialized WDDM 2.7 bitfield as a DWORD.
+    let value = unsafe { caps.Anonymous.Value };
+    match value & 0b11 {
+        0b11 => Hags::Enabled,  // HwSchSupported and HwSchEnabled
+        0b01 => Hags::Disabled, // HwSchSupported only
+        _ => Hags::Unsupported,
+    }
+}
+
+pub(crate) fn check_hags(facts: &Facts) -> Option<Check> {
+    (facts.vendor == 0x10de).then(|| hags_status(facts.hags, hw_sch_mode()))
+}
+
+const HAGS_TITLE: &str = "Hardware-accelerated GPU scheduling";
+
+pub(crate) fn hags_status(live: Hags, mode: Option<u32>) -> Check {
+    let title = HAGS_TITLE;
+    match (live, mode) {
+        (Hags::Enabled, _) => Check::new(
             "hags",
             title,
             Status::Ok,
             "On (needed for DLSS Frame Generation).",
         ),
-        Some(1) => Check::new(
+        (Hags::Unsupported, _) => Check::new(
+            "hags",
+            title,
+            Status::Info,
+            "The graphics card shown here does not support hardware scheduling.",
+        ),
+        (Hags::Disabled, Some(2)) => Check::new(
+            "hags",
+            title,
+            Status::Warn,
+            "Enabled in Windows settings but still inactive on this card. You may need to restart Windows.",
+        ),
+        (Hags::Disabled, _) => Check::new(
             "hags",
             title,
             Status::Warn,
             "Off: DLSS Frame Generation cannot run without it.",
+        )
+        .fix("Turn on", true, true),
+        (Hags::Unavailable, mode) => hags_check(mode),
+    }
+}
+
+pub(crate) fn hags_check(mode: Option<u32>) -> Check {
+    let title = HAGS_TITLE;
+    match mode {
+        Some(2) => Check::new(
+            "hags",
+            title,
+            Status::Ok,
+            "Enabled in Windows settings. The current state could not be checked.",
+        ),
+        Some(1) => Check::new(
+            "hags",
+            title,
+            Status::Warn,
+            "Disabled in Windows settings. The current state could not be checked.",
         )
         .fix("Turn on", true, true),
         // A missing override, an unknown mode or a failed read cannot establish Off (#269).
@@ -590,6 +663,105 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_queries_only_the_displayed_nvidia_card_even_without_a_driver_version() {
+        let card = |id, vendor, umd| super::super::hardware::Adapter {
+            luid: LUID {
+                LowPart: id,
+                HighPart: -1,
+            },
+            gpu: format!("Card {id}"),
+            vendor,
+            vram: 8 << 30,
+            umd,
+        };
+        let second = || card(2, 0x10de, Some((32u64 << 48) | (15 << 16) | 7242));
+        let facts = adapter_facts(vec![card(1, 0x10de, None), second()], |luid| {
+            assert_eq!((luid.LowPart, luid.HighPart), (1, -1));
+            Hags::Disabled
+        });
+        assert_eq!(facts.adapters, 2);
+        assert_eq!(facts.gpu, "Card 1");
+        assert_eq!(facts.nvidia_driver, None);
+        assert_eq!(facts.hags, Hags::Disabled);
+
+        let facts = adapter_facts(vec![second(), card(3, 0x8086, None)], |luid| {
+            assert_eq!(luid.LowPart, 2);
+            Hags::Unavailable
+        });
+        assert_eq!(facts.nvidia_driver, Some((572, 42)));
+        assert_eq!(facts.hags, Hags::Unavailable);
+        for cards in [vec![], vec![card(3, 0x1002, None), second()]] {
+            let facts = adapter_facts(cards, |_| panic!("unexpected live query"));
+            assert!(check_hags(&facts).is_none());
+        }
+    }
+
+    #[test]
+    fn failed_hags_open_never_queries_or_closes() {
+        let state = query_hags(
+            LUID::default(),
+            |_| NTSTATUS(-1),
+            |_| panic!("query after failed open"),
+            |_| panic!("close after failed open"),
+        );
+        assert_eq!(state, Hags::Unavailable);
+    }
+
+    #[test]
+    fn wddm_caps_and_query_failures_close_the_opened_adapter() {
+        for (bits, expected) in [
+            (None, Hags::Unavailable),
+            (Some(0b00), Hags::Unsupported),
+            (Some(0b10), Hags::Unsupported),
+            (Some(0b01), Hags::Disabled),
+            (Some(0b11), Hags::Enabled),
+            (Some(0b111), Hags::Enabled),
+            (Some(0b101), Hags::Disabled),
+        ] {
+            let mut closed = false;
+            let state = query_hags(
+                LUID {
+                    LowPart: 5,
+                    HighPart: -1,
+                },
+                |open| {
+                    assert_eq!(
+                        (open.AdapterLuid.LowPart, open.AdapterLuid.HighPart),
+                        (5, -1)
+                    );
+                    open.hAdapter = 7;
+                    NTSTATUS(0)
+                },
+                |query| {
+                    assert_eq!(query.hAdapter, 7);
+                    assert_eq!(query.Type, KMTQAITYPE_WDDM_2_7_CAPS);
+                    assert_eq!(
+                        query.PrivateDriverDataSize as usize,
+                        std::mem::size_of::<D3DKMT_WDDM_2_7_CAPS>()
+                    );
+                    let Some(bits) = bits else {
+                        return NTSTATUS(-1);
+                    };
+                    // SAFETY: query_hags supplies a live, aligned caps buffer of the size above.
+                    unsafe {
+                        (*query.pPrivateDriverData.cast::<D3DKMT_WDDM_2_7_CAPS>())
+                            .Anonymous
+                            .Value = bits;
+                    }
+                    NTSTATUS(0)
+                },
+                |close| {
+                    assert_eq!(close.hAdapter, 7);
+                    closed = true;
+                    NTSTATUS(0)
+                },
+            );
+            assert!(closed);
+            assert_eq!(state, expected);
+        }
+    }
 
     #[test]
     fn free_gb_handles_verbatim_paths_missing_leaf_dirs_and_rejects_shell_metachars() {
