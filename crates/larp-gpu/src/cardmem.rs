@@ -1311,10 +1311,34 @@ pub(crate) fn texture_max() -> u32 {
     if !TEXTURE_AUTO.load(Relaxed) {
         return TEXTURE_MAX.load(Relaxed) as u32;
     }
+    auto_texture_max(figures().map(|f| f.budget))
+}
+
+/// The automatic texture size cap for a card budget of `budget` bytes, in
+/// texels; 0: none (also without a usable budget).
+fn auto_texture_max(budget: Option<u64>) -> u32 {
     const GIB: u64 = 1 << 30;
-    match figures().map(|f| f.budget) {
-        Some(b) if b < 7 * GIB => 2048,
-        Some(b) if b < 11 * GIB => 4096,
+    match budget {
+        Some(b) if b != 0 && b < 7 * GIB => 2048,
+        Some(b) if b != 0 && b < 11 * GIB => 4096,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod texture_max_tests {
+    use super::auto_texture_max;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_automatic_cap_follows_the_card_budget() {
+        // A 6 GB laptop's process budget (5.1 GiB).
+        assert_eq!(auto_texture_max(Some(5226 << 20)), 2048);
+        assert_eq!(auto_texture_max(Some(7 * GIB - 1)), 2048);
+        assert_eq!(auto_texture_max(Some(7 * GIB)), 4096);
+        assert_eq!(auto_texture_max(Some(11 * GIB - 1)), 4096);
+        assert_eq!(auto_texture_max(Some(11 * GIB)), 0);
+        assert_eq!(auto_texture_max(Some(0)), 0);
+        assert_eq!(auto_texture_max(None), 0);
     }
 }

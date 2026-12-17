@@ -348,14 +348,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        // 0 to 2: levels below the title's choice; a texel count (the
-        // "max N px" choices): a size cap in place of the levels.
         // Left at default: the automatic choice (3), a size cap that follows
-        // the card's memory.
+        // the card's memory (this fork's default).
         Target::TextureDetail => {
-            let v = value.unwrap_or(3.0);
-            let auto = v == 3.0;
-            let (drop, max) = if v >= 256.0 { (0, v as u32) } else if auto { (0, 0) } else { (v as u32, 0) };
+            let (auto, drop, max) = texture_detail(Some(value.unwrap_or(3.0)));
             larp_gpu::cardmem::ask_texture_auto(auto);
             larp_gpu::cardmem::ask_texture_drop(drop);
             larp_gpu::cardmem::ask_texture_max(max);
@@ -395,6 +391,18 @@ fn ours(target: Target, value: Option<f64>) {
 /// A texture size cap given as its texel count (`LARP_TEXTURE_DETAIL=2048`).
 fn t_texels(text: &str) -> Option<f64> {
     text.parse::<u32>().ok().map(f64::from)
+}
+
+/// Texture detail's value as (automatic cap, levels down, size cap in
+/// texels): 0 to 2 are levels below the title's choice, 3 the automatic
+/// cap that follows the card's memory, a texel count (the "max N px"
+/// choices) a size cap in place of the levels. Unset: full.
+fn texture_detail(value: Option<f64>) -> (bool, u32, u32) {
+    match value.unwrap_or(0.0) {
+        v if v >= 256.0 => (false, 0, v as u32),
+        v if v == 3.0 => (true, 0, 0),
+        v => (false, (v as u32).min(2), 0),
+    }
 }
 
 /// How one of the layer's own options stands, where it can say: a line
@@ -1581,6 +1589,19 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_detail_values_map_to_levels_caps_and_auto() {
+        assert_eq!(texture_detail(None), (false, 0, 0));
+        assert_eq!(texture_detail(Some(1.0)), (false, 1, 0));
+        assert_eq!(texture_detail(Some(2.0)), (false, 2, 0));
+        assert_eq!(texture_detail(Some(3.0)), (true, 0, 0));
+        for cap in [1024, 2048, 4096] {
+            assert_eq!(texture_detail(Some(f64::from(cap))), (false, 0, cap));
+        }
+        assert_eq!(t_texels("2048"), Some(2048.0));
+        assert_eq!(t_texels("big"), None);
+    }
 
     #[test]
     fn upscaler_mode_keeps_auto_distinct_from_every_explicit_choice() {

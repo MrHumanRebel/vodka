@@ -5196,11 +5196,11 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
-    /// A draw into a half-size interface copy with the title's 4K
-    /// viewport: its viewports and scissors set halved, for the draw
+    /// A draw into a half-size interface copy: the title's viewports and
+    /// scissors, in the 4K target's coordinates, set halved for the draw
     /// (`crate::ui_half`). Whether they were (the caller puts them back).
     fn half_ui(&self, list: &HostList) -> bool {
-        if !self.half_target || !crate::ui_half::exceeds(&self.viewports) {
+        if !self.half_target {
             return false;
         }
         let mut rects = [RECT::default(); 16];
