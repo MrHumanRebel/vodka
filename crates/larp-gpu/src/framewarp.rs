@@ -5,6 +5,7 @@
 //! budget and an orbit inferred from recent camera positions. Keep UI unwarped.
 //!
 //! Attribution:
+//! - Disabled texture retirement is adapted from @NebulaeTUT (PR #3741).
 //! - The online axis calibrator and trust gate are ported from
 //!   `chasmlol/reflex2-framewarp-reshade`.
 //! - The camera tuning controls, mirrored margins and field experiment adapt
@@ -316,6 +317,7 @@ pub fn set_mode(mode: Mode) {
             LAST_GPU_US.store(0, Ordering::Relaxed);
             LAST_AGE_MS_X10.store(0, Ordering::Relaxed);
             LAST_WARP_DEG_X100.store(0, Ordering::Relaxed);
+            TRIM_DISABLED.store(true, Ordering::Release);
         }
     }
 }
@@ -2017,6 +2019,27 @@ impl FrameWarpEngine {
 }
 
 static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
+static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// WarpWork owns the output for each recorded list. Keep busy margin slots
+/// visible across rapid toggles and retry until their fence holds drain.
+pub(crate) fn trim_disabled() {
+    if !TRIM_DISABLED.load(Ordering::Acquire) || active() {
+        return;
+    }
+    let Some(engine) = ENGINE.get() else { return };
+    let output = {
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        if active() {
+            return;
+        }
+        let busy = engine.margin.trim_idle_targets();
+        TRIM_DISABLED.store(busy, Ordering::Release);
+        engine.out_size = [0, 0];
+        engine.output.take()
+    };
+    drop(output);
+}
 
 /// Releases resolution-dependent Frame Warp textures before swapchain resize.
 pub(crate) fn before_resize() {
@@ -2144,6 +2167,10 @@ pub(crate) fn record_warp(
     }
 
     let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
+    // Off may have trimmed the engine while this frame was predicting motion.
+    if !active() {
+        return None;
+    }
     if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
         note(reason);
         return None;
@@ -2260,6 +2287,15 @@ mod camera_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabling_before_the_first_warp_does_not_initialize_the_engine() {
+        // As in the telemetry tests, leave the process-wide mode off.
+        TRIM_DISABLED.store(true, Ordering::Release);
+        trim_disabled();
+        TRIM_DISABLED.store(false, Ordering::Release);
+        assert!(ENGINE.get().is_none());
+    }
 
     #[test]
     fn tickets_cancel_only_unsubmitted_work_and_harvest_once() {

@@ -1,7 +1,8 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Collects preflight evidence only. Only Full with -BenchScript or -Virage launches the game.
+Use Full -CollectPlan for a new release session or Full -Resume for review replay.
+Full -BenchScript and -Virage are independent preflight diagnostics.
 .DESCRIPTION
 Use the release DXC and a warm shader cache. Fast checks the build tree or the
 package selected by VODKA_SHADER_REPLACE_DIR. Full checks the executable's
@@ -34,15 +35,28 @@ param(
     [string]$VirageBaselineRun,
     [string]$VirageTrack,
     [switch]$VirageCaptureVisuals,
+    [string]$CollectPlan, [string]$Resume, [string]$Profile,
     [string]$Dist, [string]$Evidence, [string]$JsonOut
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CollectPlan -or $Resume) {
+    if ($Mode -ne 'Full' -or $DryRun -or $Evidence -or $Virage -or $BenchScript -or
+        -not $Dist -or -not $JsonOut -or -not $Profile -or ($CollectPlan -and $Resume)) {
+        throw 'Use -Mode Full -Dist -Profile -JsonOut and exactly one of -CollectPlan or -Resume.'
+    }
+    & "$PSScriptRoot\collect-release-evidence.ps1" -Dist $Dist -Profile $Profile -JsonOut $JsonOut `
+        -CollectPlan $CollectPlan -Resume $Resume
+    exit $LASTEXITCODE
+}
 $handoff = $PSBoundParameters.ContainsKey('Dist') -or $PSBoundParameters.ContainsKey('Evidence') -or
     $PSBoundParameters.ContainsKey('JsonOut')
 if ($handoff -and ([string]::IsNullOrWhiteSpace($Dist) -or [string]::IsNullOrWhiteSpace($Evidence) -or
         [string]::IsNullOrWhiteSpace($JsonOut))) {
     throw 'Supply -Dist, -Evidence and -JsonOut together for the release check.'
+}
+if ($handoff -and (-not $Profile -or $Virage -or $BenchScript)) {
+    throw 'Use -Profile with existing evidence. Use -CollectPlan to bind new recordings.'
 }
 if ($handoff -and ($Mode -ne 'Full' -or $DryRun)) {
     throw 'Release handoff requires -Mode Full without -DryRun.'
@@ -217,7 +231,7 @@ function Invoke-VirageRun([string]$Cache, [switch]$CaptureVisuals) {
     # A per-invocation parent prevents a stale or concurrent run being selected.
     $runs = Join-Path $TargetDir ('virage-' + [guid]::NewGuid().ToString('N'))
     $options = @{ Executable = $ExePath; CacheDir = $Cache; RunsDir = $runs }
-    foreach ($key in 'Inventory','GameExe','SuiteRoot','VirageDir','TitleSettingsDir','DlssDir','RuntimeSha256') {
+    foreach ($key in 'Inventory','Profile','GameExe','SuiteRoot','VirageDir','TitleSettingsDir','DlssDir','RuntimeSha256') {
         $options[$key] = $VirageInputs[$key]
     }
     $options.Role = 'B'
@@ -301,7 +315,7 @@ if ($Mode -eq 'Full') {
         $VirageWrapper = Get-WorkPath $VirageWrapper
         if (-not (Test-Path -LiteralPath $VirageWrapper -PathType Leaf)) { throw "Missing $VirageWrapper." }
         if (-not $VirageBaselineRun -or -not $VirageInputs) { throw 'Supply a baseline and -VirageInputs.' }
-        foreach ($key in 'Inventory','GameExe','SuiteRoot','VirageDir','TitleSettingsDir','DlssDir','RuntimeSha256') {
+        foreach ($key in 'Inventory','Profile','GameExe','SuiteRoot','VirageDir','TitleSettingsDir','DlssDir','RuntimeSha256') {
             if (-not $VirageInputs[$key]) { throw "Missing collector input $key." }
         }
         $VirageBaselineRun = Get-WorkPath $VirageBaselineRun
@@ -419,6 +433,6 @@ try {
 }
 
 if ($handoff) {
-    & "$PSScriptRoot\release-check.ps1" -Dist $Dist -Evidence $Evidence -JsonOut $JsonOut
+    & "$PSScriptRoot\release-check.ps1" -Dist $Dist -Evidence $Evidence -JsonOut $JsonOut -Profile $Profile
     exit $LASTEXITCODE
 }

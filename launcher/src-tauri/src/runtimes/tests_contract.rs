@@ -104,13 +104,13 @@ fn nr_packages_are_explicit_only_and_pin_distinct_members() {
         let temp = tempfile::tempdir().unwrap();
         let (dir, _guard) = prepare_dir(temp.path(), package).unwrap();
         assert!(fs::rename(&dir, temp.path().join("moved")).is_err());
-        let error = extract(std::io::Cursor::new(b"changed"), &dir, package)
+        let error = extract(std::io::Cursor::new(b"changed"), &dir, package, None)
             .err()
             .unwrap();
         assert!(error.to_string().contains("SHA-256 mismatch"));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         let fixture = NamedTempFile::new_in(&dir).unwrap();
-        commit(&dir, vec![(&package.members[0], fixture)]).unwrap();
+        commit(&dir, vec![(&package.members[0], fixture)], None).unwrap();
     }
     let int8 = lookup("dlss-int8").unwrap();
     assert_eq!(int8.download_limit(), MAX_DOWNLOAD);
@@ -146,8 +146,8 @@ fn nr_archive_installs_only_the_selected_dll() {
     for id in ["dlss-nr", "dlss-nr-compat"] {
         let package = lookup(id).unwrap();
         let (dir, _guard) = prepare_dir(root, package).unwrap();
-        let staged = extract(File::open(&zip).unwrap(), &dir, package).unwrap();
-        commit(&dir, staged).unwrap();
+        let staged = extract(File::open(&zip).unwrap(), &dir, package, None).unwrap();
+        commit(&dir, staged, None).unwrap();
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
         assert!(status(root, package).status == State::Verified);
     }

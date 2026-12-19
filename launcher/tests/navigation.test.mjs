@@ -27,19 +27,22 @@ test('launcher modules have no import cycles and pages never import the shell', 
   for (const name of graph.keys()) visit(name, [])
 })
 
-const names = ['selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
+const names = ['getTopbarSubtitle', 'primaryTab', 'sectionTabs', 'selectSub', 'selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
 assert.equal(handlers.length, names.length)
 const registry = statements.find(node => ts.isVariableStatement(node) &&
   node.declarationList.declarations[0].name.getText() === 'pages')
-const script = launcherScript([registry, ...handlers].map(node => node.getText().replace(/^export /, '')).join('\n') + '\nObject.keys(pages)')
+const tabs = statements.filter(node => ts.isVariableStatement(node) &&
+  ['primary', 'subTabs'].includes(node.declarationList.declarations[0].name.getText()))
+const script = launcherScript([registry, ...tabs, ...handlers].map(node => node.getText().replace(/^export /, '')).join('\n') + '\nObject.keys(pages)')
 
 function fixture() {
   const calls = []
-  const canvas = { scrollTop: 120, classList: { toggle: (_, active) => { canvas.logs = active } } }
+  const canvas = { dataset: {}, scrollTop: 120, classList: { toggle: (_, active) => { canvas.logs = active } } }
   const pane = { setAttribute: (key, value) => { pane[key] = value } }
   const page = label => ({ render: () => label })
   const state = {
+    esc: String, tx: String, document: { querySelector: () => ({ focus: () => calls.push('focus row') }) },
     tab: 'Play', icons: {}, canvas, pane, calls,
     playPage: page('play'), settingsPage: page('settings'), savesPage: page('saves'),
     modsPage: page('mods'), systemPage: page('system'), logsPage: page('logs'),
@@ -47,7 +50,7 @@ function fixture() {
     el(id) {
       if (id === 'canvas') return canvas
       if (id === 'pane') return pane
-      return { focus: () => calls.push('focus ' + id), scrollIntoView: () => calls.push('scroll ' + id) }
+      return { dataset: {}, querySelector() {}, scrollTo() {}, focus: () => calls.push('focus ' + id), scrollIntoView: () => calls.push('scroll ' + id) }
     },
     updateChrome() {},
     renderProfileControls: () => 'PROFILE BAR',
@@ -76,11 +79,12 @@ test('legacy links focus the new tab and reveal the right System section', () =>
   s.canvas.scrollTop = 600
   s.selectTab('Setup', true)
   assert.equal(s.canvas.scrollTop, 0)
-  assert.deepEqual(s.calls.splice(0), ['focus tab-System'])
+  assert.equal(s.canvas.dataset.sub, 'Health')
+  assert.deepEqual(s.calls.splice(0), ['checks', 'runtimes', 'focus tab-System'])
   s.selectTab('Console', true)
   assert.equal(s.pane.innerHTML, 'logs')
   assert.equal(s.canvas.logs, true)
-  assert.deepEqual(s.calls, ['focus tab-Logs'])
+  assert.deepEqual(s.calls, ['focus tab-System'])
 })
 
 test('same-page and cross-page section selection show the panel named by Reset', async () => {
@@ -91,7 +95,7 @@ test('same-page and cross-page section selection show the panel named by Reset',
     s.changedOnly = true
     s.settingsTab = 'graphics'
     s.definitions = new Map()
-    s.settingsSections = () => [{ id: 'game', label: 'Game & Launcher' }, { id: 'graphics', label: 'Display' }]
+    s.settingsSections = () => [{ id: 'game', label: 'Game' }, { id: 'graphics', label: 'Display' }]
     s.drawSettingsTabContent = s.settingsPage.mounted = () => { s.panel = s.settingsSections().find(item => item.id === s.settingsTab).label }
     s.confirmSection = label => { s.prompt = label; return false }
     s.selectSettingsSection('game', s.selectTab)
@@ -99,9 +103,9 @@ test('same-page and cross-page section selection show the panel named by Reset',
     assert.equal(s.search, '')
     assert.equal(s.changedOnly, false)
     assert.equal(s.canvas.scrollTop, 0)
-    assert.equal(s.panel, 'Game & Launcher')
+    assert.equal(s.panel, 'Game')
     assert.equal(s.prompt, s.panel)
-    assert.equal(s.calls.at(-1), 'focus category-game')
+    assert.equal(s.calls.at(-1), 'focus row')
   }
 })
 
@@ -150,15 +154,13 @@ test('finishing a PC fix unlocks imports if the player switched to Saves', async
 
 test('Manage profiles opens Settings, focuses the selector and removes the bar when leaving', async () => {
   const s = fixture()
-  const bar = {}
+  const bar = { showPopover() { this.open = true } }
   const el = s.el
   s.el = id => id === 'settings-profile-bar' ? bar : el(id)
   await s.runAction('manage-profiles')
   assert.equal(s.tab, 'Settings')
-  assert.equal(bar.hidden, false)
-  assert.equal(bar.innerHTML, 'PROFILE BAR')
+  assert.equal(bar.open, true)
   assert.deepEqual(s.calls, ['focus settings-profile'])
-  s.selectTab('Play')
-  assert.equal(bar.hidden, true)
-  assert.equal(bar.innerHTML, '')
+  s.selectTab('Saves')
+  assert.equal(s.pane.innerHTML, 'saves')
 })

@@ -5,7 +5,7 @@ import {
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
-import { t } from '../i18n'
+import { listSeparator, t } from '../i18n'
 import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import type { SaveSource } from '../types'
@@ -92,12 +92,12 @@ function backupRow(backup: SaveBackup, destination: string, disabled: string): s
   const attrs = `data-backup="${esc(backup.id)}" data-destination="${esc(destination)}"`
   return `<article class="runtime-row" data-backup-row="${esc(backup.id)}">
     <div class="runtime-info">
-      <h3 class="runtime-title">${esc(date)}</h3>
-      <p class="runtime-detail">${esc(slotCount(backup.slots))} · ${esc(saveReason(backup.reason))}</p>
+      <h3 class="runtime-title">${esc(saveReason(backup.reason))}</h3>
+      <p class="runtime-detail">${esc([date, slotCount(backup.slots)].join(listSeparator()))}</p>
     </div>
     <div class="runtime-actions" role="group" aria-label="${esc(date)}">
-      <button type="button" class="btn sm" data-action="saves-restore" ${attrs}${disabled}>${tx('Restore backup')}</button>
-      <button type="button" class="btn sm icon-only ghost" data-action="saves-open" ${attrs} title="${tx('Open folder')}" aria-label="${tx('Open folder')}">${icons.folder}</button>
+      <button type="button" class="btn ghost" data-action="saves-restore" ${attrs}${disabled}>${tx('Restore backup')}</button>
+      <button type="button" class="btn icon-only ghost" data-action="saves-open" ${attrs} title="${tx('Open folder')}" aria-label="${tx('Open folder')}">${icons.folder}</button>
     </div>
   </article>`
 }
@@ -108,13 +108,13 @@ function saveChangesBlocked(): boolean {
 
 function renderSaves(): string {
   const dataDir = state.config.paths.dataDir
-  if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="folders" data-focus-path="dataDir">${tx('Choose data folder')}</button>`
+  if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>`
   const overview = state.saveOverview?.dataDir === dataDir ? state.saveOverview : undefined
   if (overview?.currentError && overview.currentError === overview.sourcesError && overview.currentError === overview.backupsError) {
     return `<section class="card save-current" id="saves-heading" tabindex="-1">
       <bdi dir="ltr" class="runtime-detail save-path">${esc(dataDir)}</bdi>
       ${saveError(overview.currentError)}
-      <button type="button" class="btn sm" data-jump-settings="folders" data-focus-path="dataDir">${tx('Choose data folder')}</button>
+      <button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>
     </section>`
   }
   const current = overview?.current
@@ -129,12 +129,12 @@ function renderSaves(): string {
     return `<article class="runtime-row">
       <div class="runtime-info">
         <div class="runtime-title-line">
-          <span class="dot ${older ? 'warn' : 'hollow'}"></span>
           <h3 class="runtime-title">${tx(src.label)}</h3>
-          <span class="runtime-tag">${esc(slotCount(src.slots))}</span>
         </div>
+        <p class="runtime-detail">${esc(slotCount(src.slots))}</p>
         <bdi dir="ltr" class="runtime-detail save-path">${esc(src.dataDir)}</bdi>
-        <p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest))}${older ? ` · <span class="save-warning">${tx('Older than your current saves')}</span>` : ''}</p>
+        <p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest))}</p>
+        ${older ? `<p class="runtime-detail save-warning">${tx('Older than your current saves')}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
       <div class="runtime-actions" role="group" aria-label="${esc(src.dataDir)}">
@@ -149,21 +149,17 @@ function renderSaves(): string {
     : state.setupBusy === 'saves-backup' ? tx('Backing up saves…')
     : state.setupBusy === 'saves-restore' ? tx('Restoring saves…') : ''
   return `
-    <section class="card save-current" aria-labelledby="saves-heading">
-      <div class="runtime-row">
-        <div class="runtime-info">
-          <div class="runtime-title-line">
-            <span class="dot ${current?.slots ? 'ok' : 'hollow'}"></span>
-            <h2 class="runtime-title" id="saves-heading" tabindex="-1">${tx('Current saves')}</h2>
-            ${current ? `<span class="runtime-tag">${esc(slotCount(current.slots))}</span>` : ''}
-          </div>
-          <bdi dir="ltr" class="runtime-detail save-path">${esc(current?.path || dataDir)}</bdi>
-          ${overview?.currentError ? saveError(overview.currentError) : `<p class="runtime-detail">${!current ? tx('Loading saves…')
-            : current.slots ? tx('Newest save {0}', saveDate(current.newest)) : tx('No story saves yet.')}${current?.label ? ` · <bdi>${esc(current.label)}</bdi>` : ''}</p>`}
+    <section class="save-current" aria-labelledby="saves-heading">
+      <div class="page-head">
+        <div>
+          <h1 id="saves-heading" tabindex="-1">${overview?.currentError ? tx('Current saves') : !current ? tx('Loading saves…')
+            : !current.slots ? tx('No story saves yet.') : current.slots === 1 ? tx('1 save slot') : tx('{0} save slots', current.slots)}</h1>
+          ${overview?.currentError ? saveError(overview.currentError)
+            : current?.slots ? `<p>${tx('Newest save {0}', saveDate(current.newest))}${current.label ? ` · <bdi>${esc(current.label)}</bdi>` : ''}</p>` : ''}
         </div>
         <div class="runtime-actions">
-          <button type="button" class="btn sm" data-action="saves-open" ${destination}>${icons.folder}<span>${tx('Open folder')}</span></button>
-          <button type="button" class="btn sm" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots ? disabled : ' disabled'}>${tx('Back up now')}</button>
+          <button type="button" class="btn ghost" data-action="saves-open" ${destination} title="${esc(current?.path || dataDir)}">${icons.folder}<span>${tx('Open folder')}</span></button>
+          <button type="button" class="btn" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots ? disabled : ' disabled'}>${tx('Back up now')}</button>
         </div>
       </div>
       ${busy ? `<p class="runtime-detail" role="status">${busy}</p>` : ''}
@@ -172,20 +168,21 @@ function renderSaves(): string {
         ${backups?.some(b => b.id === undo) ? `<button type="button" class="btn sm" data-action="saves-restore" data-backup="${esc(undo)}" ${destination}${disabled}>${tx('Restore backup')}</button>` : ''}
       </div>` : ''}
     </section>
-    <section aria-labelledby="save-source-heading">
-      <div class="card-head">
-        <h2 class="card-title" id="save-source-heading">${tx('Import from another install')}</h2>
-        <button type="button" class="btn sm" id="saves-browse" data-action="saves-browse"${state.setupBusy ? ' disabled' : ''}>${icons.folder}<span>${tx('Pick folder')}</span></button>
-      </div>
-      ${rows || (overview?.sourcesError ? saveError(overview.sourcesError)
-        : `<p class="save-empty">${state.saveSources === null ? tx('Looking for saves…') : tx('No other saves found. Pick a folder to search another location.')}</p>`)}
-    </section>
-    <section aria-labelledby="save-backups-heading">
+    <div class="page-cols">
+    <section class="page-main" aria-labelledby="save-backups-heading">
       <div class="card-head"><h2 class="card-title" id="save-backups-heading">${tx('Backups')}</h2></div>
       ${backups?.length ? backups.map(b => backupRow(b, dataDir, disabled)).join('')
         : overview?.backupsError ? saveError(overview.backupsError)
         : `<p class="save-empty">${backups ? tx('No backups yet.') : tx('Loading backups…')}</p>`}
-    </section>`
+    </section>
+    <section class="side-card" aria-labelledby="save-source-heading">
+      <h2 id="save-source-heading">${tx('Import from another install')}</h2>
+      <p>${tx('Your current saves are backed up first.')}</p>
+      ${rows || (overview?.sourcesError ? saveError(overview.sourcesError)
+        : `<p>${state.saveSources === null ? tx('Looking for saves…') : tx('No other saves found. Pick a folder to search another location.')}</p>`)}
+      <button type="button" class="btn" id="saves-browse" data-action="saves-browse"${state.setupBusy ? ' disabled' : ''}>${icons.folder}<span>${tx('Pick folder')}</span></button>
+    </section>
+    </div>`
 }
 
 const savesPage: Page = {

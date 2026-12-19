@@ -2,6 +2,7 @@
 //! renames touch active saves. A failed second rename rolls the first one back.
 
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -79,6 +80,7 @@ struct Story {
     name: String,
     newest: Option<u64>,
     label: Option<String>,
+    version: Option<PathBuf>,
 }
 
 /// Use the runtime's readable version and display name, without migration or cleanup.
@@ -113,6 +115,7 @@ fn story(slot: &fs::DirEntry) -> Option<Story> {
             name: legacy,
             newest,
             label: contents.display,
+            version: None,
         });
     }
 
@@ -121,6 +124,7 @@ fn story(slot: &fs::DirEntry) -> Option<Story> {
         name: manifest.name,
         newest: modified_seconds(&path.join(save_layout::MANIFEST)),
         label: Some(manifest.display),
+        version: Some(path),
     })
 }
 
@@ -162,9 +166,15 @@ pub struct Slot {
 
 #[derive(Debug, Default)]
 struct Inventory {
-    slots: std::collections::BTreeMap<Slot, PathBuf>,
+    slots: BTreeMap<Slot, SlotStorage>,
     newest: Option<u64>,
     label: Option<String>,
+}
+
+#[derive(Debug)]
+struct SlotStorage {
+    root: PathBuf,
+    version: Option<PathBuf>,
 }
 
 fn inventory(saves: &Path) -> Inventory {
@@ -189,7 +199,10 @@ fn inventory(saves: &Path) -> Inventory {
                         title: title.file_name().to_string_lossy().into_owned(),
                         name: story.name,
                     },
-                    entry.path(),
+                    SlotStorage {
+                        root: entry.path(),
+                        version: story.version,
+                    },
                 );
             }
         }
@@ -403,6 +416,58 @@ pub(crate) fn separate_source(source: &Path, data_dir: &Path) -> Result<PathBuf>
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileRevision {
+    secs: i64,
+    nanos: u32,
+    size: u64,
+}
+
+impl FileRevision {
+    fn new(modified: SystemTime, size: u64) -> Self {
+        // Normalize negative fractions too, so nanos is always in 0..1_000_000_000.
+        let total = match modified.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        };
+        Self {
+            secs: total.div_euclid(1_000_000_000) as i64,
+            nanos: total.rem_euclid(1_000_000_000) as u32,
+            size,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SlotRevision {
+    slot: Slot,
+    files: BTreeMap<PathBuf, FileRevision>,
+}
+
+// Compare live blobs as well as manifests on the source and active trees so
+// destination filesystems with coarser mtime precision (exFAT/FAT32) never
+// falsely reject a confirmed import after staging.
+fn revisions(inventory: &Inventory) -> Result<Vec<SlotRevision>> {
+    let mut revisions = Vec::with_capacity(inventory.slots.len());
+    for (slot, storage) in &inventory.slots {
+        let live = storage.version.as_ref().unwrap_or(&storage.root);
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(live)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_file() && !linked(&metadata) {
+                let name = entry.path().strip_prefix(&storage.root)?.to_owned();
+                files.insert(name, FileRevision::new(metadata.modified()?, metadata.len()));
+            }
+        }
+        revisions.push(SlotRevision {
+            slot: slot.clone(),
+            files,
+        });
+    }
+    Ok(revisions)
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreview {
     source: PathBuf,
@@ -412,6 +477,8 @@ pub struct ImportPreview {
     current_newest: Option<u64>,
     older: bool,
     replaced_slots: Vec<Slot>,
+    incoming_revisions: Vec<SlotRevision>,
+    current_revisions: Vec<SlotRevision>,
 }
 
 fn comparison(
@@ -419,8 +486,8 @@ fn comparison(
     data_dir: &Path,
     incoming: &Inventory,
     current: &Inventory,
-) -> ImportPreview {
-    ImportPreview {
+) -> Result<ImportPreview> {
+    Ok(ImportPreview {
         source: source.to_owned(),
         data_dir: data_dir.to_owned(),
         slots: incoming.slots.len(),
@@ -433,7 +500,9 @@ fn comparison(
             .filter(|s| current.slots.contains_key(s))
             .cloned()
             .collect(),
-    }
+        incoming_revisions: revisions(incoming)?,
+        current_revisions: revisions(current)?,
+    })
 }
 
 fn preview(source: &Path, data_dir: &Path) -> Result<ImportPreview> {
@@ -445,7 +514,7 @@ fn preview(source: &Path, data_dir: &Path) -> Result<ImportPreview> {
         "No story saves in {}",
         source.display()
     );
-    Ok(comparison(source, data_dir, &incoming, &inventory(&active)))
+    comparison(source, data_dir, &incoming, &inventory(&active))
 }
 
 #[derive(Debug, Serialize)]
@@ -466,10 +535,11 @@ fn keep_other_slots(
     incoming: &Inventory,
     staged: &Path,
 ) -> Result<()> {
-    for (slot, path) in &current.slots {
+    for (slot, storage) in &current.slots {
         if incoming.slots.contains_key(slot) {
             continue;
         }
+        let path = &storage.root;
         let dest = staged.join(path.strip_prefix(active)?);
         fs::create_dir_all(dest.parent().unwrap())?;
         copy_tree(path, &dest).with_context(|| format!("Keeping current slot {}", slot.name))?;
@@ -486,11 +556,12 @@ fn keep_other_slots(
     Ok(())
 }
 
-fn import(
+fn import_with_staging_hook(
     source: &Path,
     data_dir: &Path,
     confirmed: Option<&ImportPreview>,
     label: Option<&str>,
+    after_stage: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Imported> {
     let title = crate::config::data_dir(data_dir)?.join(TITLE);
     let active = title.join("saves");
@@ -500,6 +571,7 @@ fn import(
     let staging = tempfile::tempdir_in(&title)?;
     let staged = staging.path().join("saves");
     let files = copy_tree(&from, &staged).context("Copying the saves")?;
+    after_stage(&staged)?;
     validate_staged_saves(&staged)?;
     let incoming = inventory(&staged);
     ensure!(
@@ -508,9 +580,13 @@ fn import(
         source.display()
     );
     if let Some(expected) = confirmed {
+        // Compute incoming revisions from the source tree (`from`), not `staged`:
+        // exFAT (10 ms) and FAT32 (2 s) truncate destination modification times
+        // during staging, which would otherwise refuse every confirmed import.
+        let source_inventory = inventory(&from);
         let current = inventory(&active);
         ensure!(
-            *expected == comparison(source, data_dir, &incoming, &current),
+            *expected == comparison(source, data_dir, &source_inventory, &current)?,
             "Saves changed. Review the import again."
         );
         keep_other_slots(&current, &active, &incoming, &staged)?;
@@ -534,6 +610,15 @@ fn import(
         backup_id: backup.map(|b| b.id),
         message: format!("Imported {files} save files.{note}"),
     })
+}
+
+fn import(
+    source: &Path,
+    data_dir: &Path,
+    confirmed: Option<&ImportPreview>,
+    label: Option<&str>,
+) -> Result<Imported> {
+    import_with_staging_hook(source, data_dir, confirmed, label, |_| Ok(()))
 }
 
 pub(crate) fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
@@ -603,6 +688,75 @@ mod tests {
             write(&dir.join(i.to_string()), blob.as_bytes());
         }
         dir
+    }
+
+    #[test]
+    fn pre_epoch_file_revisions_round_trip_through_json() {
+        let modified = SystemTime::UNIX_EPOCH - std::time::Duration::new(1, 250_000_000);
+        let revision = FileRevision::new(modified, 123);
+        assert_eq!((revision.secs, revision.nanos), (-2, 750_000_000));
+        let json = serde_json::to_string(&revision).unwrap();
+        assert_eq!(serde_json::from_str::<FileRevision>(&json).unwrap(), revision);
+    }
+
+    #[test]
+    fn older_slot_changes_in_either_tree_invalidate_confirmation() {
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let data = temp.path().join("data");
+        let date = |path: &Path, seconds| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        };
+        for base in [&source, &data] {
+            let title = base.join(TITLE);
+            write(&title.join(LEGACY), b"old");
+            date(&title.join(LEGACY), 100);
+            let newest = title.join("saves/profile/game/SARC0002/save");
+            write(&newest, b"newest");
+            date(&newest, 200);
+        }
+        for base in [&source, &data] {
+            let plan = preview(&source, &data).unwrap();
+            let older = base.join(TITLE).join(LEGACY);
+            if base == &source {
+                write(&older, b"different size");
+                date(&older, 100);
+            } else {
+                write(&older, b"new");
+                date(&older, 150);
+            }
+            let updated = preview(&source, &data).unwrap();
+            assert_eq!(
+                (updated.newest, updated.current_newest),
+                (Some(200), Some(200))
+            );
+            assert_eq!(updated.replaced_slots, plan.replaced_slots);
+            let before = snapshot(temp.path());
+            let error = import(&source, &data, Some(&plan), None).unwrap_err();
+            assert!(error.to_string().contains("Review the import"));
+            assert_eq!(snapshot(temp.path()), before);
+        }
+    }
+
+    #[test]
+    fn a_changed_versioned_blob_invalidates_an_unchanged_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let data = temp.path().join("data");
+        let game = source.join(TITLE).join("saves/profile/game");
+        let version = write_version(&game, "SARC0001", "v1", &["first", "second"]);
+        let plan = preview(&source, &data).unwrap();
+        write(&version.join("1"), b"updated second blob");
+        assert_eq!(preview(&source, &data).unwrap().newest, plan.newest);
+        let error = import(&source, &data, Some(&plan), None).unwrap_err();
+        assert!(error.to_string().contains("Review the import"));
+        assert!(!data.join(TITLE).join("saves").exists());
     }
 
     #[test]
@@ -1004,6 +1158,47 @@ mod tests {
         let error = import_saves(&source, &current).unwrap_err();
         assert!(error.to_string().contains("Copying the saves"));
         assert_unchanged(&title);
+    }
+
+    #[test]
+    fn confirmed_import_tolerates_truncated_staged_timestamps() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let src_file = source.join(TITLE).join(LEGACY);
+        write(&src_file, b"incoming-save");
+        let precise = SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_001, 123_456_700);
+        fs::File::options()
+            .write(true)
+            .open(&src_file)
+            .unwrap()
+            .set_modified(precise)
+            .unwrap();
+        write(&current.join(TITLE).join(LEGACY), b"existing-save");
+
+        let confirmed = preview(&source, &current).unwrap();
+        // Simulate FAT32 2-second mtime truncation on the staged destination volume.
+        let truncated = SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 0);
+        let imported = import_with_staging_hook(
+            &source,
+            &current,
+            Some(&confirmed),
+            Some("fat32-test"),
+            |staged| {
+                let staged_file = staged.join(LEGACY.strip_prefix("saves/").unwrap());
+                fs::File::options()
+                    .write(true)
+                    .open(&staged_file)?
+                    .set_modified(truncated)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(imported.slots, 1);
+        assert_eq!(
+            fs::read(current.join(TITLE).join(LEGACY)).unwrap(),
+            b"incoming-save"
+        );
     }
 
     #[cfg(unix)]

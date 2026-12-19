@@ -79,11 +79,14 @@ impl Config {
     }
 }
 
-type Queues<J> = Vec<Mutex<Sender<J>>>;
+// Sender is already multi-producer. APU holds its connection lock through
+// dispatch, and DSP has one submitter per stream. Only timed queues need
+// an outer lock to exclude producer contention from the measured interval.
+type Queues<J> = Vec<Sender<J>>;
 
 pub(crate) enum Workers<J> {
     Plain(Queues<J>),
-    Timed(Queues<(Instant, J)>),
+    Timed(Vec<Mutex<Sender<(Instant, J)>>>),
 }
 
 impl<J: Send + 'static> Workers<J> {
@@ -97,7 +100,7 @@ impl<J: Send + 'static> Workers<J> {
         if config.timing
             && let Some(tx) = reporter()
         {
-            return Self::Timed(spawn(name, count, |worker| {
+            let queues = spawn(name, count, |worker| {
                 let mut window = Window::default();
                 move |(sent, job)| {
                     let start = Instant::now();
@@ -106,7 +109,8 @@ impl<J: Send + 'static> Workers<J> {
                         let _ = tx.try_send(Report::Worker(name, worker, stats));
                     }
                 }
-            }));
+            });
+            return Self::Timed(queues.into_iter().map(Mutex::new).collect());
         }
         Self::Plain(spawn(name, count, |_| run))
     }
@@ -114,15 +118,10 @@ impl<J: Send + 'static> Workers<J> {
     /// A stream always maps to one FIFO. Timestamp after taking the sender
     /// lock so producer-side contention is not charged to the worker queue.
     pub(crate) fn send(&self, stream: usize, job: J) -> Result<(), J> {
-        fn sender<J>(queues: &Queues<J>, stream: usize) -> std::sync::MutexGuard<'_, Sender<J>> {
-            queues[stream % queues.len()]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        }
         match self {
-            Self::Plain(q) => sender(q, stream).send(job).map_err(|e| e.0),
+            Self::Plain(q) => q[stream % q.len()].send(job).map_err(|e| e.0),
             Self::Timed(q) => {
-                let queue = sender(q, stream);
+                let queue = q[stream % q.len()].lock().unwrap_or_else(|e| e.into_inner());
                 let sent = Instant::now();
                 queue.send((sent, job)).map_err(|e| e.0.1)?;
                 drop(queue);
@@ -152,7 +151,7 @@ where
                     }
                 })
                 .expect("audio worker thread");
-            Mutex::new(tx)
+            tx
         })
         .collect()
 }
@@ -349,7 +348,7 @@ mod tests {
     fn both_modes_route_by_stream_and_return_unsent_job_for_inline_execution() {
         let (a, first) = channel();
         let (b, second) = channel();
-        let plain = Workers::Plain(vec![Mutex::new(a), Mutex::new(b)]);
+        let plain = Workers::Plain(vec![a, b]);
         let (a, timed_first) = channel();
         let (b, timed_second) = channel();
         let timed = Workers::Timed(vec![Mutex::new(a), Mutex::new(b)]);

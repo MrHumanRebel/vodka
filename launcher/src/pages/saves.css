@@ -18,7 +18,7 @@
   font-size: 12px;
   user-select: text;
 }
-.save-warning { color: var(--warn); }
+.save-warning, .runtime-detail.save-warning { color: var(--warn); }
 .saves-page article .runtime-files-note {
   color: var(--fg-muted);
   font: 13px/1.45 var(--font-sans);

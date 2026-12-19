@@ -2,18 +2,18 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { advancedEngineFields, graphicsTabFields, hdrSliderFields, postfxFields, upscalingTabFields, worldFields } from '../src/controls.ts'
+import { hdrSliderFields } from '../src/controls.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
+const names = ['runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
-  'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
+  'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
+  'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
-const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
+const variables = ['TITLE_CASE', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
@@ -24,13 +24,15 @@ function fixture(nvidia = true) {
   const elements = {}
   const writes = []
   const state = {
-    advancedEngineFields, graphicsTabFields, hdrSliderFields, postfxFields, upscalingTabFields, worldFields, elements, writes,
+    graphicsSummary: () => 'Series S, DLSS Quality, 1920×1080', listSeparator: () => ', ',
+    graphicsPresets: () => [{ label: 'Balanced' }], matchesPreset: () => state.preset ?? true,
+    hdrSliderFields, elements, writes, hardware: { arch: 'ada' },
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
     shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
     setupChecks: [], selectedRuntimes: () => ({ pending: [], recommended: [] }),
     isNvidiaGpu: () => nvidia, compactGpuName: () => 'GPU', refreshSettingsViewPreservingFocus() {},
-    el: id => elements[id], icons: { play: 'play', stop: 'stop' }, esc: String, tx: String,
+    el: id => elements[id], icons: { play: 'play', stop: 'stop', check: 'check', warn: 'warn', clock: 'clock' }, esc: String, tx: (...args) => state.t(...args),
     t: (key, ...values) => key.replace(/\{(\d+)\}/g, (_, index) => values[index]),
     pathsReady: () => true, getLanguage: () => 'en', formatDuration: ms => String(ms),
     saveConfig: async () => { writes.push('config') },
@@ -40,66 +42,11 @@ function fixture(nvidia = true) {
   return state
 }
 
-test('presets use one batch, preserve resolution and cap, and describe actual GPU choices', () => {
-  for (const nvidia of [true, false]) {
-    const s = fixture(nvidia)
-    for (const [id, mode, draw, density] of [
-      ['performance', 'performance', '80%', '65%'], ['balanced', 'quality', '100%', '100%'],
-      ['quality', 'native', '125%', '100%'],
-    ]) {
-      s.applyGraphicsPreset(id)
-      const [config, batch] = s.writes.splice(0)
-      assert.equal(config, 'config')
-      assert.equal(s.writes.length, 0)
-      assert.equal(batch.frame_generation, '2x')
-      assert.equal(batch.frame_generator, nvidia ? 'dlss' : 'fsr')
-      assert.equal(batch.upscaler, batch.frame_generator)
-      assert.equal(batch.upscaler_mode, mode)
-      assert.equal(batch.draw_scale, draw)
-      assert.equal(batch.crowd_density, density)
-      assert.equal(batch.traffic_density, density)
-      assert.equal(batch.reflex, nvidia ? 'on' : undefined)
-      assert.equal(s.config.launch.useMfgUnlocker, nvidia ? true : undefined)
-      assert.equal(s.config.launch.console, id === 'quality' ? 'series-x' : 'series-s')
-      assert.equal(s.config.launch.resolution, '1920x1080')
-      assert.equal(s.values.frame_rate, '40')
-      const selected = s.graphicsPresets().find(s.matchesPreset)
-      assert.equal(selected.id, id)
-      assert.match(selected.description, nvidia ? /DLSS FG 2×/ : /FSR FG 2×/)
-      assert.ok(selected.description.includes(draw) && selected.description.includes(density))
-      assert.doesNotMatch(selected.description, /Gi?B/)
-      if (!nvidia) assert.doesNotMatch(selected.description, /Reflex|DLAA|MFG/)
-    }
-  }
-})
-
-test('individual changes clear the preset and the Settings shortcut remains limited to upscaling', () => {
-  const s = fixture()
-  s.hardwarePending = true
-  s.applyGraphicsPreset('quality')
-  assert.deepEqual(s.writes, [])
-  s.hardwarePending = false
-  s.applyGraphicsPreset('balanced')
-  for (const [target, key, value] of [[s.config.launch, 'resolution', 'default'], [s.config.launch, 'console', 'series-x'],
-    [s.values, 'frame_rate', '60'], [s.values, 'upscaler', 'fsr'], [s.values, 'motion_blur', 'off'], [s.values, 'taa', '0']]) {
-    const previous = target[key]
-    target[key] = value
-    assert.equal(s.graphicsPresets().find(s.matchesPreset), undefined, key)
-    if (previous == null) delete target[key]
-    else target[key] = previous
-    assert.equal(s.graphicsPresets().find(s.matchesPreset).id, 'balanced')
-  }
-  s.applyBestPreset()
-  assert.deepEqual(s.writes.at(-1), {
-    upscaler: 'dlss', upscaler_mode: 'quality', frame_generator: 'dlss', frame_generation: '2x', reflex: 'on',
-  })
-})
-
 test('Play when done is consumed once and only a successful current run establishes readiness', () => {
   const s = fixture()
   assert.equal(s.shadersReady(), false)
-  assert.equal(s.playHeading()[0], 'Play')
-  assert.match(s.renderFactsBarInner(), /Shaders · Not checked/)
+  assert.equal(s.playHeading()[0], 'Ready to play')
+  assert.match(s.renderFactsBarInner(), /id="fact-shaders"[^]*Not checked[^]*data-process="shaders"[^]*id="fact-game"/)
   s.beginPreparation()
   s.setPlayWhenDone(true)
   s.process = { kind: 'shaders', active: false }
@@ -169,16 +116,20 @@ test('shader drawer distinguishes preparation, compatibility translation and fin
   assert.equal(drawer.hidden, true)
 })
 
-test('footer has no idle status, can cancel with missing data, and estimates remaining time off Play', () => {
+test('footer shows the current setup, can cancel with missing data, and estimates remaining time off Play', () => {
   const s = fixture()
-  assert.equal(s.statusText(), '')
-  assert.equal(s.playHeading()[0], 'Play')
+  const ready = ['Ready to play', 'Balanced, Series S, DLSS Quality, 1920×1080']
+  assert.deepEqual([...s.statusText()], ready)
+  s.preset = false
+  assert.equal(s.statusText()[1], 'Custom, Series S, DLSS Quality, 1920×1080')
+  s.preset = true
+  assert.equal(s.playHeading()[0], 'Ready to play')
   s.firstRunPending = true
   assert.deepEqual([...s.playHeading()], ['Set up VODKA', 'VODKA finds most things on its own.'])
-  assert.equal(s.statusText(), '')
+  assert.deepEqual([...s.statusText()], ready)
   s.firstRunPending = false
   s.ready = false
-  assert.equal(s.statusText(), 'Finish setup to play')
+  assert.deepEqual([...s.statusText()], ['Finish setup to play', ''])
   s.process = { kind: 'shaders', active: true }
   for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after', 'shader-pct', 'shader-eta']) {
     s.elements[id] = { classList: { toggle() {} } }
@@ -195,11 +146,11 @@ test('footer has no idle status, can cancel with missing data, and estimates rem
   s.ready = true
   s.process = { kind: 'play', active: true }
   assert.equal(s.playHeading()[1], 'Changes here apply the next time you start the game. Press F10 in game to change settings now.')
-  assert.equal(s.statusText(), 'Running · 10000')
+  assert.deepEqual([...s.statusText()], ['Running · 10000', ''])
   s.process = { kind: 'play', active: false, failed: true, crash: {} }
   assert.deepEqual([...s.playHeading()], ['The game closed unexpectedly', ''])
   s.process.crash = null
-  assert.equal(s.playHeading()[0], 'Play')
+  assert.equal(s.playHeading()[0], 'Ready to play')
 })
 
 test('first run keeps a secondary menu and keyboard preparation focuses the checkbox only once', () => {
@@ -235,9 +186,10 @@ test('busy footer identifies the package and percentage regardless of prior fail
   const s = fixture()
   s.process = { active: false, failed: true }
   s.runtimeBusy = true
+  s.starting = true
   s.packages = [{ id: 'fsr', title: 'AMD FidelityFX FSR' }]
   s.runtimeProgress = { id: 'fsr', message: 'Downloading', bytes: 6, total: 10 }
-  assert.equal(s.statusText(), 'Installing · AMD FidelityFX FSR · 60%')
+  assert.equal(s.statusText()[0], 'Installing AMD FidelityFX FSR… · 60%')
 })
 
 test('inline downloads require a known missing runtime and never offer DLSS on another GPU', () => {
@@ -258,13 +210,47 @@ test('inline downloads require a known missing runtime and never offer DLSS on a
   assert.equal(s.runtimeNote('dlss'), '')
 })
 
+test('inline install targets only the active provider, including Auto and a custom unlocker', () => {
+  for (const [arch, multiplier, mode, custom, expected] of [
+    ['ada', '2x', 'off', '', []], ['blackwell', '4x', 'off', '', []],
+    ['ada', '3x', 'off', '', ['mfg']], ['turing', '2x', 'off', 'custom.dll', []],
+    ['ampere', '2x', 'm-perf', '', ['dlss-int8']], ['ampere', '2x', 'off', '', ['mfg']],
+  ]) {
+    const s = fixture()
+    s.runtimesChecked = true
+    s.hardware.arch = arch
+    s.values.frame_generation = multiplier
+    Object.assign(s.config.launch, { useMfgUnlocker: true, mfgUnlocker: custom, dlssInt8: mode })
+    s.packages = ['streamline', 'dlss', 'mfg', 'dlss-int8'].map(id =>
+      ({ id, status: ['dlss', 'streamline'].includes(id) ? 'Verified' : 'Missing' }))
+    assert.deepEqual([...s.dlssFgStackState().missingIds], expected)
+    assert.equal(s.runtimeNote('dlss').includes('MFG Unlocker'), expected.includes('mfg'))
+    assert.equal(s.runtimeNote('dlss').includes('DLSS INT8'), expected.includes('dlss-int8'))
+    s.packages[0].status = 'Missing'
+    assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline', ...expected])
+    // RTX 20/30 load their hook for a live switch in F10, so it still needs its packages.
+    const older = ['turing', 'ampere'].includes(arch)
+    for (const values of [{ frame_generator: 'fsr' }, { frame_generator: 'dlss', frame_generation: 'off' }]) {
+      Object.assign(s.values, values)
+      assert.deepEqual([...s.dlssFgStackState().missingIds], older ? ['streamline', ...expected] : [], arch)
+      assert.equal(s.runtimeNote('dlss').includes('data-action="install-dlss-fg"'), older, arch)
+    }
+    // openNR keeps the unlocker out. INT8 stays.
+    s.values.neural_rendering = 'on'
+    assert.deepEqual([...s.dlssFgStackState().missingIds], older && mode !== 'off' ? ['streamline', ...expected] : [], arch)
+    s.values.neural_rendering = 'off'
+    Object.assign(s.values, { frame_generator: 'xess', frame_generation: multiplier })
+    assert.deepEqual([...s.dlssFgStackState().missingIds], [], arch)
+  }
+})
+
 test('Play and Settings install only missing components and preserve a custom graphics mix', async () => {
   for (const tab of ['Play', 'Settings']) {
     const s = fixture()
     s.tab = tab
     s.runtimesChecked = true
     s.packages = [{ id: 'dlss', status: 'Verified' }, { id: 'mfg', status: 'Installed' }, { id: 'streamline', status: 'Missing' }]
-    s.config.launch.useMfgUnlocker = false
+    s.config.launch.useMfgUnlocker = true
     Object.assign(s.values, {
       frame_generation: '3x', frame_generator: 'dlss', upscaler: 'fsr', upscaler_mode: 'performance', reflex: 'off',
     })
@@ -275,45 +261,49 @@ test('Play and Settings install only missing components and preserve a custom gr
       for (const pkg of s.packages) if (ids.includes(pkg.id)) pkg.status = 'Verified'
     }
     const note = s.runtimeNote('dlss')
-    assert.match(note, /Until they're installed, the game uses FSR/)
+    assert.match(note, /Install Streamline \+ MFG Unlocker/)
     assert.equal(note.match(/data-action="install-dlss-fg"/g)?.length, 1)
     await s.runAction('install-dlss-fg', { dataset: {} })
     assert.deepEqual(installs, ['streamline', 'mfg'])
     assert.deepEqual([s.config, s.values], before)
     assert.deepEqual(s.writes, [])
     assert.equal(s.runtimeNote('dlss'), '')
-    await s.runAction('apply-best-preset')
-    assert.equal(s.config.launch.useMfgUnlocker, true)
-    assert.equal(s.values.frame_generation, '2x')
-    assert.equal(s.writes.length, 2)
   }
 })
 
-test('N05 presets describe, write and match the effective values with pinned frame generation', () => {
-  for (const nvidia of [true, false]) {
-    const s = fixture(nvidia)
-    s.config.linux = { pins: { frame_generation: 'off' } }
-    s.definitions = new Map([['frame_generation', { label: 'Frame generation' }]])
-    const feedback = []
-    const flush = s.flushSettingWrites
-    s.flushSettingWrites = label => { feedback.push(label); flush() }
-    s.applyBestPreset()
-    s.applyGraphicsPreset('balanced')
-    const selected = s.graphicsPresets().find(s.matchesPreset)
-    assert.equal(selected.id, 'balanced')
-    for (const text of [selected.description, ...feedback]) {
-      assert.doesNotMatch(text, /2[×x]/)
-      assert.match(text, /Unchanged by preset · Frame generation: Off/)
-    }
-    assert.equal(feedback.length, 2)
-    for (const changes of s.writes.filter(write => typeof write === 'object')) {
-      assert.equal('frame_generation' in changes, false)
-      assert.equal(changes.upscaler, nvidia ? 'dlss' : 'fsr')
-    }
-    assert.equal(s.settingValue('frame_generation'), 'off')
-    delete s.config.linux.pins.frame_generation
-    s.applyBestPreset()
-    assert.equal(s.settingValue('frame_generation'), '2x')
-    assert.match(feedback.at(-1), /2×/)
+test('Play can join an automatic runtime download while manual installation and preparation stay exclusive', () => {
+  const s = fixture()
+  for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after']) {
+    s.elements[id] = { classList: { toggle() {} } }
+  }
+  s.runtimeBusy = true
+  s.updateActionbar()
+  assert.equal(s.elements['topbar-launch'].disabled, true)
+  s.runtimeBusy = false
+  s.runtimeAuto = { active: Promise.resolve([]) }
+  s.packages = [{ id: 'dlss', title: 'DLSS' }]
+  s.runtimeProgress = { id: 'dlss', bytes: 44, total: 100 }
+  for (s.starting of [false, true]) {
+    s.updateActionbar()
+    assert.equal(s.elements['topbar-launch'].disabled, false)
+    assert.match(s.elements['topbar-launch'].innerHTML, s.starting ? /Play now/ : /Play</)
+    assert.equal(s.statusText()[0], s.starting ? 'Installing… then starting · 44%' : 'Installing DLSS… · 44%')
+    assert.equal(s.elements['prepare-play'].disabled, true)
+  }
+  s.runtimeAuto.canceling = true
+  s.updateActionbar()
+  assert.equal(s.elements['topbar-launch'].disabled, true)
+})
+
+test('DLSS frame generation needs Streamline only with FSR or TAAU upscaling on Ada at 2×', () => {
+  for (const upscaler of ['fsr', 'off']) {
+    const s = fixture()
+    s.runtimesChecked = true
+    Object.assign(s.values, { upscaler, frame_generation: '2x', frame_generator: 'dlss' })
+    s.packages = [{ id: 'dlss', status: 'Missing' }, { id: 'streamline', status: 'Verified' }]
+    assert.deepEqual([...s.dlssFgStackState().missingIds], [])
+    assert.equal(s.runtimeNote('dlss'), '')
+    s.packages[1].status = 'Missing'
+    assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline'])
   }
 })

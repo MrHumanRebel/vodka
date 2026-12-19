@@ -2,15 +2,14 @@
 //! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Opt in with
 //! `LARP_TEXTURE_AT_CACHE=1`.
 //!
-//! Only [`super::PLACED_TEXTURES`] qualifies. Its first reference stays in
-//! the append-only table for the run. We borrow that same identity, without
-//! keeping a host texture, a view, an alias decision or a new reference.
-//! If the table ever evicts entries this cache must be invalidated too.
+//! Weak entries and the raw handoff pin are adapted from recompdev/tequila
+//! 49973e7 (GPL-3.0). A live allocation can already be evicted, so both
+//! fast and slow answers must pass the entry's eviction check.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 
-use super::This;
+use super::{Placed, This};
 use crate::host::FastMap;
 
 fn requested(raw: Option<&str>) -> bool {
@@ -20,40 +19,70 @@ fn requested(raw: Option<&str>) -> bool {
     })
 }
 
-pub(super) fn enabled() -> bool {
+fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref()))
 }
 
-type Entries = FastMap<(u64, [u32; 14]), This>;
+type Entries = FastMap<(u64, [u32; 14]), Weak<Placed>>;
 const LIMIT: usize = 16_384;
 
 thread_local! {
     static LOCAL: RefCell<Entries> = RefCell::new(Entries::default());
+    static PIN: RefCell<Option<Arc<Placed>>> = const { RefCell::new(None) };
+}
+
+fn resolve(
+    address: u64,
+    key: &[u32; 14],
+    table: impl FnOnce(u64, &[u32; 14]) -> Option<Arc<Placed>>,
+) -> Option<Arc<Placed>> {
+    let hit = LOCAL.try_with(|map| map.borrow().get(&(address, *key)).and_then(Weak::upgrade)).ok().flatten();
+    if let Some(entry) = hit.filter(|entry| entry.live()) {
+        return Some(entry);
+    }
+    // No TLS borrow across creation, callbacks or final drops.
+    let found = table(address, key)?;
+    let _ = LOCAL.try_with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() >= LIMIT {
+            map.clear();
+        }
+        map.insert((address, *key), Arc::downgrade(&found));
+    });
+    Some(found)
 }
 
 pub(super) fn lookup(
     address: u64,
     key: &[u32; 14],
-    table: impl FnOnce(u64, &[u32; 14]) -> Option<This>,
+    table: impl Fn(u64, &[u32; 14]) -> Option<Arc<Placed>>,
 ) -> Option<This> {
-    // If thread-local storage is being torn down, use the shared table alone.
-    if let Ok(Some(found)) = LOCAL.try_with(|map| map.borrow().get(&(address, *key)).copied()) {
-        return Some(found);
+    loop {
+        let found = if enabled() { resolve(address, key, &table)? } else { table(address, key)? };
+        // Unmap can take the reservation while its creator runs.
+        if !found.live() {
+            continue;
+        }
+        return pin(found);
     }
-    // Drop the borrow before going through the driver and creation callbacks.
-    // Publish only once all initialization under the table lock has finished.
-    let found = table(address, key)?;
-    if !found.is_null() {
-        let _ = LOCAL.try_with(|map| {
-            let mut map = map.borrow_mut();
-            if map.len() >= LIMIT {
-                map.clear();
-            }
-            map.insert((address, *key), found);
-        });
-    }
-    Some(found)
+}
+
+pub(super) fn pin(found: Arc<Placed>) -> Option<This> {
+    let this = found.get()?;
+    // Even with lookup caching off the borrowed pointer needs an owner.
+    // During TLS teardown we cannot return a safe raw answer.
+    let previous = PIN.try_with(|pin| pin.replace(Some(found))).ok()?;
+    drop(previous);
+    Some(this)
+}
+
+pub(super) fn handed_off(this: This) {
+    let previous = PIN.try_with(|pin| {
+        let mut pin = pin.borrow_mut();
+        if pin.as_ref().and_then(|p| p.get()) == Some(this) { pin.take() } else { None }
+    });
+    drop(previous);
 }
 
 #[cfg(test)]
@@ -80,50 +109,56 @@ mod tests {
 
     #[test]
     fn canonical_hits_retry_failures_and_distinguish_address_and_description() {
-        // Use a fresh TLS lifetime for synthetic identities that must never
-        // escape into another test. No pointer in these tests is dereferenced.
         std::thread::spawn(|| {
-            let first: This = std::ptr::without_provenance(0x1000);
-            let other: This = std::ptr::without_provenance(0x2000);
+            let first = Arc::new(Placed::default());
+            let other = Arc::new(Placed::default());
             let mut desc = [3; 14];
             let key = placed_desc_key(&desc);
-            assert_eq!(lookup(7, &key, |_, _| None), None);
-            assert_eq!(
-                lookup(7, &key, |_, _| Some(std::ptr::null())),
-                Some(std::ptr::null())
-            );
-            assert_eq!(lookup(7, &key, |_, _| Some(first)), Some(first));
+            assert!(resolve(7, &key, |_, _| None).is_none());
+            let found = resolve(7, &key, |_, _| Some(first.clone())).unwrap();
+            assert!(Arc::ptr_eq(&found, &first));
             desc[1] = 8;
             desc[13] = 9;
-            assert_eq!(
-                lookup(7, &placed_desc_key(&desc), |_, _| unreachable!()),
-                Some(first)
-            );
-            assert_eq!(lookup(8, &key, |_, _| Some(other)), Some(other));
+            let hit = resolve(7, &placed_desc_key(&desc), |_, _| unreachable!()).unwrap();
+            assert!(Arc::ptr_eq(&hit, &first));
+            let second = resolve(8, &key, |_, _| Some(other.clone())).unwrap();
+            assert!(Arc::ptr_eq(&second, &other));
             desc[2] += 1;
-            assert_eq!(
-                lookup(7, &placed_desc_key(&desc), |_, _| Some(other)),
-                Some(other)
-            );
+            let changed = resolve(7, &placed_desc_key(&desc), |_, _| Some(other.clone())).unwrap();
+            assert!(Arc::ptr_eq(&changed, &other));
         })
         .join()
         .unwrap();
     }
 
     #[test]
+    fn weak_hit_misses_after_eviction_even_with_a_fence_or_thread_pin() {
+        let key = [0; 14];
+        let old = resolve(9, &key, |_, _| Some(Arc::default())).unwrap();
+        let weak = Arc::downgrade(&old);
+        old.evicted.store(true, std::sync::atomic::Ordering::Release);
+        let new = resolve(9, &key, |_, _| Some(Arc::default())).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        drop(old);
+        assert!(weak.upgrade().is_none());
+        drop(new);
+        assert!(resolve(9, &key, |_, _| None).is_none());
+    }
+
+    #[test]
     fn misses_allow_nested_lookup_and_remain_bounded() {
         std::thread::spawn(|| {
             let key = [0; 14];
-            let id: This = std::ptr::without_provenance(0x1000);
-            let nested = lookup(1, &key, |_, _| lookup(2, &key, |_, _| Some(id)));
-            assert_eq!(nested, Some(id));
+            let id = Arc::new(Placed::default());
+            let nested = resolve(1, &key, |_, _| resolve(2, &key, |_, _| Some(id.clone())));
+            assert!(Arc::ptr_eq(&nested.unwrap(), &id));
             for addr in 3..=LIMIT as u64 {
-                assert_eq!(lookup(addr, &key, |_, _| Some(id)), Some(id));
+                assert!(resolve(addr, &key, |_, _| Some(id.clone())).is_some());
             }
             LOCAL.with(|map| assert_eq!(map.borrow().len(), LIMIT));
-            assert_eq!(lookup(0, &key, |_, _| Some(id)), Some(id));
+            assert!(resolve(0, &key, |_, _| Some(id.clone())).is_some());
             LOCAL.with(|map| assert_eq!(map.borrow().len(), 1));
-            assert_eq!(lookup(1, &key, |_, _| None), None);
+            assert!(resolve(1, &key, |_, _| None).is_none());
         })
         .join()
         .unwrap();

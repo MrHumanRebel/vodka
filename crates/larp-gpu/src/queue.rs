@@ -38,6 +38,9 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<VecDeque<Held>>,
+    // Serializes guest queue calls across an early send and its tail.
+    // Workers and the held-queue drainer never acquire this mutex.
+    order: std::sync::Mutex<()>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -227,13 +230,68 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 //
 // A present runs what queues still hold: a wait is not kept across frames.
 
+// Keep diagnostics on the whole-call path so pass and capture inspection
+// still see every host list before detach. Submit-ahead owns its own FIFO.
+fn pipeline_enabled() -> bool {
+    !cfg!(feature = "diagnostics") && ThinBatch::prefix_enabled()
+        && crate::host::late() && !crate::submitahead::on()
+}
+
+fn guest_order<'a>(this: This) -> Option<std::sync::MutexGuard<'a, ()>> {
+    (!this.is_null() && pipeline_enabled()).then(|| lock(&queue(this).order))
+}
+
+/// One Execute call. Only the queue knows whether an early group can run.
+/// Keep the guest call ordered, but never hold READY, a recording lock,
+/// queue.held or host.submitted while waiting for the remaining translators.
+pub(crate) struct ThinBatch<'a> {
+    host: &'a crate::host::Host,
+    queue: &'a Queue,
+    order: Option<std::sync::MutexGuard<'a, ()>>,
+    sent: usize,
+}
+
+impl ThinBatch<'_> {
+    pub(crate) fn send_prefix(&mut self, lists: &[This]) {
+        // One nonempty native list is enough: this is the exact immediate
+        // group submit_cut would send, with no extra native submissions.
+        if !lists.iter().any(|&l| crate::list::host_lists_of(l).iter().any(|h| h.has_gpu_work())) {
+            return;
+        }
+        let order = lock(&self.queue.order);
+        let held = lock(&self.queue.held);
+        if !held.is_empty() {
+            return;
+        }
+        self.order = Some(order);
+        send_late(self.host, lists, self.queue.kind, held);
+        self.sent = lists.len();
+    }
+}
+
+fn send_late(
+    host: &crate::host::Host,
+    lists: &[This],
+    kind: u32,
+    held: std::sync::MutexGuard<'_, VecDeque<Held>>,
+) {
+    let to = crate::queues::for_kind(kind);
+    let sent = crate::host::sendprep::execute(host, lists, to);
+    drop(held);
+    if !sent {
+        let (taken, order) = crate::list::detach(lists);
+        crate::list::mark_sent(&taken, &order);
+        host.execute_late(taken, order, to, [0; 2]);
+    }
+}
+
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], sent: usize) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -245,8 +303,14 @@ fn submit_cut(this: This, lists: &[This]) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
-    let held = lock(&queue(this).held);
-    let first = if held.is_empty() {
+    // A pipelined prefix still owns the queue order guard. Its tail
+    // needs held only when appending the detached parts below.
+    let held = (sent == 0).then(|| lock(&queue(this).held));
+    let first = if sent != 0 {
+        // The immediate group was already detached, and the suffix
+        // starts at the confirmed memory wait. Never rescan or replay it.
+        sent
+    } else if held.as_ref().is_some_and(|q| q.is_empty()) {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -269,26 +333,19 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    let late = first > 0 && crate::host::late();
-    // A concurrent signal or wait on this title queue goes after every
-    // group of the immediate submission.
-    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
-    drop(held);
-    if late && !sent {
-        // Sent to the card and not waited for: their host sides are taken
-        // from the title's lists (which it may reset before they have run)
-        // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::list::mark_sent(&taken, &order);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
-    } else if first > 0 && !late {
-        execute_borrowed(host, &lists[..first]);
-        // They have run: their descriptor tables' slots are free again, as
-        // on the path without cuts ([`execute`]). This path replaced that
-        // one without the call, so the lists that run at once kept their
-        // slots until the title's reset and the ring ran out as before
-        // (one run: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
+    if let Some(held) = held.filter(|_| first > 0) {
+        if crate::host::late() {
+            send_late(host, &lists[..first], queue(this).kind, held);
+        } else {
+            drop(held);
+            execute_borrowed(host, &lists[..first]);
+            // They have run: their descriptor tables' slots are free again, as
+            // on the path without cuts ([`execute`]). This path replaced that
+            // one without the call, so the lists that run at once kept their
+            // slots until the title's reset and the ring ran out as before
+            // (one run: 3,143 of 15,942 tables refused in one frame).
+            crate::list::tables_done(&lists[..first]);
+        }
     }
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
@@ -422,9 +479,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    if lock(&WAITING).is_empty() {
-        return;
-    }
+    // drain_held takes its snapshot under WAITING after acquiring
+    // RELEASING. A second check here would race the same removals.
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     // `LARP_OPT_RELEASE_HELD`: passes that do not wait for another.
     if crate::renderopt::release_held() {
@@ -492,7 +548,7 @@ fn drain_held(all: bool) {
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let queues = smallvec::SmallVec::<[usize; 4]>::from_slice(&lock(&WAITING));
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
@@ -580,7 +636,7 @@ fn drain_held(all: bool) {
                         } else {
                             let _ = after;
                             let ran = {
-                                let runs: Vec<&crate::host::HostList> =
+                                let runs: smallvec::SmallVec<[&crate::host::HostList; 16]> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
@@ -718,6 +774,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        order: Default::default(),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -808,8 +865,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
+        let mut batch = None;
         let lists = if crate::list::thin_on() {
-            made = crate::list::thin_submitted(lists);
+            made = if !this.is_null() && lists.len() > 1 && pipeline_enabled() {
+                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
+                let translated = call.translate(lists);
+                batch = Some(call);
+                translated
+            } else {
+                crate::list::thin_submitted(lists)
+            };
             &made[..]
         } else {
             lists
@@ -823,7 +888,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            let (sent, order) = batch.map_or((0, None), |call| (call.sent, call.order));
+            let _order = order.or_else(|| guest_order(this));
+            submit_cut(this, lists, sent);
             return;
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);
@@ -903,6 +970,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    let _order = guest_order(this);
     crate::framewaits::signalled(fence as usize, value);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
@@ -940,6 +1008,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    let _order = guest_order(this);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
         crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
@@ -1107,7 +1176,7 @@ pub(crate) fn presented() -> u64 {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1115,6 +1184,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    let order = guest_order(this);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1212,9 +1282,9 @@ extern "system" fn present(
                         .flatten()
                 })
                 .collect();
-            let reflex = crate::reflex::present_begin();
+            let reflex = crate::reflex::present_prepare();
             let shown = host.present(&texture, &over, frame);
-            crate::reflex::present_end(reflex);
+            crate::reflex::present_finish(reflex);
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown, total_draws);
             #[cfg(not(feature = "diagnostics"))]
@@ -1224,6 +1294,7 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    drop(order);
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
@@ -1323,6 +1394,41 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_order_blocks_a_racing_signal_until_the_tail_is_queued() {
+        let _test = lock(&QUEUE_TEST);
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let order = guest_order(q);
+        assert_eq!(order.is_some(), pipeline_enabled());
+        if let Some(order) = order {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (a, b) = (q as usize, fence as usize);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    assert!(queue(a as This).order.try_lock().is_err());
+                    tx.send(()).unwrap();
+                    signal(a as This, b as This, 7)
+                });
+                rx.recv().unwrap();
+                assert_eq!(crate::fence::value(fence), 0);
+                lock(&queue(q).held).push_back(Held::Wait(crate::fence::FenceRef::retain(fence), 1));
+                drop(order);
+                assert_eq!(worker.join().unwrap(), S_OK);
+            });
+            let held = lock(&queue(q).held);
+            assert!(matches!(held.as_slices(), ([Held::Wait(_, 1), Held::Signal(_, 7)], [])));
+            assert_eq!(crate::fence::value(fence), 0);
+        }
+        assert_eq!(release(q), 0);
+        // SAFETY: our live fence's IUnknown slot 2 is Release.
+        let release_fence: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
+        assert_eq!(release_fence(fence), 0);
+    }
 
     /// A held wait and a held signal keep a reference of their own to their
     /// fence (#3033): the title may release its last one first. Draining

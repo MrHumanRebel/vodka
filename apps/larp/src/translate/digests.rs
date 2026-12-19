@@ -1,6 +1,6 @@
 //! Independent observations of original, unstripped translations. The manifest
-//! framework is adapted from ka1qux / Clancy. No cache, device or replacements.
-use super::{lock, pool};
+//! framework is adapted from ka1qux / Clancy. No translation cache, device or replacements.
+use super::{Fingerprints, load_fingerprint_set, lock, pool, save_fingerprint_set};
 use crate::shader::{MAX_FILE, Source, sources};
 use anyhow::{Context, Result, ensure};
 use larp_shader::{
@@ -46,8 +46,10 @@ impl Form {
             Self::QuadLean => "quad-lean",
         }
     }
-    fn for_stage(stage: Option<HwStage>) -> &'static [Self] {
+    fn for_stage(stage: Option<HwStage>, promoted_only: bool) -> &'static [Self] {
         match stage {
+            Some(HwStage::Ps) if promoted_only => &[Self::Base, Self::Quad],
+            Some(_) if promoted_only => &[Self::Base],
             Some(HwStage::Ps) => &[Self::Base, Self::Quad, Self::BaseLean, Self::QuadLean],
             Some(_) => &[Self::Base, Self::BaseLean],
             None => &[Self::Base],
@@ -99,6 +101,8 @@ pub(crate) struct Metadata {
 pub(crate) struct Inventory {
     pub rows: Vec<Observation>,
     pub meta: Metadata,
+    // Never serialized into inventory facts or passed to the reversed child.
+    prior_validation: Fingerprints,
 }
 
 fn hex(full: [u8; 32]) -> String {
@@ -114,7 +118,49 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     name.into()
 }
+// VDXV0001 | BLAKE3(dxil.dll) | sorted BLAKE3(DXIL) entries | BLAKE3 checksum.
+fn validation_header(validator_hash: &str) -> Result<[u8; 40]> {
+    let mut header = [0; 40];
+    header[..8].copy_from_slice(b"VDXV0001");
+    header[8..].copy_from_slice(blake3::Hash::from_hex(validator_hash)?.as_bytes());
+    Ok(header)
+}
+
 impl Inventory {
+    // Only publish after the DLL recheck and independent child comparison.
+    // Count calls and hits per row, including duplicate outputs within a profile.
+    pub fn finish_validation(&mut self, path: Option<&Path>) -> Result<(usize, usize)> {
+        let mut prior = std::mem::take(&mut self.prior_validation);
+        let mut new = Vec::new();
+        let mut reused = 0;
+        for row in &self.rows {
+            if let Some(dxil) = row.dxil {
+                ensure!(row.validation == Validation::Pass, "unvalidated DXIL");
+                if prior.contains(&dxil) {
+                    reused += 1;
+                } else {
+                    new.push(dxil);
+                }
+            }
+        }
+        let count = new.len();
+        if let Some(path) = path {
+            let dll = &self.meta.facts["validator"];
+            prior.extend(new);
+            // Across builds, obsolete outputs can fill the bounded file. Start
+            // a fresh generation with this profile's checked outputs then.
+            if prior.len() > super::MAX_FINGERPRINTS {
+                prior.clear();
+                prior.extend(self.rows.iter().filter_map(|row| row.dxil));
+            }
+            let mut sorted: Vec<_> = prior.iter().collect();
+            sorted.sort_unstable();
+            save_fingerprint_set(path, &validation_header(dll)?, sorted.into_iter())
+                .with_context(|| format!("saving DXIL validation cache {}", path.display()))?;
+        }
+        Ok((count, reused))
+    }
+
     pub fn tsv(&self) -> String {
         let mut out = String::new();
         for r in &self.rows {
@@ -152,14 +198,28 @@ fn validate_copy(dxil: &[u8], validate: impl FnOnce(&mut [u8]) -> Result<(), Str
     validate(&mut dxil.to_vec())
 }
 
+fn validate_dxil(
+    prior: &Fingerprints,
+    digest: &[u8; 32],
+    dxil: &[u8],
+    validate: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if prior.contains(digest) {
+        return Ok(());
+    }
+    validate_copy(dxil, validate)
+}
+
 fn observe(
     c: &[u8],
     full: [u8; 32],
+    promoted_only: bool,
     validator: &mut Option<Validator>,
+    prior: &Fingerprints,
     details: &mut BTreeMap<String, String>,
 ) -> Vec<Observation> {
     let stage = emit::translation_stage(c).ok();
-    Form::for_stage(stage)
+    Form::for_stage(stage, promoted_only)
         .iter()
         .map(|&form| {
             let _ = emit::live_quads_fell_back();
@@ -185,12 +245,16 @@ fn observe(
             };
             match shader {
                 Ok(shader) => {
-                    row.dxil = Some(*blake3::hash(&shader.dxil).as_bytes());
+                    let digest = *blake3::hash(&shader.dxil).as_bytes();
+                    row.dxil = Some(digest);
                     row.abi = Some(larp_gpu::shader_cache::abi_digest(&shader));
                     row.body = Some(larp_gpu::shader_cache::body_digest(&shader));
                     row.validation = match validator {
+                        // The manifest child reports no validation result. Keep the
+                        // ordinary unvalidated inventory's "off" marker unchanged.
+                        None if promoted_only => Validation::Na,
                         None => Validation::Off,
-                        Some(v) => match validate_copy(&shader.dxil, |bytes| v.validate(bytes)) {
+                        Some(v) => match validate_dxil(prior, &digest, &shader.dxil, |bytes| v.validate(bytes)) {
                             Ok(()) => Validation::Pass,
                             Err(error) => {
                                 details.insert(format!("{}.{}", hex(full), form.name()), error);
@@ -215,7 +279,22 @@ fn file_hash(path: &Path) -> Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CollectOptions<'a> {
+    pub validated_cache: Option<&'a Path>,
+    pub validate: bool,
+    pub jobs: usize,
+    pub promoted_only: bool,
+    pub reverse: bool,
+}
+
 pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<Inventory> {
+    collect_with(paths, CollectOptions { validate, jobs, promoted_only: false, reverse: false, validated_cache: None })
+}
+
+pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result<Inventory> {
+    let CollectOptions { validate, jobs, promoted_only, reverse, validated_cache } = options;
+    ensure!(validated_cache.is_none() || (validate && promoted_only && !reverse), "invalid validation cache mode");
     ensure!(jobs > 0, "jobs must be positive");
     let (profile, vendor, device, wine) = FIXTURE.get().context("missing profile")?;
     let dll = validate
@@ -223,6 +302,13 @@ pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<
         .transpose()?;
     // Fingerprint before loading the validator. Refuse a changed DLL after measurement.
     let validator_hash = dll.as_deref().map(file_hash).transpose()?.unwrap_or_default();
+    let prior_validation = if let Some(path) = validated_cache {
+        let prior = load_fingerprint_set(path, &validation_header(&validator_hash)?);
+        tracing::info!("loaded {} DXIL validation fingerprints from {}", prior.len(), path.display());
+        prior
+    } else {
+        Fingerprints::new()
+    };
     let mut rows = Vec::new();
     let mut meta = Metadata::default();
     let counts = Mutex::new(BTreeMap::<[u8; 32], u64>::new());
@@ -267,7 +353,12 @@ pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<
                     .map_err(anyhow::Error::msg)?;
                 let mut batch = Vec::new();
                 let mut details = BTreeMap::new();
-                while let Some(input) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= inputs.len() {
+                        break;
+                    }
+                    let input = &inputs[if reverse { inputs.len() - 1 - idx } else { idx }];
                     let c = input
                         .bytes()
                         .with_context(|| format!("corrupt record {}{}", path.display(), input.label()))?;
@@ -281,7 +372,7 @@ pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<
                         }
                     }
                     let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        observe(&c, full, &mut validator, &mut details)
+                        observe(&c, full, promoted_only, &mut validator, &prior_validation, &mut details)
                     }))
                     .map_err(|_| anyhow::anyhow!("translator panic for {}", hex(full)))?;
                     batch.extend(observed);
@@ -351,15 +442,18 @@ pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<
         "kills_elsewhere".into(),
         emit::kills_go_on_elsewhere().unwrap_or_default(),
     );
-    Ok(Inventory { rows, meta })
+    Ok(Inventory { rows, meta, prior_validation })
 }
 
-pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, validate: bool, jobs: Option<usize>) -> Result<()> {
-    let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
-    ensure!(jobs > 0, "jobs must be positive");
+pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, options: CollectOptions) -> Result<()> {
+    ensure!(options.jobs > 0, "jobs must be positive");
     let paths = crate::default_paths(paths)?;
     publish(profile)?;
-    let inventory = collect(&paths, validate, jobs)?;
+    let inventory = if options.promoted_only || options.reverse {
+        collect_with(&paths, options)?
+    } else {
+        collect(&paths, options.validate, options.jobs)?
+    };
     inventory.write(out)?;
     ensure!(
         !inventory.rows.iter().any(|r| r.validation == Validation::Fail),
@@ -372,22 +466,120 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, validate: bool
 mod tests {
     use super::*;
     #[test]
+    fn validation_reuse_requires_exact_dxil_and_validator_and_counts_actual_calls() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("validated-{}-{nonce}.bin", std::process::id()));
+        let dxil = b"shader";
+        let digest = *blake3::hash(dxil).as_bytes();
+        let mut meta = Metadata::default();
+        let dll = blake3::hash(b"dll-1");
+        let header = validation_header(&dll.to_string()).unwrap();
+        meta.facts.insert("validator".into(), dll.to_string());
+        let row = Observation {
+            full: [1; 32],
+            stage: Some(HwStage::Cs),
+            form: Form::Base,
+            status: Status::Ok,
+            dxil: Some(digest),
+            abi: None,
+            body: None,
+            validation: Validation::Pass,
+            live_fallback: false,
+        };
+        let mut inventory = Inventory { rows: vec![row], meta, prior_validation: Fingerprints::new() };
+        let finish = |i: &mut Inventory| i.finish_validation(Some(&path)).unwrap();
+        assert_eq!(finish(&mut inventory), (1, 0));
+        let prior = load_fingerprint_set(&path, &header);
+        validate_dxil(&prior, &digest, dxil, |_| panic!("unexpected validator call")).unwrap();
+        let changed = b"shadeR";
+        let other = *blake3::hash(changed).as_bytes();
+        let reject = |_: &mut [u8]| Err(String::from("called"));
+        assert_eq!(validate_dxil(&prior, &other, changed, reject).unwrap_err(), "called");
+        let other_header = validation_header(&blake3::hash(b"dll-2").to_string()).unwrap();
+        let mismatch = load_fingerprint_set(&path, &other_header);
+        assert!(mismatch.is_empty());
+        assert_eq!(validate_dxil(&mismatch, &digest, dxil, reject).unwrap_err(), "called");
+
+        inventory.prior_validation = prior;
+        let mut second = inventory.rows[0].clone();
+        second.dxil = Some(other);
+        second.validation = Validation::Fail;
+        inventory.rows.push(second);
+        assert!(inventory.finish_validation(Some(&path)).is_err());
+        let prior = load_fingerprint_set(&path, &header);
+        assert!(!prior.contains(&other));
+        inventory.prior_validation = prior;
+        inventory.rows[1].validation = Validation::Pass;
+        assert_eq!(finish(&mut inventory), (1, 1));
+        assert_eq!(load_fingerprint_set(&path, &header), Fingerprints::from([digest, other]));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn validation_cache_is_sorted_atomic_and_cold_on_corruption() {
+        use std::fs;
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("validation-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("cache.bin");
+        let dll = blake3::hash(b"validator");
+        let header = validation_header(&dll.to_string()).unwrap();
+        let load = || load_fingerprint_set(&path, &header);
+        assert!(load().is_empty());
+        let mut meta = Metadata::default();
+        meta.facts.insert("validator".into(), dll.to_string());
+        let hashes = Fingerprints::from([[3; 32], [1; 32], [2; 32]]);
+        let mut inventory = Inventory { rows: vec![], meta, prior_validation: hashes.clone() };
+        fs::write(&path, b"old").unwrap();
+        inventory.finish_validation(Some(&path)).unwrap();
+        assert_eq!(load(), hashes);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(&data[..8], b"VDXV0001");
+        assert_eq!(&data[8..40], dll.as_bytes());
+        assert_eq!(&data[40..136], [[1; 32], [2; 32], [3; 32]].concat());
+        for len in [0, 39, data.len() - 32, data.len() - 1] {
+            fs::write(&path, &data[..len]).unwrap();
+            assert!(load().is_empty());
+        }
+        for offset in [7, 40, data.len() - 1] {
+            let mut damaged = data.clone();
+            damaged[offset] ^= 1;
+            fs::write(&path, damaged).unwrap();
+            assert!(load().is_empty());
+        }
+        // A failed rename onto a directory must also clean up its temporary file.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(inventory.finish_validation(Some(&path)).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pixel_has_four_forms() {
         assert_eq!(
-            Form::for_stage(Some(HwStage::Ps)),
+            Form::for_stage(Some(HwStage::Ps), false),
             [Form::Base, Form::Quad, Form::BaseLean, Form::QuadLean]
         );
     }
     #[test]
     fn nonpixel_has_two_forms() {
         for stage in [HwStage::Vs, HwStage::Cs, HwStage::Ms] {
-            assert_eq!(Form::for_stage(Some(stage)), [Form::Base, Form::BaseLean])
+            assert_eq!(Form::for_stage(Some(stage), false), [Form::Base, Form::BaseLean])
         }
+    }
+    #[test]
+    fn promoted_forms_match_manifest_coverage() {
+        assert_eq!(Form::for_stage(Some(HwStage::Ps), true), [Form::Base, Form::Quad]);
+        for stage in [HwStage::Vs, HwStage::Cs, HwStage::Ms] {
+            assert_eq!(Form::for_stage(Some(stage), true), [Form::Base]);
+        }
+        assert_eq!(Form::for_stage(None, true), [Form::Base]);
     }
     #[test]
     fn replacement_failure_cannot_be_hidden() {
         let mut details = BTreeMap::new();
-        let rows = observe(b"invalid", [1; 32], &mut None, &mut details);
+        let rows = observe(b"invalid", [1; 32], false, &mut None, &Fingerprints::new(), &mut details);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, Status::NotDxbc);
         assert!(rows[0].body.is_none() && rows[0].abi.is_none() && rows[0].dxil.is_none());
@@ -417,7 +609,8 @@ mod tests {
     }
     #[test]
     fn invalid_arguments_precede_publication() {
-        assert!(run(vec![], Path::new("unused"), "amd", false, Some(0)).is_err());
+        let options = CollectOptions { validate: false, jobs: 0, promoted_only: false, reverse: false, validated_cache: None };
+        assert!(run(vec![], Path::new("unused"), "amd", options).is_err());
         assert!(publish("unknown").is_err());
         assert!(FIXTURE.get().is_none());
     }

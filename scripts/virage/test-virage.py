@@ -134,7 +134,14 @@ class OfflineTests(unittest.TestCase):
             proof.atomic(path / "run.json", raw)
             f.rehash(path)
 
-    def test_asymmetric(self):
+    def test_asymmetric_settings(self):
+        # Each run matches its own seal, but the pair uses different settings.
+        a = f.run(self.root / "A", 1, "A")
+        with patch.object(f, "settings", return_value=dict(f.settings(), rr=True)):
+            b = f.run(self.root / "B", 2, "B")
+        self.expect("ASYMMETRIC", cmp.compare(a, b))
+
+    def test_one_sided_telemetry_and_lock_drift(self):
         paths = self.pair()
         for path in paths:
             log = path / "victory.log"
@@ -168,7 +175,7 @@ class OfflineTests(unittest.TestCase):
             proof.atomic(path / "effective.json", p["settings"])
             log.write_bytes(original.replace(prev.encode(), p["settingsSha256"].encode()).replace(b'"rr":false', b'"rr":true'))
             f.rehash(path, doc)
-            self.expect("ASYMMETRIC", cmp.compare(*paths))
+            self.expect("TELEMETRY", cmp.compare(*paths))
             p["settings"]["rr"] = False
             p["settingsSha256"] = prev
             proof.atomic(path / "effective.json", p["settings"])
@@ -261,9 +268,42 @@ class OfflineTests(unittest.TestCase):
                 with self.subTest(marker=events[i]["name"]), self.assertRaisesRegex(ValueError, "flight/checkpoint"):
                     cmp.windows(entry | {"events": bad}, expected, bad, run.hz)
 
+    def test_post_window_close(self):
+        adapter = importlib.import_module("record-session")
+        root = f.run(self.root / "A", 1)
+        p = proof.read(root / "evidence.json")["payload"]
+        game = SimpleNamespace(pid=p["pid"], poll=lambda: None, wait=lambda timeout: 0)
+        proof.atomic(self.root / "process.json", dict(pid=game.pid, fileTime=123))
+        with patch.object(adapter.subprocess, "run") as close:
+            adapter.finish(game, root, p["telemetry"]["endQpcNs"])
+            self.assertEqual(proof.read(root / "game-exit.json")["exitCode"], 0)
+            with patch.object(adapter.time, "monotonic", side_effect=[0, 9]), self.assertRaisesRegex(ValueError, "final sample"):
+                adapter.finish(game, root, p["telemetry"]["endQpcNs"] + 10**9)
+            game.poll = lambda: 1
+            with self.assertRaisesRegex(ValueError, "exited before"):
+                adapter.finish(game, root, 0)
+            close.assert_called_once()
+
+    def test_equal_wrong_profile_and_legacy(self):
+        paths = self.pair()
+        for path in paths:
+            for name in ("collection.json", "launch.json"):
+                data = proof.read(path / name)
+                lock = data["profileLock"]
+                lock["settings"]["driver"] = "wrong"
+                del lock["sha256"]
+                lock["sha256"] = proof.digest(lock)
+                proof.atomic(path / name, data)
+            f.rehash(path)
+        self.assertEqual(cmp.compare(*paths)["exitCode"], 2)
+        for path in paths:
+            (path / "evidence.json").unlink()
+        self.assertEqual(cmp.compare(*paths)["exitCode"], 2)
+
     def test_collection_binding(self):
         parent = self.root / f.uid(1)
-        root = f.run(parent / "recording-1", 1)
+        with patch.object(f, "settings", return_value=dict(f.profile()["settings"], weather="rain")):
+            root = f.run(parent / "recording-1", 1)
         path = root / "collection.json"
         fixture = proof.read(root / "evidence.json")["payload"]
         args = SimpleNamespace(parent=parent, visual=False, role="A", track=fixture["track"]["name"])
@@ -271,18 +311,19 @@ class OfflineTests(unittest.TestCase):
             (root / name).rename(parent / name)
         for name in ("collection.json", "evidence.json", "launch.json", "effective.json"):
             (root / name).unlink()
+        fixture["profileLock"] = f.profile()
         probe.seal(args, fixture, root, fixture["startedUtc"], fixture,
-                   dict(complete=True, recorderExit=0, probeExit=None))
+                   dict(complete=True, gameExit=0, recorderExit=0, probeExit=None))
         self.assertFalse(cmp.Run(root).errors)
         status = proof.read(path)
         doc = proof.read(root / "evidence.json")
         proof.atomic(path, status | {"recorderExit": 1})
         with self.assertRaisesRegex(ValueError, "artifact changed collection"):
             cmp.Run(root)
-        for field, value in (("complete", False), ("recorderExit", 1), ("probeExit", 0)):
+        for field, value in (("complete", False), ("gameExit", 1), ("recorderExit", 1), ("probeExit", 0)):
             proof.atomic(path, status | {field: value})
             f.rehash(root)
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "collection|recorder|probe"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "collection|recorder|probe|game exit"):
                 cmp.Run(root)
         doc["artifacts"] = [r for r in doc["artifacts"] if r["role"] != "collection"]
         proof.atomic(root / "evidence.json", doc)

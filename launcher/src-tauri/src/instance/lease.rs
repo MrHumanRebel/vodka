@@ -15,6 +15,19 @@ use super::Held;
 use crate::platform::lease as platform;
 
 const BUSY: &str = "This VODKA installation is already in use. Close the other game or wait for the update to finish.";
+// Preserve the existing user-facing message while letting automatic operations
+// defer on contention without treating permissions or I/O errors as transient.
+#[derive(Debug)]
+pub struct InstallBusy(pub String);
+
+impl std::fmt::Display for InstallBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InstallBusy {}
+
 pub(super) const LOCK: &str = ".vodka-install.lock";
 
 // NFS emulates exclusive flock with a write lock. Even existing files must
@@ -39,14 +52,14 @@ fn acquire(path: &Path) -> Result<Held> {
             .open(path)
     });
     let file = match file {
-        Err(error) if platform::busy(&error) => bail!(BUSY),
+        Err(error) if platform::busy(&error) => bail!(InstallBusy(BUSY.into())),
         other => other.with_context(|| format!(
             "Cannot open the installation lock at {}. Use a writable folder or have its owner create a readable lock file.", path.display()
         ))?,
     };
     match file.try_lock() {
         Ok(()) => Ok(Held::new(file)),
-        Err(TryLockError::WouldBlock) => bail!(BUSY),
+        Err(TryLockError::WouldBlock) => bail!(InstallBusy(BUSY.into())),
         Err(TryLockError::Error(error)) => Err(error).context("Cannot lock the VODKA installation. Network shares may require write access to the lock file."),
     }
 }

@@ -94,8 +94,8 @@ test('Arabic labels, keybind and console data bindings survive shared rendering'
   globalThis.document = { documentElement: {} }
   await setLanguage('ar', null)
   try {
-    const toggle = renderSwitch('kb-bool', 'invertY', 'Invert Y-Axis', true)
-    assert.ok(toggle.includes(`aria-label="${esc(t('Invert Y-Axis'))}"`))
+    const toggle = renderSwitch('kb-bool', 'invertY', 'Invert Y axis', true)
+    assert.ok(toggle.includes(`aria-label="${esc(t('Invert Y axis'))}"`))
     assert.match(toggle, /data-kb-bool="invertY"/)
     assert.match(toggle, /\p{Script=Arabic}/u)
     const group = renderChoices('log-filter', 'console', 'Console output filter', 'all', [

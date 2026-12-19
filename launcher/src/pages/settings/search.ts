@@ -1,4 +1,5 @@
 import { friendlyDescriptions, keybindGroups, launchFields, pathFields, segmentedTitleControls } from '../../controls'
+import { settingCopy } from './copy'
 import { t } from '../../i18n'
 import type { Definition } from '../../types'
 import { esc } from '../../ui'
@@ -28,7 +29,7 @@ export function searchAliases(key: string, def?: Definition): string[] {
   const path = pathFields.find(f => f.key === key)
   const action = actions.find(a => a.key === key)
   const parts = [
-    def?.label, friendlyDescriptions[key], def?.description, launch?.label, launch?.description,
+    settingCopy[key]?.label, settingCopy[key]?.description, def?.label, friendlyDescriptions[key], def?.description, launch?.label, launch?.description,
     action?.label, action?.description, path?.label, path?.help,
     ...(def?.choices ?? []), ...(launch?.choices?.flat() ?? []),
     ...(segmentedTitleControls[key] ?? []).map(o => o.label),

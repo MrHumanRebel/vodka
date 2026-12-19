@@ -5,18 +5,13 @@ import { confirmAction } from './confirm'
 import { icons } from './controls'
 import { setNotice } from './feedback'
 import { t } from './i18n'
-import { flushPendingWrites } from './pages/settings'
-import { el, isBusyProcess, tx } from './render'
+import { flushPendingWrites } from './flush'
+import { el, profileEditBlocked, tx } from './render'
 import { state } from './state'
 import type { Config, Values } from './types'
 import { esc } from './ui'
 import { views } from './views'
 import { clearTrimUndo } from './vram-fit'
-
-function profileEditBlocked(): boolean {
-  return state.editingProfile || isBusyProcess() || state.stopping || state.runtimeBusy || state.modsBusy ||
-    !!state.setupBusy || state.updateInstalling || !!state.boot.platform?.importPath
-}
 
 function profileLabel(name: string): string {
   if (name === 'Default') return t('Default')
@@ -37,12 +32,27 @@ function renderProfileSelect(id: string): string {
   </div>`
 }
 
+export function renderPlayProfiles(): string {
+  const compact = state.config.activeProfile === 'Default' && Object.keys(state.config.profiles).length <= 1
+  return `<div class="section-head">
+    <span class="section-title">${tx('Settings profile')}</span>
+    <button type="button" class="link-btn" data-action="manage-profiles">${tx('Manage profiles')}${icons.arrowRight}</button>
+  </div>${compact ? '' : `<div class="quick-item">
+    <small class="quick-copy quick-hint">${tx('Choose the settings to use next time you play.')}</small>
+    <div class="quick-pair">${renderProfileSelect('play-profile')}</div>
+  </div>`}`
+}
+
 // Preserve the focused slider or text field on the first automatic save.
 function refreshProfileControls(): void {
-  const play = el('play-profile')
-  if (play) play.parentElement!.outerHTML = renderProfileSelect('play-profile')
+  const play = el('play-profiles')
+  if (play) play.innerHTML = renderPlayProfiles()
   const bar = el('settings-profile-bar')
-  if (bar && !bar.hidden) bar.innerHTML = renderProfileControls()
+  if (bar) {
+    bar.innerHTML = renderProfileControls()
+    const caption = el('profile-caption')
+    if (caption) caption.textContent = profileLabel(state.config.activeProfile)
+  }
   views.updateChrome()
 }
 
@@ -61,11 +71,31 @@ function showProfileEditor(kind: 'create' | 'rename'): void {
 type ProfileAction = { kind: 'create' | 'import' | 'rename' | 'select'; name: string } | { kind: 'delete' }
 
 function profileError(error: unknown): string {
+  if (typeof error === 'string' && error.startsWith('profile-field:')) {
+    try {
+      const detail = JSON.parse(error.slice('profile-field:'.length))
+      if (Array.isArray(detail) && detail.length === 4 && detail.every(part => typeof part === 'string')) {
+        const [kind, field, value, expected] = detail
+        switch (kind) {
+          case 'invalid': return t('Invalid value {0} for {1}. Expected {2}.', value, field, expected)
+          case 'string': return t('Invalid value {0} for {1}. Use a JSON string.', value, field)
+          case 'object': return t('Invalid value {0} for {1}. Use a JSON object.', value, field)
+          case 'unknown': return t('Remove the unknown field {0} with value {1}.', field, value)
+          case 'duplicate': return t('Duplicate field {0} with value {1}. Keep only one entry.', field, value)
+          case 'missing': return t('Add the missing field {0}.', field)
+        }
+      }
+    } catch {
+      // A malformed native error must not interrupt selector recovery.
+    }
+    return t('Choose a valid profile JSON file up to 256 KiB.')
+  }
   switch (error) {
     case 'profile-name': return t('Use a profile name of 1 to 40 characters.')
     case 'profile-duplicate': return t('A profile with that name already exists.')
+    case 'profile-root': return t('The profile must be a JSON object.')
     case 'invalid-profile': return t('Choose a valid profile JSON file up to 256 KiB.')
-    case 'profile-data': return t('Set the data folder in Settings → Folders to save settings.ini.')
+    case 'profile-data': return t('Set the data folder in Settings → Launcher → Folders to save settings.ini.')
     case 'profile-busy': return t('Wait for the current task to finish before changing profiles.')
     case 'profile-rollback': return t('Could not restore settings.ini. Check your settings before playing.')
     default: return t('Could not save the profile.')
@@ -79,6 +109,13 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     for (const select of document.querySelectorAll<HTMLSelectElement>('[data-profile-select]')) {
       select.value = state.config.activeProfile
     }
+    return
+  }
+  // Match the native name check without stripping joiners from visible names.
+  if ((action.kind === 'create' || action.kind === 'rename') &&
+      !/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/u.test(action.name)) {
+    setNotice(profileError('profile-name'), true)
+    el('profile-name')?.focus()
     return
   }
   state.editingProfile = true
@@ -110,9 +147,10 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     state.settingsRequest++
     state.config = next
     state.values = titleSettings
+    state.runtimeAuto?.changed()
     state.settingsLoaded = true
     state.saveFlashText = ''
-    clearTrimUndo()
+    clearTrimUndo(true)
     setNotice()
     views.renderPane()
   } catch (error) {
@@ -123,6 +161,7 @@ async function editProfile(action: ProfileOperation): Promise<void> {
       select.value = state.config.activeProfile
     }
     state.editingProfile = false
+    state.runtimeAuto?.settled()
     views.updateChrome()
     const form = el('new-profile')
     if (form && !form.hidden) el('profile-name')?.focus({ preventScroll: true })
@@ -191,4 +230,4 @@ async function runProfileAction(name: string): Promise<void> {
   }
 }
 
-export { editProfile, profileEditBlocked, refreshProfileControls, renderProfileControls, renderProfileSelect, runProfileAction, showProfileEditor }
+export { profileLabel, editProfile, profileEditBlocked, refreshProfileControls, renderProfileControls, renderProfileSelect, runProfileAction, showProfileEditor }

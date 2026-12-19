@@ -43,10 +43,16 @@ def package(root, variant="a"):
 
 
 def settings(lazy=False):
-    return dict(width=1280, height=720, internalScale=100, preset="high", upscaler="native",
-                quality="quality", rr=False, fg=False, frameCap=0, sync=False, hdr=False,
-                overrides=[], weather="track", time="track", profile="full", adapter="RTX 4080",
+    return dict(width=1280, height=720, internalScale=50, preset="default", upscaler="dlss",
+                quality="performance", rr=False, fg=False, frameCap=60, sync=False, hdr=False,
+                overrides=[], weather="track", time="track", profile="series-x", adapter="RTX 4080",
                 driver="fixture", vramMB=16384, lazy=lazy)
+
+
+def profile():
+    lock = dict(name="1080q-60", settings=dict(settings(), width=1920, height=1080,
+                                            internalScale=67, quality="quality", frameCap=60, upscaler="dlss"))
+    return dict(lock, sha256=proof.digest(lock))
 
 
 def synthetic():
@@ -133,7 +139,7 @@ def schedule(root, p, hitches, house_stalls, extra_us):
 
 def logs(root, p, start, end):
     rows = [dict(event="effective", settings=p["settings"], payloadSha256=p["package"]["payloadSha256"],
-                 manifest="current", entries=2, manifest_skipped=1, profileHit=True, sourceFallbackTested=True),
+                 manifest="current", entries=2, manifest_skipped=1, profileHit=True, sourceFallbackTested=p["mode"] == "restart"),
             dict(event="startup"), dict(event="render phases")]
     for n, row in enumerate(rows):
         row.update(qpcNs=start - (3 - n) * 1000000000)
@@ -168,7 +174,7 @@ def rehash(root, doc=None):
 
 
 def run(root, n, role="A", mode="scored", track="vodka-rain-gate", hitches=0, lazy=False,
-        *, house_stalls=0, extra_us=0):
+        *, house_stalls=0, extra_us=0, preset="720cpu-60"):
     root.mkdir(parents=True)
     pkg = package(root.parent / ("pkg-b" if role == "B" else "pkg-a"), "b" if role == "B" else "a")
     now = dt.datetime(2025, 1, 1) + dt.timedelta(hours=n)
@@ -181,9 +187,14 @@ def run(root, n, role="A", mode="scored", track="vodka-rain-gate", hitches=0, la
              track={"name": track, "sha256": cmp.LOCK["tracks"][track]["sha256"]},
              toolset=dict(recorderSha256=proof.digest(cmp.LOCK["tools"]), runtimeSha256="d" * 64,
                           policySha256=proof.sha(cmp.POLICY)))
+    lock = dict(name=preset, settings=dict(p["settings"], weather="track"))
+    lock["sha256"] = proof.digest(lock)
+    if mode in ("scored", "visual") and track == "vodka-rain-gate":
+        p["settings"]["weather"] = "rain"
+        p["settingsSha256"] = proof.digest(p["settings"])
     raw = schedule(root, p, hitches, house_stalls, extra_us)
     proof.atomic(root / "run.json", raw)
-    status = dict(complete=True, recorderExit=0, probeExit=0 if mode == "visual" else None)
+    status = dict(complete=True, profileLock=lock, gameExit=0, recorderExit=0, probeExit=0 if mode == "visual" else None)
     proof.atomic(root / "launch.json", cmp.launch_record(p, raw, status))
     proof.atomic(root / "effective.json", p["settings"])
     logs(root, p, raw["capture_start_qpc_ns"], raw["capture_end_qpc_ns"])
@@ -207,9 +218,10 @@ def captures(root, p, raw):
     from PIL import Image
     folder = root / "visuals"
     folder.mkdir()
-    clip = root.parent / "test.mp4"
+    width, height = p["settings"]["width"], p["settings"]["height"]
+    clip = root.parent / f"test-{width}x{height}.mp4"
     if not clip.exists():
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=10",
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s={width}x{height}:r=10",
                         "-t", "5", "-c:v", "libx264", "-preset", "ultrafast", str(clip)], check=True)
     m = dict(complete=True, errors=[], captures=[], clips=[], runId=p["runId"], pid=p["pid"],
              schedule=p["passes"], passes=[x["index"] for x in p["passes"]],
@@ -220,16 +232,16 @@ def captures(root, p, raw):
             for off in offsets:
                 name = f"p{index:02d}_" + ("clip_" if video else "") + f"t{off:03d}s." + ("mp4" if video else "png")
                 path = folder / name
-                meta = {"pass": index, "file": name, "width": 1280, "height": 720,
+                meta = {"pass": index, "file": name, "width": width, "height": height,
                         "offset_s": off, "flight_qpc_ns": start, "actual_elapsed_s": off}
                 if video:
                     shutil.copyfile(clip, path)
                     meta.update(expected_frames=50, frames=50, fps=10, seconds=5, encoder="libx264",
-                                source_size=[1280, 720], frame_times_s=[off + n / 10 for n in range(50)],
+                                source_size=[width, height], frame_times_s=[off + n / 10 for n in range(50)],
                                 frame_qpc_ns=[start + off * 10**9 + n * 10**8 for n in range(50)])
                     m["clips"].append(meta)
                 else:
-                    image = Image.new("RGB", (1280, 720), "gray")
+                    image = Image.new("RGB", (width, height), "gray")
                     image.paste("red", (0, 0, off, 50))
                     image.save(path)
                     meta.update(qpc_ns=start + off * 10**9)

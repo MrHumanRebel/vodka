@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { classify, collect, report } from '../../.github/scripts/pr-queue.mjs'
+import { classify, collect, report } from '../pr-queue.mjs'
 
 const repo = 'example/project'
 const suite = (conclusion, databaseId = 5, workflow = 1, event = 'pull_request') => ({
@@ -245,4 +245,39 @@ test('collect pages files, labels, issues and suites, repins moved heads and bou
     queries = 1
     return request(payload)
   }, { rest, clock }), /Revision moved/)
+})
+
+test('missing peer paths, hashes or linked issues prevent negative conclusions only', () => {
+  for (const gap of ['paths', 'blobs', 'issues']) {
+    const a = fixture(1, 'RTX')
+    const b = fixture(2, 'peer')
+    b.files = complete([{ path: 'other.rs', sha: other }])
+    b.closingIssuesReferences = complete([])
+    assert.equal(inventory([a, b]).rows[0].overlap, 'checked')
+    if (gap === 'paths') delete b.files
+    if (gap === 'blobs') delete b.files.nodes[0].sha
+    if (gap === 'issues') delete b.closingIssuesReferences
+    const snap = inventory([a, b])
+    const row = snap.rows.find(r => r.number === 1)
+    assert.deepEqual([row.state, row.scope, row.overlap, row.incompletePeers, row.possibleOverlap],
+      ['observedSuccess', 'rtx', 'unknown', [2], []])
+    assert.match(report(snap), /#1 .*overlap unknown with 1 incomplete peer.*#2/)
+  }
+})
+
+test('partial coverage reports the number of rows beyond the Markdown limit', () => {
+  const peers = Array.from({ length: 103 }, (_, i) => fixture(i + 1, 'other'))
+  peers[0].changedFiles++
+  const summary = report(inventory(peers)).split('### Partial overlap coverage')[1]
+  assert.equal(summary.match(/^- #/gm).length, 100)
+  assert.match(summary, /3 additional peer coverage row/)
+})
+
+test('known positives survive a partial peer and Markdown counts omitted matches', () => {
+  const peers = Array.from({ length: 10 }, (_, i) => fixture(i + 1, 'other'))
+  peers[1].changedFiles++
+  const snap = inventory(peers)
+  assert.equal(snap.rows[0].possibleOverlap.length, 9)
+  assert.deepEqual(snap.rows[0].incompletePeers, [2])
+  assert.match(report(snap), /#1 .*1 additional match/)
 })

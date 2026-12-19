@@ -216,10 +216,21 @@
       "required": ["baseline", "candidate", "policySha256", "reviewRef", "legs", "headlineDeltas"],
       "additionalProperties": false
     },
+    "profileLock": {
+      "type": "object",
+      "properties": {
+        "name": {"enum": ["local", "1080q-60", "1080q-30", "720cpu-60", "4k-default-30"]},
+        "settings": {"$ref": "#/$defs/settings"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["name", "settings", "sha256"],
+      "additionalProperties": false
+    },
     "releaseInput": {
       "type": "object",
       "properties": {
         "package": {"$ref": "#/$defs/package"},
+        "profileLock": {"$ref": "#/$defs/profileLock"},
         "build": {"$ref": "#/$defs/reference"},
         "zip": {"$ref": "#/$defs/reference"},
         "setup": {"$ref": "#/$defs/reference"},
@@ -239,7 +250,7 @@
         "prologue": {"$ref": "#/$defs/reference"},
         "reviews": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 1}
       },
-      "required": ["package", "build", "zip", "setup", "checksums", "prepare", "restarts", "comparisons", "prologue", "reviews"],
+      "required": ["package", "profileLock", "build", "zip", "setup", "checksums", "prepare", "restarts", "comparisons", "prologue", "reviews"],
       "additionalProperties": false
     },
     "release": {
@@ -273,6 +284,7 @@
           "type": "object",
           "properties": {
             "operation": {"enum": ["stage"]},
+            "profileLock": {"oneOf": [{"$ref": "#/$defs/profileLock"}, {"type": "null"}]},
             "transactionId": {"$ref": "#/$defs/uuid"},
             "package": {"oneOf": [{"$ref": "#/$defs/package"}, {"type": "null"}]},
             "configSha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
@@ -298,6 +310,7 @@
           },
           "required": [
             "operation",
+            "profileLock",
             "transactionId",
             "package",
             "configSha256",

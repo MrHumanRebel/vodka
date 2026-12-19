@@ -24,7 +24,7 @@ Build larp with the release DXC first or point VODKA_SHADER_REPLACE_DIR at the e
 | [Striped reflections with Ultra GI](../../crates/larp-shader/src/emit/by_hash/reflection_tests.rs) (#902) | Check which shader programs receive replacement rules and how local data share (LDS) sizes affect cache keys. |
 | [Cache folders with missing components](../../crates/larp-core/src/policy.rs) | Follow `..` across missing directories and distinguish destinations inside and outside a marked source tree. |
 | [Driving prompt and handbrake conflict](../../crates/larp-hle/src/modules/gameinput/mnk.rs) (#920) | Check both the displayed key mapping and the buttons emitted for each default chord. |
-| [Crash reported after a live reflection change](../../crates/larp-hle/src/settings/menu.rs) (#931) | Verify that F10 saves Reflection Quality for the next start and leaves the current value alone. |
+| [Crash reported after a live reflection change](../../crates/larp-hle/src/settings/menu.rs) (#931) | Verify that **F10 → Advanced → Water and reflections** saves **Reflections** for the next start and leaves the current value alone. |
 
 When running a printed command, confirm that **one test ran and passed**. A stale exact filter can exit successfully with zero tests. For graphics, check [shader preparation and warm reuse](shader-cache.md) and [matched frames and motion](performance.md#visual-regression-checks) on the affected hardware. For controls and settings, repeat the real interaction in the game.
 

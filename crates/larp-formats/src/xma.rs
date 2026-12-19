@@ -439,29 +439,32 @@ impl<'a> Bits<'a> {
     }
 }
 
-/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
+/// First-level VLC lookup width in bits (2048 entries x 2 bytes = 4 KiB/table).
 const VLC_PRIMARY_BITS: usize = 11;
-const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
-const VLC_SYM_BIAS: i32 = 128;
+const VLC_SUBTABLE_FLAG: u16 = 0x8000;
+const VLC_SYM_BIAS: i32 = 60;
 
 /// A two-level O(1) prefix code table built like FFmpeg's `ff_vlc_init_from_lengths`:
 /// codes are handed out in table order, each the next free one of its length.
-struct Vlc {
-    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
-    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
-    primary: [u32; 1 << VLC_PRIMARY_BITS],
+struct Vlc<const VEC4: bool = false> {
+    // A leaf holds five length bits and ten biased symbol bits. For vec4
+    // the symbol is an index since the packed vector can exceed ten bits.
+    // A set high bit selects metadata for a longer prefix instead.
+    primary: [u16; 1 << VLC_PRIMARY_BITS],
+    sub_meta: Vec<(u32, u8)>,
     sub: Vec<u32>,
 }
 
-impl Vlc {
-    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
+impl<const VEC4: bool> Vlc<VEC4> {
+    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Self {
         let mut code = 0u64;
         let mut codes = Vec::new();
         for (symbol, len) in entries {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut primary = [0u16; 1 << VLC_PRIMARY_BITS];
+        let mut sub_meta = Vec::new();
         let mut sub = Vec::new();
         let pack_leaf = |sym: i32, len: u8| -> u32 {
             debug_assert!(len > 0 && len < 64);
@@ -484,7 +487,11 @@ impl Vlc {
                 1u64 << 32
             };
             if next_start >= hi {
-                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                let (_, len, symbol) = codes[idx];
+                let biased = symbol + VLC_SYM_BIAS;
+                assert!((1..=VLC_PRIMARY_BITS).contains(&usize::from(len)));
+                assert!((0..1024).contains(&biased));
+                *slot = (u16::from(len) << 10) | biased as u16;
                 continue;
             }
             let mut j = idx;
@@ -513,24 +520,55 @@ impl Vlc {
                 sub[base + a..base + b].fill(entry);
                 k += 1;
             }
-            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+            assert!(sub_meta.len() < usize::from(VLC_SUBTABLE_FLAG));
+            *slot = VLC_SUBTABLE_FLAG | sub_meta.len() as u16;
+            sub_meta.push((u32::try_from(base).unwrap(), sub_bits as u8));
         }
-        Vlc { primary, sub }
+        Self { primary, sub_meta, sub }
+    }
+
+    #[cold]
+    fn read_sub(&self, v: u32, index: usize) -> (u32, i32) {
+        let (base, width) = self.sub_meta[index];
+        let suffix = (v << VLC_PRIMARY_BITS) >> (32 - width);
+        let e = self.sub[base as usize + suffix as usize];
+        (e >> 24, (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS)
+    }
+
+    #[inline(always)]
+    fn lookup(&self, v: u32) -> (u32, i32) {
+        // The top eleven bits always index the 2048-entry primary.
+        let e = self.primary[(v >> (32 - VLC_PRIMARY_BITS)) as usize];
+        if e & VLC_SUBTABLE_FLAG == 0 {
+            (u32::from(e >> 10), i32::from(e & 1023) - VLC_SYM_BIAS)
+        } else {
+            self.read_sub(v, usize::from(e & !VLC_SUBTABLE_FLAG))
+        }
     }
 
     #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
-        let v = bits.peek32();
-        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
-        let mut e = self.primary[p];
-        if e & VLC_SUBTABLE_FLAG != 0 {
-            let sub_bits = (e >> 24) & 0x7f;
-            let base = (e & 0x00ff_ffff) as usize;
-            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
-            e = self.sub[base + idx];
+        let (len, sym) = self.lookup(bits.peek32());
+        bits.consume(len);
+        if VEC4 {
+            i32::from(VEC4_SYMS[sym as usize]) - 1
+        } else {
+            sym
         }
-        bits.consume(e >> 24);
-        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
+    }
+}
+
+impl Vlc {
+    // Both run-level alphabets leave room in peek32 for the following
+    // sign. Consume both together so the next lookup only depends on one
+    // reservoir shift. Escape and end-of-block have no inline sign.
+    #[inline(always)]
+    fn read_run(&self, bits: &mut Bits) -> (usize, bool) {
+        let word = bits.peek32();
+        let (len, code) = self.lookup(word);
+        debug_assert!(len < 32);
+        bits.consume(len + u32::from(code > 1));
+        (code as usize, (word << len) >> 31 == 0)
     }
 }
 
@@ -548,7 +586,7 @@ struct Codes {
     scale: Vlc,
     scale_rl: Vlc,
     coef: [Vlc; 2],
-    vec4: Vlc,
+    vec4: Vlc<true>,
     vec2: Vlc,
     vec1: Vlc,
 }
@@ -566,7 +604,7 @@ fn codes() -> &'static Codes {
                 Vlc::new(COEF0_SYMS.iter().zip(COEF0_LENS).map(|(&s, l)| (s as i32, l))),
                 pairs(&COEF1, 0),
             ],
-            vec4: Vlc::new(VEC4_SYMS.iter().zip(VEC4_LENS).map(|(&s, l)| (s as i32 - 1, l))),
+            vec4: Vlc::new(VEC4_LENS.into_iter().enumerate().map(|(i, l)| (i as i32, l))),
             vec2: pairs(&VEC2, -1),
             vec1: pairs(&VEC1, 0),
         }
@@ -1488,11 +1526,10 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let (code, negative) = codes.coef[table].read_run(b);
                 if code > 1 {
-                    offset += run[code as usize] as usize;
-                    let negative = !b.bit();
-                    let v = level[code as usize];
+                    offset += run[code] as usize;
+                    let v = level[code];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
                     break;
@@ -2400,25 +2437,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn run_lookup_consumes_only_normal_signs_including_at_eof() {
+        for (table, entries) in [
+            COEF0_SYMS.into_iter().zip(COEF0_LENS).collect::<Vec<_>>(),
+            COEF1.to_vec(),
+        ].into_iter().enumerate() {
+            let mut prefix = 0u32;
+            for (symbol, len) in entries {
+                assert!(len < 32);
+                for sign in [0, 1] {
+                    for offset in [0, 3, 7, 29, 31] {
+                        let (bytes, end) = pack_bits(&[
+                            (0, offset), (prefix >> (32 - len), u32::from(len)), (sign, 1),
+                        ]);
+                        for data in [bytes.as_slice(), &bytes[..bytes.len() - 1]] {
+                            let mut slow = Bits::new(data, end - 1);
+                            let mut fast = Bits::new(data, end - 1);
+                            slow.skip(offset as usize);
+                            fast.skip(offset as usize);
+                            let code = codes().coef[table].read(&mut slow);
+                            let (actual, negative) = codes().coef[table].read_run(&mut fast);
+                            assert_eq!(actual, code as usize);
+                            if data.len() == bytes.len() {
+                                assert_eq!(actual, usize::from(symbol));
+                            }
+                            if code > 1 {
+                                assert_eq!(negative, !slow.bit());
+                            }
+                            assert_eq!(fast.consumed(), slow.consumed());
+                            assert_eq!(fast.overread(), slow.overread());
+                            assert_eq!(fast.peek32(), slow.peek32());
+                        }
+                    }
+                }
+                prefix = prefix.wrapping_add(1 << (32 - len));
+            }
+        }
+    }
+
     /// Every table is a complete prefix code, and reading a code gives its
     /// symbol and takes its length: the codes are handed out in table order,
     /// each the next free one of its length.
     #[test]
     fn code_tables_are_complete_and_read_back() {
-        fn check(name: &str, vlc: &Vlc, entries: &[(i32, u8)]) {
+        fn check<const VEC4: bool>(name: &str, vlc: &Vlc<VEC4>, entries: &[(i32, u8)]) {
+            assert_eq!(std::mem::size_of_val(&vlc.primary), 4096);
+            for &(base, width) in &vlc.sub_meta {
+                assert!((1..=32 - VLC_PRIMARY_BITS).contains(&usize::from(width)));
+                assert!(base as usize + (1 << width) <= vlc.sub.len());
+            }
+            let suffix_bits = entries.iter().map(|e| e.1).max().unwrap().max(VLC_PRIMARY_BITS as u8);
             let mut code = 0u64;
             for &(symbol, len) in entries {
                 assert!((1..=32).contains(&len), "{name}");
-                // The code, then ones: a longer code must not be taken for it.
-                let word = code as u32 | (u32::MAX >> 1 >> (len - 1));
-                let bytes = word.to_be_bytes();
-                let mut b = Bits::new(&bytes, 32);
-                assert_eq!(vlc.read(&mut b), symbol, "{name}: code {code:#x}/{len}");
-                assert_eq!(
-                    b.consumed(),
-                    usize::from(len),
-                    "{name}: code {code:#x}/{len}"
-                );
+                // Exercise every replicated primary and subtable slot,
+                // including both extremes of the unused suffix.
+                for suffix in 0..(1u32 << (suffix_bits - len)) {
+                    let word = code as u32 | (suffix << (32 - suffix_bits));
+                    for word in [word, word | (u32::MAX >> suffix_bits)] {
+                        let bytes = word.to_be_bytes();
+                        let mut b = Bits::new(&bytes, 32);
+                        assert_eq!(vlc.read(&mut b), symbol, "{name}: code {word:#x}/{len}");
+                        assert_eq!(b.consumed(), usize::from(len), "{name}: code {word:#x}/{len}");
+                    }
+                }
                 code += 1 << (32 - len);
             }
             assert_eq!(code, 1 << 32, "{name}");

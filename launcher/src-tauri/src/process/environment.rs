@@ -2,6 +2,11 @@ use super::*;
 
 pub(super) const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
 
+/// The ray tracing mode every launch passes as `LARP_RT`, whatever the stored
+/// `launch.rt` says (the config loader normalizes it to this too). PC Setup
+/// reads it to describe the mode the game actually runs with.
+pub(crate) const LAUNCH_RT: &str = "hardware";
+
 // A manual uninstall can leave the backup and INI beside the restored
 // loader. Only read contents when the two nonempty files are the same size.
 pub(super) fn different_loaders(game_dir: &Path) -> std::io::Result<bool> {
@@ -78,6 +83,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
+    "LARP_DLSS_INT8_FG",
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
@@ -126,7 +132,29 @@ pub(super) fn prepare_command_for_adapter(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
 ) -> Result<Command> {
-    build(&LaunchContext, config, root, kind, warp, true)
+    prepare_command_for_gpu(config, root, kind, warp, || Some("ampere".into()))
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn prepare_command_for_gpu(
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    warp: Option<&std::ffi::OsStr>,
+    nvidia_arch: fn() -> Option<String>,
+) -> Result<Command> {
+    build_for_adapter(
+        &LaunchContext,
+        config,
+        root,
+        kind,
+        true,
+        LaunchAdapter {
+            warp,
+            display: None,
+            nvidia_arch,
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -142,6 +170,7 @@ pub(crate) fn dry_check(mut config: Config) -> Result<String> {
         Kind::Play,
         ctx.inherited("LARP_WARP"),
         false,
+        None,
     )?;
     ctx.preflight(&child, true)
 }
@@ -153,7 +182,44 @@ pub(super) fn build(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
     write: bool,
+    display: Option<(u32, u32)>,
 ) -> Result<Command> {
+    build_for_adapter(
+        ctx,
+        config,
+        root,
+        kind,
+        write,
+        LaunchAdapter {
+            warp,
+            display,
+            nvidia_arch: || {
+                let hw = crate::hardware::detect();
+                (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
+            },
+        },
+    )
+}
+
+struct LaunchAdapter<'a> {
+    warp: Option<&'a std::ffi::OsStr>,
+    display: Option<(u32, u32)>,
+    nvidia_arch: fn() -> Option<String>,
+}
+
+fn build_for_adapter(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    write: bool,
+    adapter: LaunchAdapter<'_>,
+) -> Result<Command> {
+    let LaunchAdapter {
+        warp,
+        display,
+        nvidia_arch,
+    } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
@@ -189,7 +255,7 @@ pub(super) fn build(
     let Some(dir) = shader_replace else {
         #[cfg(target_os = "linux")]
         anyhow::bail!(
-            "Missing shader-replace folder. Extract the complete Linux archive or fix Shader Replacements in Settings."
+            "Missing shader-replace folder. Extract the complete Linux archive or fix Settings → Advanced → Overrides → Shader replacements folder."
         );
         #[cfg(windows)]
         anyhow::bail!(
@@ -218,10 +284,10 @@ pub(super) fn build(
             && paths
                 .bindings
                 .try_exists()
-                .context("Checking the key bindings file (Settings -> Keybinds)")?;
+                .context("Checking the key bindings file (Settings → Launcher → Folders → Key bindings file)")?;
         if saved_bindings {
             config::validate_path("bindings", &paths.bindings)
-                .context("Key bindings file (Settings -> Keybinds)")?;
+                .context("Key bindings file (Settings → Launcher → Folders → Key bindings file)")?;
         }
         let data = config::data_dir(&paths.data_dir)?;
         child.env("LARP_DATA_DIR", data);
@@ -297,55 +363,56 @@ pub(super) fn build(
             ctx.inherited("LARP_XESS_PATH")
                 .unwrap_or(xess_dir.as_os_str()),
         );
-    if let Some(ref dir) = streamline_dir {
-        child.env(
-            "LARP_STREAMLINE_DIR",
-            ctx.inherited("LARP_STREAMLINE_DIR")
-                .unwrap_or(dir.as_os_str()),
-        );
+    let streamline_dir = ctx
+        .inherited("LARP_STREAMLINE_DIR")
+        .or_else(|| streamline_dir.as_deref().map(Path::as_os_str));
+    if let Some(dir) = streamline_dir {
+        child.env("LARP_STREAMLINE_DIR", dir);
     }
     let saved_settings = if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()
     } else {
         Values::new()
     };
-    let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess")
+    let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
+    if kind == Kind::Play
+        && let Some(rate) = choice.xess
     {
-        match ctx
-            .inherited("LARP_FRAME_GENERATION")
-            .and_then(|s| s.to_str())
-            .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
-        {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
+        child.env("LARP_XESS_FG", rate.to_string());
+    }
+    let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
+    let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
+        Ok(path) => path,
+        // A stale optional DLL path must not block offline preparation, or
+        // Play when DLSS frame generation is only kept ready for F10.
+        Err(error) if kind == Kind::Play && choice.starts_dlss() => return Err(error),
+        Err(_) => None,
     };
-    if let Some(mult) = xess_fg_mult {
-        if kind == Kind::Play {
-            child.env("LARP_XESS_FG", mult);
+    if let Some(ref path) = mfg {
+        child.env("LARP_MFG_UNLOCKER", path);
+        if write && kind == Kind::Play {
+            mark_mfg_menu_seen(root);
         }
+    } else if runtime == DlssFg::Int8 {
+        child.env("LARP_DLSS_INT8_FG", "1");
+    }
+    // With Auto and Ultrawide the game fills the display at its own size and
+    // applies uw-options.ini. A requested size would replace both.
+    let output = if launch.resolution != DEFAULT {
+        Some(launch.resolution.as_str())
+    } else if crate::hardware::ultrawide_display(launch.ultrawide, display).is_some() {
+        None
     } else {
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
-            Ok(Some(mfg)) => {
-                child.env("LARP_MFG_UNLOCKER", mfg);
-                if write && kind == Kind::Play {
-                    mark_mfg_menu_seen(root);
-                }
-            }
-            // A stale optional DLL path must not block offline preparation.
-            Err(error) if kind == Kind::Play => return Err(error),
-            _ => {}
-        }
-    }
-    if launch.resolution != DEFAULT {
+        let size = crate::hardware::default_resolution(&launch.console, display);
+        (size != crate::hardware::default_resolution(&launch.console, None)).then_some(size)
+    };
+    if let Some(output) = output {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
-        child.env(resolution.env.unwrap(), &launch.resolution);
+        child.env(resolution.env.unwrap(), output);
     }
-    if launch.dlss_int8 != "off" {
+    // The INT8 proxy and Unlocker both hook NGX. Never load them together,
+    // including when the user selected INT8 upscaling with Ada 3x/4x.
+    if launch.dlss_int8 != "off" && mfg.is_none() {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
@@ -353,7 +420,7 @@ pub(super) fn build(
             .env("LARP_DLSS_INT8_DIR", dir);
     }
     child
-        .env("LARP_RT", "hardware")
+        .env("LARP_RT", LAUNCH_RT)
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.

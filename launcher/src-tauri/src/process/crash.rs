@@ -70,13 +70,13 @@ struct Rule(
 );
 use Confidence::{Likely, Unknown};
 
-const LOGS: &str = "Open Logs and check the last error before the game closed.";
+const LOGS: &str = "Use System → Logs → Open Logs Folder to check the last error before the game closed.";
 const VERIFY: &str =
     "Check the selected game folder and verify the files against your original copy.";
 const UPDATE: &str = "Check for a VODKA update and try again.";
 const REPORT: &str = "If it happens again, copy diagnostics and include them in a bug report.";
 const PROFILE: &str = "Try one session with the Series S profile.";
-const FRAME_GEN: &str = "Try playing with Frame Generation and Built-in MFG-Unlocker off.";
+const FRAME_GEN: &str = "Try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation.";
 const SYSTEM: &str = "Review the PC checks in System.";
 const ACCESS: u32 = 0xc000_0005;
 
@@ -88,7 +88,7 @@ const RULES: &[Rule] = &[
     Rule("gpu", |e| matches!(e.code, 0x887a_0005..=0x887a_0007) || e.header.starts_with("host gpu failure:"), Likely, "The graphics device stopped responding or became unavailable.", &[SYSTEM, PROFILE]),
     Rule("commit-limit", |e| e.header.starts_with("windows commit limit reached"), Likely, "Virtual memory ran out.", &["Close memory-intensive apps.", if crate::platform::WRAPPED { "Check available RAM and swap in System." } else { "Check that Windows manages the paging file and has free disk space." }]),
     Rule("llvm-memory", |e| e.header.starts_with("llvm error: out of memory"), Likely, "The compiler ran out of memory.", &["Close memory-intensive apps.", SYSTEM]),
-    Rule("agility", |e| e.startup == Some(StartupError::Agility), Likely, "Direct3D reported an invalid SDK configuration.", &[if crate::platform::WRAPPED { "Check the runner and vkd3d-proton in System." } else { "Check the Agility SDK under Components in System." }]),
+    Rule("agility", |e| e.startup == Some(StartupError::Agility), Likely, "Direct3D reported an invalid SDK configuration.", &[if crate::platform::WRAPPED { "Check the runner and vkd3d-proton in System." } else { "Check the Agility SDK in System → Runtimes." }]),
     Rule("d3d12", |e| matches!(e.startup, Some(StartupError::D3d12(_) | StartupError::EnhancedBarriers)), Likely, "Direct3D 12 could not start with the required features.", &[SYSTEM, LOGS]),
     Rule("game-build", |e| e.startup == Some(StartupError::GameBuild), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
     Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "VODKA could not read the executable image.", &[SYSTEM, VERIFY]),

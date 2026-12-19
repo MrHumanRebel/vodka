@@ -117,6 +117,7 @@ impl Diagnostics {
     pub(super) fn observe(&mut self, kind: Kind, line: &Line, lower: &str) {
         if kind == Kind::Shaders {
             self.preparation.observe(line);
+            self.preparation.console_rejected |= rejected_console(lower);
         }
         // Faults and terminal errors only come from stderr. A delayed stdout
         // line must never replace them or hide a matching crash-file record.

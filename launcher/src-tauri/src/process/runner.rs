@@ -1,5 +1,21 @@
 use super::*;
 
+const MAX_LAUNCHER_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
+    fs::create_dir_all(logs)?;
+    let path = logs.join("launcher.log");
+    if path
+        .metadata()
+        .is_ok_and(|meta| meta.len() > MAX_LAUNCHER_LOG_BYTES)
+    {
+        // Rename replaces the previous backup. If a reader blocks rotation,
+        // keep appending to the existing log without losing either file.
+        let _ = fs::rename(&path, logs.join("launcher.log.1"));
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
 /// Warns in Logs before Play / Prepare Shaders when foreign
 /// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
 /// VODKA's `shader-replace/` folder.
@@ -17,7 +33,7 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
         ""
     };
     output.note(format!(
-        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open System → Remove foreign shaders to clean it.",
+        "Warning: found {} foreign file(s) in shader-replace{marker}. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.",
         audit.foreign_files.len(),
     ));
 }
@@ -111,6 +127,7 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        quick_play: bool,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
         config.validate()?;
@@ -130,12 +147,7 @@ impl Runner {
             let changes = ctx.settings_changes(&config, changes);
             settings::save(&config.paths.data_dir, &changes)?;
         }
-        let logs = base.join("logs");
-        fs::create_dir_all(&logs)?;
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("launcher.log"))?;
+        let log = open_launcher_log(&base.join("logs"))?;
         let mut output = Output {
             installation,
             app,
@@ -151,6 +163,11 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if quick_play
+                && let Some(warning) = crate::quick_play::pairing_warning(&config.paths.larp_exe)
+            {
+                output.note(warning);
+            }
             for line in crate::diagnostics::startup_gpu_lines(&hardware) {
                 output.note(line);
             }
@@ -327,17 +344,21 @@ impl Runner {
         report: &RunReport,
         mode: &str,
     ) -> Result<bool> {
-        let fallback = kind == Kind::Shaders
-            && !report.exit.success()
-            && report.unknown_prepare
-            && !self.active.lock().unwrap().cancelled;
-        if fallback {
+        if kind != Kind::Shaders || report.exit.success() || self.active.lock().unwrap().cancelled {
+            return Ok(false);
+        }
+        if report.diagnostics.preparation.console_rejected {
+            anyhow::bail!(
+                "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → VODKA core."
+            );
+        }
+        if report.unknown_prepare {
             ensure!(
                 mode != "balanced",
                 "Balanced requires a newer VODKA core. Update or choose Fast or Full."
             );
         }
-        Ok(fallback)
+        Ok(report.unknown_prepare)
     }
 
     fn execute(
@@ -476,6 +497,62 @@ impl Runner {
             diagnostics,
         })
     }
+}
+
+#[test]
+fn oversized_launcher_log_replaces_the_previous_backup_before_append() {
+    let temp = tempfile::tempdir().unwrap();
+    let logs = temp.path().join("logs");
+    fs::create_dir(&logs).unwrap();
+    File::create(logs.join("launcher.log"))
+        .unwrap()
+        .set_len(MAX_LAUNCHER_LOG_BYTES + 1)
+        .unwrap();
+    let backup = logs.join("launcher.log.1");
+    fs::write(&backup, b"previous backup").unwrap();
+    open_launcher_log(&logs)
+        .unwrap()
+        .write_all(b"new session")
+        .unwrap();
+    assert_eq!(
+        fs::metadata(backup).unwrap().len(),
+        MAX_LAUNCHER_LOG_BYTES + 1
+    );
+    assert_eq!(fs::read(logs.join("launcher.log")).unwrap(), b"new session");
+}
+
+#[test]
+fn launcher_log_at_or_below_the_limit_is_preserved() {
+    let temp = tempfile::tempdir().unwrap();
+    let logs = temp.path();
+    for size in [1, MAX_LAUNCHER_LOG_BYTES] {
+        File::create(logs.join("launcher.log"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        open_launcher_log(logs).unwrap().write_all(b"!").unwrap();
+        assert_eq!(
+            fs::metadata(logs.join("launcher.log")).unwrap().len(),
+            size + 1
+        );
+        assert!(!logs.join("launcher.log.1").exists());
+    }
+}
+
+#[test]
+fn failed_rotation_still_appends_to_the_launcher_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let logs = temp.path();
+    File::create(logs.join("launcher.log"))
+        .unwrap()
+        .set_len(MAX_LAUNCHER_LOG_BYTES + 1)
+        .unwrap();
+    fs::create_dir(logs.join("launcher.log.1")).unwrap();
+    open_launcher_log(logs).unwrap().write_all(b"!").unwrap();
+    assert_eq!(
+        fs::metadata(logs.join("launcher.log")).unwrap().len(),
+        MAX_LAUNCHER_LOG_BYTES + 2
+    );
 }
 
 #[test]

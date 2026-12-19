@@ -16,6 +16,8 @@ larp-formats.workspace = true
 larp-game.workspace = true
 larp-deflate.workspace = true
 larp-opus.workspace = true
+# Not in the workspace's Cargo.toml: that file is part of the shader cache's identity.
+larp-overlay = { path = "../larp-overlay" }
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true

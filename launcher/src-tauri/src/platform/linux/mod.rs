@@ -6,6 +6,7 @@ mod desktop;
 pub(crate) use desktop::check_desktop;
 pub(crate) use desktop::{open, startup_error};
 pub(crate) mod checks;
+mod bus;
 mod hardware;
 mod launch;
 pub(crate) use launch::RunningChild;
@@ -13,6 +14,10 @@ mod legacy_config;
 mod paths;
 mod runner;
 pub(crate) use hardware::detect;
+
+pub(crate) fn primary_display() -> Option<(u32, u32)> {
+    None
+}
 pub(crate) use legacy_config::{accept, candidate, prior, ready};
 pub(crate) use paths::*;
 pub(crate) use runner::*;
@@ -24,6 +29,17 @@ pub(crate) fn run_nvprofile_elevated(_: &Path, _: &Path) -> bool {
     false
 }
 pub(crate) fn ensure_nvprofile(_: &Path, _: &Path, _: &mut crate::process::Output) {}
+pub(crate) fn setup_preview(_: &str, _: bool, _: &crate::config::Config) -> anyhow::Result<serde_json::Value> {
+    anyhow::bail!("Reviewed PC changes are available on Windows only")
+}
+pub(crate) fn setup_apply(
+    _: &str,
+    _: bool,
+    _: &str,
+    _: &crate::config::Config,
+) -> anyhow::Result<crate::pcsetup::pagefile::Outcome> {
+    anyhow::bail!("Reviewed PC changes are available on Windows only")
+}
 
 use crate::config::Config;
 pub(crate) fn host_facts(

@@ -7,11 +7,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 fn due(evaluated: u64, debug: bool) -> bool {
-    if debug {
-        evaluated.is_multiple_of(300)
-    } else {
-        evaluated % 600 == 599
-    }
+    debug && evaluated.is_multiple_of(300)
 }
 
 fn completed(pending: &mut Option<(u64, u64)>, finished: u64) -> Option<u64> {
@@ -40,7 +36,7 @@ pub(super) struct Timer {
 
 impl Timer {
     pub(super) fn new(host: &Host) -> Option<Self> {
-        if !tracing::enabled!(tracing::Level::DEBUG) && !tracing::enabled!(tracing::Level::INFO) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
             return None;
         }
         let hz = host.graphics_timestamp_frequency()?;
@@ -102,21 +98,12 @@ impl Timer {
             ticks
         };
         if let Some((gpu_eval_us, gpu_pass_us)) = durations(ticks, self.hz) {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                tracing::debug!(
-                    serial,
-                    gpu_eval_us,
-                    gpu_pass_us,
-                    "DLSS neural rendering: GPU timing"
-                );
-            } else {
-                tracing::info!(
-                    serial,
-                    gpu_eval_us,
-                    gpu_pass_us,
-                    "DLSS neural rendering: GPU timing"
-                );
-            }
+            tracing::debug!(
+                serial,
+                gpu_eval_us,
+                gpu_pass_us,
+                "DLSS neural rendering: GPU timing"
+            );
         }
     }
 }
@@ -131,10 +118,7 @@ mod tests {
             (0..1200).filter(|i| due(*i, true)).collect::<Vec<_>>(),
             [0, 300, 600, 900]
         );
-        assert_eq!(
-            (0..1200).filter(|i| due(*i, false)).collect::<Vec<_>>(),
-            [599, 1199]
-        );
+        assert!(!(0..1200).any(|i| due(i, false)));
         let mut pending = Some((5, 17));
         assert_eq!(completed(&mut pending, 4), None);
         assert_eq!(completed(&mut pending, u64::MAX), None);

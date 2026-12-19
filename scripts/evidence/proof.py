@@ -241,6 +241,71 @@ def envelope(kind, payload, artifacts, tool=__file__, revision=None):
                 producer=dict(revision=revision, toolSha256=sha(tool)), artifacts=artifacts, payload=payload)
 
 
+# Scale is the requested percentage, before backend-specific tile rounding.
+PRESETS = {"1080q-60": (1920, 1080, 67, 60), "1080q-30": (1920, 1080, 67, 30),
+           "720cpu-60": (1280, 720, 50, 60), "4k-default-30": (3840, 2160, 50, 30)}
+
+
+def profile_settings(lock, scenario=None, *, local=False):
+    schema(lock, "profileLock")
+    s = lock["settings"]
+    require(lock["sha256"] == digest(dict(name=lock["name"], settings=s)), "changed profile lock")
+    if lock["name"] == "local":
+        require(local and scenario is None, "local profile cannot qualify a release")
+        return s
+    require(tuple(s[k] for k in ("width", "height", "internalScale", "frameCap")) == PRESETS[lock["name"]]
+            and s["upscaler"] in ("dlss", "fsr") and s["weather"] == "track"
+            and not s["lazy"] and (s["internalScale"] != 67 or s["quality"] == "quality"),
+            "wrong preset settings")
+    if scenario in ("on", "off", "rain"):
+        return dict(s, weather=scenario)
+    if scenario == "lazy":
+        return dict(s, lazy=True)
+    require(scenario is None, "unknown profile exception")
+    return s
+
+
+def check_profile(lock, settings, scenario=None):
+    schema(settings, "settings")
+    require(settings == profile_settings(lock, scenario), "effective settings differ from locked profile")
+
+
+def profile_env(lock):
+    s = profile_settings(lock)
+    # The wire percentage is rounded. The runtime parses the raw f64 ratio.
+    scale = 2 / 3 if s["internalScale"] == 67 else s["internalScale"] / 100
+    return dict(LARP_RESOLUTION=f"{s['width']}x{s['height']}", LARP_FRAME_RATE=str(s["frameCap"]),
+                LARP_UPSCALER=s["upscaler"], LARP_UPSCALER_SCALE=repr(scale),
+                LARP_LAZY_PIPELINES="0", LARP_EVIDENCE_TELEMETRY="1")
+
+
+def check_release_profiles(root, p):
+    lock = p["profileLock"]
+    def run(base, ref, scenario=None):
+        file = verify(base, ref)
+        data = validate(read(file), file.parent, "run")
+        settings = data["payload"]["settings"]
+        if scenario == "track":
+            scenario = "rain" if data["payload"]["track"]["name"] == "vodka-rain-gate" else None
+        if scenario == "restart":
+            scenario = "lazy" if settings["lazy"] else None
+        check_profile(lock, settings, scenario)
+        return file.parent, data
+    run(root, p["prepare"])
+    folder, on = run(root, p["prologue"], "on")
+    control, = [item for item in on["artifacts"] if item["role"] == "rainControl"]
+    run(folder, control, "off")
+    for pair in p["restarts"]:
+        for ref in pair.values():
+            run(root, ref, "restart")
+    for ref in p["comparisons"]:
+        path = verify(root, ref)
+        for item in read(path)["artifacts"]:
+            if item["role"] in ("baseline", "candidate"):
+                run(path.parent, item, "track")
+    # review.replay also requires each visual subject to match its scored subject.
+
+
 def check(code, scope, status="pass", observed=None, expected=None, refs=()):
     return dict(id=code, scope=scope, status=status, observed=observed, expected=expected,
                 evidenceRefs=list(refs))
@@ -280,6 +345,8 @@ def validate(doc, root=None, kind=None):
     if "checks" in doc:
         for k, v in reduce_checks(doc["checks"]).items():
             require(doc[k] == v, "forged report " + k)
+    if doc["kind"] == "releaseInput":
+        profile_settings(payload["profileLock"])
     if doc["kind"] == "run":
         require(timestamp(payload["startedUtc"]) <= timestamp(payload["processStartUtc"])
                 < timestamp(payload["endedUtc"]) and payload["exitCode"] == 0, "process lifetime")
@@ -302,6 +369,7 @@ def validate(doc, root=None, kind=None):
     if doc["kind"] == "playtest" and doc["verdict"] == "PASS":
         require(payload["backup"] and payload["configSha256"], "missing rollback reference")
         if payload["operation"] == "stage":
+            profile_settings(payload["profileLock"], local=True)
             drain = payload["drain"]
             require(payload["localWarm"] and payload["prepare"] and payload["package"]
                     and not payload["contention"] and payload["rollback"] == "none" and len(drain) >= 2
@@ -319,6 +387,24 @@ def emit(doc, path=None):
         sys.stdout.buffer.write(canonical(doc) + b"\n")
         sys.stdout.buffer.flush()
     return doc.get("exitCode", 0) if isinstance(doc, dict) else 0
+
+
+def review_outcome(doc, path):
+    # A visual decision verifies rendering only. It cannot accept or reject code.
+    if os.getenv("VODKA_EVIDENCE_FIXTURE") == "1":
+        return
+    try:
+        ref, = [r for r in doc["artifacts"] if r["role"] == "candidate"]
+        pkg = read(verify(path.parent, ref))["payload"]["package"]
+        p = doc["payload"]
+        event = dict(terminal=True, operation="review", operationKey=p["bundleSha256"],
+                     task=os.getenv("VODKA_TASK_ID") or "visual/" + p["bundleSha256"][:32],
+                     revision=pkg["revision"], evidenceSha256=sha(path),
+                     verification="passed" if p["decision"] == "approved" else "failed")
+        subprocess.run(["node", str(HERE.parent / "outcomes.mjs"), "--terminal"],
+                       input=canonical(event), timeout=15, check=True)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print("Review outcome logging failed", file=sys.stderr)
 
 
 def outcome(doc, path=None):
@@ -345,10 +431,12 @@ def outcome(doc, path=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("inventory", "validate", "package", "reduce", "report", "restart"):
+    for action in ("inventory", "validate", "package", "reduce", "report", "restart", "profile"):
         cmd = commands.add_parser(action)
         cmd.add_argument("input", type=Path)
         cmd.add_argument("--json-out", type=Path)
+        if action == "profile":
+            cmd.add_argument("--preset", choices=["local", *PRESETS], required=True)
         if action == "inventory":
             for name in ("revision", "build-id", "version"):
                 cmd.add_argument("--" + name, required=True)
@@ -363,7 +451,11 @@ def main():
             result = package(args.input, args.revision, args.build_id, args.version)
         else:
             data = read(plain(args.input))
-            if args.action == "validate":
+            if args.action == "profile":
+                result = dict(name=args.preset, settings=data)
+                result["sha256"] = digest(result)
+                profile_settings(result, local=True)
+            elif args.action == "validate":
                 result = validate(data, args.root or args.input.parent, args.kind)
                 consume(result, args.root or args.input.parent)
             elif args.action == "package":
@@ -401,6 +493,7 @@ def consume(doc, root):
     elif kind == "releaseInput":
         def path(ref):
             return verify(root, ref)
+        check_release_profiles(root, p)
         verify_package(p["package"], path(p["zip"]))
         for name in ("build", "setup", "checksums"):
             path(p[name])
@@ -430,12 +523,14 @@ def consume(doc, root):
     elif kind == "playtest" and doc["verdict"] == "PASS":
         verify(root, p["backup"])
         if p["operation"] == "stage":
+            expected = profile_settings(p["profileLock"], local=True)
             for key in ("prepare", "localWarm"):
                 file = verify(root, p[key])
                 raw = validate(read(file), file.parent, "run")
                 require(raw["payload"]["package"] == p["package"] and raw["payload"]["mode"] == key,
                         "playtest package/mode")
                 telemetry.parse(file.parent, raw)
+                require(raw["payload"]["settings"] == expected, "playtest settings drift")
     elif kind == "release" and doc["verdict"] == "PASS":
         ref, = [r for r in doc["artifacts"] if r["role"] == "releaseInput"]
         file = verify(root, ref)

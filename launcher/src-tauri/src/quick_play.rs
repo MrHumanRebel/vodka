@@ -108,6 +108,20 @@ fn preflight_error(message: String) -> Value {
     })
 }
 
+// Direct launches have no webview to ask for a different core. Keep the
+// saved selection and record the mismatch in the normal launcher log.
+pub(crate) fn pairing_warning(selected: &std::path::Path) -> Option<String> {
+    let mismatch = crate::pcsetup::core_mismatch(selected)?;
+    let action = match mismatch.bundled {
+        Some(path) => format!("Matching bundled core: {}", path.display()),
+        None => "Choose a matching core in Settings → Launcher → Folders → VODKA core.".into(),
+    };
+    Some(format!(
+        "Core build mismatch: launcher {}, selected {} ({}). Continuing with the selected core. {action}",
+        mismatch.launcher_build, mismatch.selected_build, selected.display()
+    ))
+}
+
 fn play_saved(app: &AppHandle) -> Reply<()> {
     launch_process(
         app.clone(),

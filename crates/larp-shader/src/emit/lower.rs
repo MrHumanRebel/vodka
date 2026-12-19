@@ -116,6 +116,37 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     m.select(block, either_zero, zero, product)
 }
 
+/// `LARP_PINGPONG_EXCHANGE`: on only for `1`/`on`/`true` (unset or anything else: off).
+fn ping_pong_exchange_from_env(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true"))
+}
+
+#[cfg(test)]
+mod ping_pong_exchange_tests {
+    use super::ping_pong_exchange_from_env as f;
+
+    #[test]
+    fn default_off_and_opt_in() {
+        assert!(!f(None));
+        for off in ["0", "off", "false", "", "2"] {
+            assert!(!f(Some(off)), "{off}");
+        }
+        for on in ["1", " 1 ", "on", "TRUE"] {
+            assert!(f(Some(on)), "{on}");
+        }
+    }
+
+    /// With the variable unset, the translator itself must leave ping-pong disabled.
+    #[test]
+    fn translator_default_is_off_when_unset() {
+        if std::env::var_os("LARP_PINGPONG_EXCHANGE").is_some() {
+            return;
+        }
+        assert!(!super::Lower::ping_pong_exchange_enabled());
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn host_float_bits_gating_and_legacy_mul_shortcut() {
@@ -355,6 +386,18 @@ pub(super) fn global_promote_bindings_enabled() -> bool {
 pub fn root_budget_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_switch_on("LARP_ROOT_BUDGET_GUARD"))
+}
+
+/// The DXIL shape of an image access `name` of the console's 2D array dimension: a 2D array
+/// (7), or a cube array (9) where the program in hand samples one
+/// (`by_hash::CUBE_ARRAYS`). The console has one dimension for both, and its code names a
+/// cube array's texel by the face coordinates and the face plus 8 times the slice.
+fn array_kind(name: &str, offset: usize) -> u8 {
+    if name == "image_sample_lz" && super::by_hash::current_lowering().cube_array_sample == Some(offset) {
+        9
+    } else {
+        7
+    }
 }
 
 /// What a use in block `b` counts for: one, or with the blocks' loop
@@ -1389,6 +1432,10 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
+    /// `by_hash::SUBMERGED_VOLUME_COLUMNS`: partition 3D volume stores across owned XY columns.
+    submerged_volume_columns: bool,
+    /// Entry-block `pixelUV` IR values `(x, y)` captured for `submerged_volume_columns`.
+    submerged_pixel_uv: Option<(Value, Value)>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -4189,6 +4236,8 @@ impl<'a> Lower<'a> {
             writes_uavs,
             src0: None,
             console_lanes,
+            submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
+            submerged_pixel_uv: None,
             split_lds,
             lds_meet,
             lds_left,
@@ -6092,16 +6141,14 @@ impl<'a> Lower<'a> {
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
-    /// Whether basic block `b`'s start offset falls inside this program's
-    /// `LOCAL_WAVE_BODY` range on a Wave32 host (`exchange.is_some()` and not
-    /// already `self.local`). Every cross-lane site checks the block's start
-    /// offset so all instructions and ballots in a block are classified alike.
-    fn in_local_wave_body(&self, b: usize) -> bool {
+    /// Whether console offset `offset` falls inside this program's `LOCAL_WAVE_BODY`
+    /// range on a Wave32 host (`exchange.is_some()` and not already `self.local`).
+    fn in_local_wave_body(&self, offset: usize) -> bool {
         self.exchange.is_some()
             && !self.local
             && super::by_hash::current_lowering()
                 .local_wave_body
-                .is_some_and(|(from, to)| (from..to).contains(&self.x.p.blocks[b].offset))
+                .is_some_and(|(from, to)| (from..to).contains(&offset))
     }
 
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
@@ -6114,7 +6161,7 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let local_body = made.is_some_and(|b| self.in_local_wave_body(b));
+        let local_body = made.is_some_and(|b| self.in_local_wave_body(self.x.p.blocks[b].offset));
         let whole = self.exchange.is_some()
             && !self.local
             && !local_body
@@ -6904,7 +6951,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 Ã— 32-bit product.
+    /// The high dword of a 32 * 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         if plain_ints_enabled() {
@@ -6933,12 +6980,12 @@ impl<'a> Lower<'a> {
         self.s.m.extract(c, product, 0)
     }
 
-    /// `0 Ã— anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
+    /// `0 * anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
     /// and `b` as [`Self::fsrc`] reads them.
     ///
     /// A source multiplied by itself is the plain product, which gives the same bits for
     /// every value: the legacy rule gives +0 where `x == 0` holds (Â±0, and a denormal
-    /// where the host's compare flushes it), and there `x Ã— x` is +0 too (a denormal's
+    /// where the host's compare flushes it), and there `x * x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
@@ -7170,16 +7217,14 @@ impl<'a> Lower<'a> {
             .unwrap_or(self.cur_ir)
     }
 
-    /// Whether Wave64-on-Wave32 2-bank ping-pong LDS exchanges are active
-    /// (default ON; disable with `LARP_PINGPONG_EXCHANGE=0`).
+    /// Wave64-on-Wave32 two-bank LDS exchanges are opt-in (`LARP_PINGPONG_EXCHANGE=1`).
+    /// Disabled by default per @HombaGay420's PR #2835 after reflection ghosting
+    /// and a `CS_IrradianceCache_Shade` slowdown on NVIDIA Wave32
+    /// (#2264, #2222, #2662, #2789, #2185).
     fn ping_pong_exchange_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| match std::env::var("LARP_PINGPONG_EXCHANGE") {
-            Ok(raw) => {
-                let s = raw.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
-            }
-            Err(_) => true,
+        *ENABLED.get_or_init(|| {
+            ping_pong_exchange_from_env(std::env::var("LARP_PINGPONG_EXCHANGE").ok().as_deref())
         })
     }
 
@@ -7406,7 +7451,7 @@ impl<'a> Lower<'a> {
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
         if !self.exchange.as_ref().is_some_and(|e| !e.1)
-            || made.is_some_and(|b| self.in_local_wave_body(b))
+            || made.is_some_and(|b| self.in_local_wave_body(self.x.p.blocks[b].offset))
         {
             return Ok(some);
         }
@@ -8700,6 +8745,82 @@ impl<'a> Lower<'a> {
         mine
     }
 
+    // Submerged volume partition from larp-more-better (GPL-3.0-or-later), #90.
+    /// Traces a 3D volume coordinate `v_cvt_u32_f32(v_mul[_legacy]_f32(cols_scalar, uv))` back
+    /// to its scalar column-count operand `cols_scalar`.
+    fn submerged_dim_operand(&self, coord: Value) -> Option<Value> {
+        let def_of = |val: Value| -> Option<&Inst> {
+            let &b = self.def_block.get(&val)?;
+            self.x.p.blocks.get(b)?.insts.iter().find(|inst| inst.writes.iter().any(|w| w.1 == val))
+        };
+        let cvt = def_of(coord)?;
+        if cvt.name() != "v_cvt_u32_f32" {
+            return None;
+        }
+        let Fields::Valu(cv) = &cvt.fields else { return None };
+        let &Operand::Vector { reg: cv_reg, .. } = cv.src.first()? else { return None };
+        let prod = cvt.read(Reg::V(cv_reg))?;
+        let mul = def_of(prod)?;
+        if !matches!(mul.name(), "v_mul_legacy_f32" | "v_mul_f32") {
+            return None;
+        }
+        let Fields::Valu(mv) = &mul.fields else { return None };
+        for op in &mv.src {
+            if let &Operand::Scalar { code, .. } = op
+                && code != NULL
+                && let Some(sv) = mul.read(Reg::S(code))
+            {
+                return Some(sv);
+            }
+        }
+        None
+    }
+
+    /// Computes shared half-open column bounds `(cellBegin.x, cellBegin.y, cellEnd.x, cellEnd.y)`
+    /// for a dispatch group: `uint2(floor(saturate(float2(gid.xy + delta) * (pixelUV * 8.0)) * cols + 0.5))`.
+    fn emit_submerged_column_bounds(
+        &mut self,
+        uv_x: Value,
+        uv_y: Value,
+        cols_x: Value,
+        cols_y: Value,
+    ) -> Result<(V, V, V, V), Why> {
+        let Val::I32(gid_x) = self.compute_id("groupId.i32", 94, 0) else {
+            return Err("submerged volume group id x");
+        };
+        let Val::I32(gid_y) = self.compute_id("groupId.i32", 94, 1) else {
+            return Err("submerged volume group id y");
+        };
+        let px_x = self.float_of(uv_x)?;
+        let px_y = self.float_of(uv_y)?;
+        let c_x = self.float_of(cols_x)?;
+        let c_y = self.float_of(cols_y)?;
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let i32t = self.s.t.i32;
+        let k8 = self.s.m.f32(8.0f32.to_bits());
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let one = self.s.m.i32(1);
+        let guv_x = self.s.m.bin(c, Bin::ExactMul, px_x, k8);
+        let guv_y = self.s.m.bin(c, Bin::ExactMul, px_y, k8);
+        let bound = |l: &mut Self, gid: V, guv: V, cols: V| -> V {
+            let fg = l.s.m.cast(c, Cast::UiToFp, gid, f32t);
+            let uv = l.s.m.bin(c, Bin::ExactMul, fg, guv);
+            let sat = l.unary(7, uv);
+            let scaled = l.s.m.bin(c, Bin::ExactMul, sat, cols);
+            let biased = l.s.m.bin(c, Bin::ExactAdd, scaled, half);
+            let floored = l.unary(27, biased);
+            l.s.m.cast(c, Cast::FpToUi, floored, i32t)
+        };
+        let bx = bound(self, gid_x, guv_x, c_x);
+        let by = bound(self, gid_y, guv_y, c_y);
+        let gx1 = self.s.m.bin(c, Bin::Add, gid_x, one);
+        let gy1 = self.s.m.bin(c, Bin::Add, gid_y, one);
+        let ex = bound(self, gx1, guv_x, c_x);
+        let ey = bound(self, gy1, guv_y, c_y);
+        Ok((bx, by, ex, ey))
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -8890,7 +9011,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (Ã—64 for st64).
+        // offsets by the element size (*64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -10147,6 +10268,20 @@ impl<'a> Lower<'a> {
     }
 
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        if self.submerged_volume_columns
+            && site.0 == 0
+            && self.submerged_pixel_uv.is_none()
+            && inst.name() == "s_buffer_load_dwordx2"
+            && let Fields::Smem {
+                data: Some(Operand::Scalar { code, .. }),
+                offset: 0x28,
+                soffset: Operand::Scalar { code: NULL, .. },
+                ..
+            } = &inst.fields
+            && let (Some(vx), Some(vy)) = (inst.write(Reg::S(*code)), inst.write(Reg::S(*code + 1)))
+        {
+            self.submerged_pixel_uv = Some((vx, vy));
+        }
         let Fields::Smem {
             data,
             offset,
@@ -10447,7 +10582,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un, ui.machine.offset).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -10993,7 +11128,7 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(self.s.table_sampler_handle(reg, cmp));
                 }
-            } else if matches!(props.0, 1 | 2 | 4..=7)
+            } else if matches!(props.0, 1 | 2 | 4..=7 | 9)
                 && let Some((reg, shape, props1)) = self.promoted_table_srv_info(entry)
                 && props == (u32::from(shape), props1)
             {
@@ -12281,7 +12416,7 @@ impl<'a> Lower<'a> {
                                 Some(5u8)
                             }
                             4 => Some(6u8),
-                            5 => Some(7u8),
+                            5 => Some(array_kind(name, inst.machine.offset)),
                             _ => None,
                         };
                         let sample = matches!(
@@ -14293,7 +14428,7 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
-                    if (self.local && self.local_any) || self.in_local_wave_body(self.cur_ir) {
+                    if (self.local && self.local_any) || self.in_local_wave_body(inst.machine.offset) {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                         let k31 = self.s.m.i32(31);
                         let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
@@ -14371,7 +14506,7 @@ impl<'a> Lower<'a> {
                     return Err("a lane write in a half-wave");
                 }
                 let mut me = self.console_lane();
-                if self.in_local_wave_body(self.cur_ir) {
+                if self.in_local_wave_body(inst.machine.offset) {
                     // Mirror wave-uniform scalar lane spills into both host waves (0..31)
                     // so body-local `v_readlane_b32` reads the exact spilled scalar on each half.
                     let k31 = self.s.m.i32(31);
@@ -14448,7 +14583,7 @@ impl<'a> Lower<'a> {
                 let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1)
                     && !self.local
-                    && !self.in_local_wave_body(self.cur_ir);
+                    && !self.in_local_wave_body(inst.machine.offset);
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: this takes the host wave's own first lane, exact when
@@ -16178,7 +16313,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name, inst.machine.offset).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -16217,6 +16352,8 @@ impl<'a> Lower<'a> {
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        // Sampled by a direction: a cube, or a cube array (`array_kind`).
+        let cube = kind == 5 || kind == 9;
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -16356,20 +16493,56 @@ impl<'a> Lower<'a> {
                 });
             }
             let h = self.handle(site, src, false, props)?;
+            let submerged_dims = if self.submerged_volume_columns && *dim == 2 && !*a16 {
+                self.submerged_pixel_uv.and_then(|(uv_x, uv_y)| {
+                    let vx = regs.first().and_then(|&r| inst.read(Reg::V(r)))?;
+                    let vy = regs.get(1).and_then(|&r| inst.read(Reg::V(r)))?;
+                    let cx = self.submerged_dim_operand(vx)?;
+                    let cy = self.submerged_dim_operand(vy)?;
+                    Some((uv_x, uv_y, cx, cy))
+                })
+            } else {
+                None
+            };
             let at = self.begin_guarded(guard);
-            let mut args = vec![h];
-            args.extend(cs);
-            args.extend(vals);
-            args.push(self.s.m.i8(0xF));
+            let op_name = "textureStore.f32";
             let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                "textureStore.f32",
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            if let Some((uv_x, uv_y, cx, cy)) = submerged_dims {
+                let (bx, by, ex, ey) = self.emit_submerged_column_bounds(uv_x, uv_y, cx, cy)?;
+                let pre = self.cur;
+                let has_x = self.s.m.cmp(pre, pred::IULT, bx, ex);
+                let has_y = self.s.m.cmp(pre, pred::IULT, by, ey);
+                let non_empty = self.s.m.bin(pre, Bin::And, has_x, has_y);
+                let y_hdr = self.s.m.new_block();
+                let x_hdr = self.s.m.new_block();
+                let y_latch = self.s.m.new_block();
+                let done = self.s.m.new_block();
+                self.s.m.terminate(pre, Term::CondBr(non_empty, y_hdr, done));
+                let i32t = self.s.t.i32;
+                let one = self.s.m.i32(1);
+                let y_phi = self.s.m.phi(y_hdr, i32t);
+                self.s.m.terminate(y_hdr, Term::Br(x_hdr));
+                let x_phi = self.s.m.phi(x_hdr, i32t);
+                let mut args = vec![h, x_phi, y_phi, cs[2]];
+                args.extend(vals);
+                args.push(self.s.m.i8(0xF));
+                self.s.op(x_hdr, op_name, Attr::NoUnwind, void, 67, &args);
+                let x_next = self.s.m.bin(x_hdr, Bin::Add, x_phi, one);
+                let x_more = self.s.m.cmp(x_hdr, pred::IULT, x_next, ex);
+                self.s.m.terminate(x_hdr, Term::CondBr(x_more, x_hdr, y_latch));
+                self.s.m.set_phi(x_phi, vec![(bx, y_hdr), (x_next, x_hdr)]);
+                let y_next = self.s.m.bin(y_latch, Bin::Add, y_phi, one);
+                let y_more = self.s.m.cmp(y_latch, pred::IULT, y_next, ey);
+                self.s.m.terminate(y_latch, Term::CondBr(y_more, y_hdr, done));
+                self.s.m.set_phi(y_phi, vec![(by, pre), (y_next, y_latch)]);
+                self.cur = done;
+            } else {
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend(vals);
+                args.push(self.s.m.i8(0xF));
+                self.s.op(self.cur, op_name, Attr::NoUnwind, void, 67, &args);
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -16484,7 +16657,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -16504,7 +16677,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // image_get_lod has no array slice. Exclude it before packing the
@@ -16525,9 +16698,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -16551,7 +16727,7 @@ impl<'a> Lower<'a> {
             let raw = (0..coord_regs)
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
-            let cs = make_coords(self, &raw);
+            let mut cs = make_coords(self, &raw);
             if op == 81 && shs.len() > 1 {
                 return Err("a level query with a sampler chosen by control flow");
             }
@@ -16576,7 +16752,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -16615,6 +16791,59 @@ impl<'a> Lower<'a> {
                         let k26 = self.s.m.i32(26);
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                     }
+                }
+            }
+            // PR #4426 (RTX 50 square-shadow fix): A console point sampler with its truncation
+            // bit clear (word 0, bit 27) rounds scaled coords on a 1/256 texel grid; NVIDIA
+            // truncates, reading texel n - 1 on non-POT shadow atlases. For programs listed in
+            // `by_hash::ROUNDED_POINT_SAMPLES`, nudge normalized spatial coords by +1/512 of
+            // the sampled mip's texel size.
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && !cube
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];
@@ -16664,7 +16893,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -16703,7 +16932,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -17080,9 +17309,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 Ã— the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array` the view is a cube array, whose third coordinate is the face plus 8 times
+    /// the slice: the slice too, as the host's sampler takes it.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -17096,14 +17325,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -17111,7 +17347,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -18774,6 +19011,14 @@ fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
     }
 }
 
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27).
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
 /// Whether `u` consumes `regs` unambiguously as integer data (integer ALU,
 /// integer compare/convert, bit shift/extract, or memory address/coordinate).
 fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
@@ -19079,6 +19324,82 @@ mod color_output_tests {
 
 #[cfg(test)]
 mod translation_tests;
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+    use super::int_image_load_tests::{dxil_names, dxil_records, emit_program, image_program, s_mov_b32, vop1, vop2};
+    use crate::emit::by_hash::{Lowering, enter_lowering};
+    use crate::emit::validator::Validator;
+    use crate::ir;
+
+    fn program(native: &NativeProgram) -> Program {
+        ir::build(&native.code, native.wave64, native.vgprs).unwrap()
+    }
+
+    fn checked_dxil(native: &NativeProgram) -> Vec<u8> {
+        let mut dxil = emit_program(native, &program(native));
+        if let Some(path) = Validator::default_path() {
+            Validator::load(Some(&path)).unwrap().validate(&mut dxil).unwrap();
+        }
+        dxil
+    }
+
+    #[test]
+    fn cube_array_requires_the_exact_profile_sample() {
+        let _rule = enter_lowering(Lowering { cube_array_sample: Some(0x1600), ..Lowering::default() });
+        assert_eq!(array_kind("image_sample_lz", 0x1600), 9);
+        assert_eq!(array_kind("image_sample_lz", 0x1608), 7);
+        assert_eq!(array_kind("image_load", 0x1600), 7);
+    }
+
+    #[test]
+    fn rounded_point_samples_nudge_only_rounding_point_samplers() {
+        assert!(point_rounds(0, 1 << 26));
+        assert!(!point_rounds(1 << 27, 0));
+        assert!(!point_rounds(0, 1 << 20));
+        assert!(!point_rounds(0, 2 << 26));
+        for enabled in [false, true] {
+            let _rule = enter_lowering(Lowering { rounded_points: enabled, ..Lowering::default() });
+            let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+            body.extend([
+                0x3c << 26 | 0x24 << 18 | 1 << 8 | 1 << 3, // image_sample_l, 2D
+                3 << 21 | 4 << 16 | 1,
+            ]);
+            let dxil = checked_dxil(&image_program(&body));
+            let mut step = false;
+            dxil_records(&dxil, |block, code, ops| {
+                step |= (block, code) == (11, 6) && ops[0] == u64::from((1.0f32 / 512.0).to_bits());
+            });
+            assert_eq!(step, enabled);
+            assert_eq!(dxil_names(&dxil).iter().any(|n| n == "dx.op.getDimensions"), enabled);
+        }
+    }
+
+    #[test]
+    fn submerged_volume_partitions_only_matching_3d_stores() {
+        // Load pixelUV from the buffer at s8, then form the two store
+        // coordinates by multiplying a vector by scalar column counts.
+        let native = image_program(&[
+            0x3d << 26 | 9 << 18 | 24 << 6 | 4, 125 << 25 | 0x28,
+            vop2(8, 5, 1, 0), vop1(7, 5, 261),
+            vop2(8, 6, 2, 1), vop1(7, 6, 262),
+            vop1(1, 7, 128),
+            0x3c << 26 | 8 << 18 | 15 << 8 | 2 << 3, // image_store 3D
+            4 << 16 | 1 << 8 | 5,
+        ]);
+        for enabled in [false, true] {
+            let _rule = enter_lowering(Lowering { submerged_volume_columns: enabled, ..Lowering::default() });
+            let dxil = checked_dxil(&native);
+            let names = dxil_names(&dxil);
+            assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"));
+            assert_eq!(names.iter().any(|n| n == "dx.op.groupId.i32"), enabled);
+            let mut phis = 0;
+            dxil_records(&dxil, |block, code, _| phis += usize::from((block, code) == (12, 16)));
+            assert_eq!(phis, if enabled { 2 } else { 0 });
+        }
+    }
+}
 
 #[cfg(test)]
 mod join_tests;

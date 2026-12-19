@@ -24,6 +24,6 @@ Use the command map in AGENTS.md. Pass the ZIP to stage-playtest.ps1 and a priva
 
 ## Release evidence
 
-Pass the package directory and evidence JSON to release-check.ps1. Bind Full preparation, a prime and a distinct warm restart to the exact executables, shader replacements, settings, adapter and cache. Require zero shader misses and refused replacements. Eager mode needs a current manifest hit and positive manifest_skipped. Lazy mode needs a positive count of accepted disk loads. Combined queued and disk counts cannot prove reuse.
+Pass the package directory, expected -Profile and evidence JSON to release-check.ps1. Follow [release collection](../visual-regression.md) for the tracked collector and resume commands. Bind Full preparation, a prime and a distinct warm restart to the exact executables, shader replacements, settings, adapter and cache. Require zero shader misses and refused replacements. Eager mode needs a current manifest hit and positive manifest_skipped. Lazy mode needs a positive count of accepted disk loads. Combined queued and disk counts cannot prove reuse.
 
 Verify a real embedded output-key hit and a forced source fallback in both Full and Play. Confirm signature, settings, source and host eligibility including on 8 GB devices. Table presence alone cannot establish reuse. Keep evidence private.

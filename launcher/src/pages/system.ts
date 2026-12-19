@@ -2,8 +2,9 @@ import { renderRunnerSetup, setupReport } from '../runner-settings'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
+import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
 import { t } from '../i18n'
-import { flushSettingWrites, saveConfig, saveTitleSetting } from '../persistence'
+import { saveConfig } from '../persistence'
 import {
   compactGpuName,
   el,
@@ -11,14 +12,18 @@ import {
   isBulkSetupFix,
   isBusyProcess,
   larpRootDir,
+  runtimePercent,
   selectedRuntimes,
   settingValue,
   tx,
 } from '../render'
 import { state } from '../state'
-import { type Package, type SetupCheck } from '../types'
+import { updateCoreMismatch } from '../core-pairing'
+import { type Package, type RuntimeStatus, type SetupCheck, type SetupOutcome, type SetupPreview } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
+import { clearTrimUndo } from '../vram-fit'
+import { confirmSetupPreview, renderSetupGuide, setupOutcomeText } from './setup-review'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
@@ -38,7 +43,7 @@ function runtimeDot(status: string): string {
 
 function renderRuntimeRow(pkg: Package): string {
   const id = esc(pkg.id)
-  const status = state.runtimeBusy && state.runtimeProgress?.id === pkg.id ? 'Downloading' : pkg.status
+  const status = state.runtimeProgress?.id === pkg.id ? 'Downloading' : pkg.status
   const unavailable = !state.config.paths.larpExe || state.runtimeLoading
   return `
     <article class="runtime-row">
@@ -81,7 +86,7 @@ function renderRuntimes(): string {
   return `<div id="runtime-section" class="runtimes-stack">
     <div class="card-head">
       <h2 class="card-title">${tx('Runtimes')}</h2>
-      <button type="button" class="btn sm" id="verify-runtimes" data-action="refresh-runtimes"${!root || state.runtimeBusy || state.runtimeLoading ? ' disabled' : ''}>${icons.shieldCheck}${tx('Verify all runtimes')}</button>
+      <button type="button" class="btn sm" id="verify-runtimes" data-action="refresh-runtimes"${!root || state.runtimeBusy || !!state.runtimeAuto?.active || state.runtimeLoading ? ' disabled' : ''}>${icons.shieldCheck}${tx('Verify all runtimes')}</button>
     </div>
     ${recommended.length ? `<section aria-labelledby="recommended-heading">
       <div class="card-head">
@@ -96,7 +101,7 @@ function renderRuntimes(): string {
       ${optional.map(renderRuntimeRow).join('')}
     </section>` : ''}
     ${!state.packages.length ? `<div class="empty-state">${state.runtimeLoading ? tx('Verifying local runtime SHA-256 digests…')
-      : root ? tx('No components found. Recheck all to try again.') : tx('Check the VODKA core in Settings → Folders first.')}</div>` : ''}
+      : root ? tx('No components found. Recheck all to try again.') : tx('Check the VODKA core in Settings → Launcher → Folders first.')}</div>` : ''}
     ${root ? `<div class="runtimes-dir">
       <bdi dir="ltr" class="runtimes-dir-text" title="${esc(root)}">${esc(root)}</bdi>
       <button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>
@@ -132,8 +137,15 @@ function wireComponentMenus(): void {
 }
 
 function drawRuntimeProgress(): void {
+  if (state.tab === 'Settings') {
+    for (const slot of document.querySelectorAll<HTMLElement>('[data-runtime-percent]')) {
+      const percent = runtimePercent(slot.dataset.runtimePercent!)
+      if (slot.textContent !== percent) slot.textContent = percent
+    }
+    return
+  }
   const verify = el<HTMLButtonElement>('verify-runtimes')
-  if (verify) verify.disabled = state.runtimeBusy || state.runtimeLoading || !larpRootDir()
+  if (verify) verify.disabled = state.runtimeBusy || !!state.runtimeAuto?.active || state.runtimeLoading || !larpRootDir()
   for (const pkg of state.packages) {
     const slot = el('progress-' + pkg.id)
     const badge = el('badge-' + pkg.id)
@@ -142,8 +154,8 @@ function drawRuntimeProgress(): void {
 
     const update = state.runtimeProgress
     const action = badge.parentElement?.querySelector<HTMLButtonElement>(':scope > [data-runtime]')
-    if (action) action.hidden = pkg.status === 'Verified' || (state.runtimeBusy && update?.id === pkg.id)
-    if (state.runtimeBusy && update?.id === pkg.id) {
+    if (action) action.hidden = pkg.status === 'Verified' || (update?.id === pkg.id)
+    if (update?.id === pkg.id) {
       slot.hidden = false
       badge.dataset.status = 'Downloading'
       badge.innerHTML = renderRuntimeBadgeHtml('Downloading')
@@ -181,13 +193,16 @@ function drawRuntimeProgress(): void {
 }
 
 async function refreshRuntimes(rerender = true): Promise<void> {
+  const firstCheck = !state.runtimesChecked
+  const previousMismatch = state.coreMismatch
   const request = ++state.runtimeRequest
   state.runtimeLoading = true
   if (rerender && state.tab === 'System') views.renderPane()
   try {
-    const next = await invoke<Package[]>('runtime_status', { larpExe: state.config.paths.larpExe })
+    const next = await invoke<RuntimeStatus>('runtime_status', { larpExe: state.config.paths.larpExe })
     if (request === state.runtimeRequest) {
-      state.packages = next
+      state.packages = next.packages
+      if (next.mismatch || state.coreMismatch) updateCoreMismatch(next.mismatch)
       state.runtimesChecked = true
     }
   } catch (error) {
@@ -195,12 +210,14 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   } finally {
     if (request === state.runtimeRequest) {
       state.runtimeLoading = false
+      if ((firstCheck || previousMismatch !== state.coreMismatch) && state.runtimesChecked) state.runtimeAuto?.changed()
+      else state.runtimeAuto?.settled()
       if (state.tab === 'System') views.renderPane()
       else if (state.tab === 'Play') {
         views.updateQuickGraphics()
         views.updateFactsBar()
-      } else if (state.tab === 'Settings' && (state.settingsTab === 'upscaling' ||
-        state.search || state.changedOnly || (state.settingsTab === 'controller' && state.config.launch.dsInput === 'sdl'))) {
+      } else if (state.tab === 'Settings' && (state.settingsTab === 'graphics' ||
+        state.search || state.changedOnly || (state.settingsTab === 'controls' && state.config.launch.dsInput === 'sdl'))) {
         views.drawSettingsTabContent()
         views.updateChrome()
       } else {
@@ -210,97 +227,96 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   }
 }
 
-async function installRuntimeIds(ids: string[]): Promise<void> {
-  if (state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe || !ids.length) return
-  state.runtimeBusy = true
-  state.runtimeRequest++
-  state.runtimeLoading = false
-  setNotice()
+export function finishRuntimeInstall(): void {
+  state.runtimeBusy = false
+  state.runtimeProgress = undefined
+  if (state.tab === 'System') views.renderPane()
+  else if (state.tab === 'Play') {
+    views.updateQuickGraphics()
+    views.updateFactsBar()
+  } else if (state.tab === 'Settings') views.refreshSettingsViewPreservingFocus()
   views.updateChrome()
+  state.runtimeAuto?.settled()
+}
 
+async function installRuntimeIds(ids: string[], trigger?: import('../runtime-auto').RuntimeTrigger, batch?: number): Promise<void> {
+  const larpExe = state.config.paths.larpExe
+  if (state.runtimeBusy || state.setupBusy || state.updateInstalling || state.process?.active ||
+      (state.starting && !trigger) || !larpExe || !ids.length) return
+  if (!trigger) {
+    if (state.runtimeAuto?.active) return
+    state.runtimeAuto?.retry(ids)
+    state.runtimeBusy = true
+    setNotice()
+  }
+  const request = ++state.runtimeRequest
+  state.runtimeLoading = false
   try {
-    const larpExe = state.config.paths.larpExe
+    if (!trigger && ids.length > 1) batch = await invoke<number>('begin_runtime_batch', { automatic: false })
     for (const id of ids) {
-      state.runtimeProgress = { id, message: t('Installing {0}…', id), bytes: 0, total: null }
-      views.updateChrome()
+      // An edit can switch providers or disable an opt-in while the previous DLL downloads.
+      if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe ||
+          state.process?.active || state.setupBusy || state.updateInstalling) return
+      if (trigger && state.runtimeAuto?.canceling) return
+      if (trigger && (!state.config.launch.autoRuntimes || !selectedRuntimes().pending.some(pkg => pkg.id === id && pkg.status === 'Missing')
+          || (id === 'fsr' && state.config.linux?.fsr))) continue
+      const title = state.packages.find(pkg => pkg.id === id)?.title ?? id
+      state.runtimeProgress = { id, message: t('Installing {0}…', t(title)), bytes: 0, total: null }
+      if (state.tab === 'Settings' && (state.settingsTab === 'graphics' || state.search || state.changedOnly)) {
+        views.refreshSettingsViewPreservingFocus()
+      } else views.updateChrome()
       drawRuntimeProgress()
-      state.packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
+      const packages = await invoke<Package[]>('install_runtimes', { larpExe, id, automatic: !!trigger, batch })
+      if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe) return
+      state.packages = packages
+      state.runtimesChecked = true
+      state.runtimeAuto?.settled()
     }
-    state.runtimesChecked = true
-    setNotice(t('Runtime installation complete.'))
+    if (!trigger) setNotice(t('Runtime installation complete.'))
   } catch (error) {
+    if (trigger) throw error
+    if (request === state.runtimeRequest) await refreshRuntimes(false)
     setNotice(error, true)
-    await refreshRuntimes(false)
   } finally {
-    state.runtimeBusy = false
-    state.runtimeProgress = undefined
-    if (state.tab === 'System') views.renderPane()
-    else if (state.tab === 'Play') {
-      views.updateQuickGraphics()
-      views.updateFactsBar()
-    } else if (state.tab === 'Settings') {
-      views.drawSettingsTabContent()
-      views.updateChrome()
-    } else {
-      views.updateChrome()
-    }
+    if (!trigger) finishRuntimeInstall()
   }
 }
 
 async function runRuntimeAction(act: string, id?: string): Promise<void> {
-  if (state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe) return
-  if (act === 'all') {
-    await installRuntimeIds(selectedRuntimes().pending.map(pkg => pkg.id))
+  if (state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe) return
+  if (act !== 'import') {
+    await installRuntimeIds(act === 'all' ? selectedRuntimes().pending.map(pkg => pkg.id) : [act])
     return
   }
-  let files: string[] = []
-  if (act === 'import') {
-    const selection = await open({
-      title: t('Import runtime files'),
-      multiple: true,
-      filters: [{ name: t('Runtime files'), extensions: ['dll', 'zip', 'nupkg', 'txt'] }],
-    })
-    files = Array.isArray(selection) ? selection : selection ? [selection] : []
-    if (!files.length || state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess()) return
-  }
+  const larpExe = state.config.paths.larpExe
+  const selection = await open({
+    title: t('Import runtime files'),
+    multiple: true,
+    filters: [{ name: t('Runtime files'), extensions: ['dll', 'zip', 'nupkg', 'txt'] }],
+  })
+  const files = Array.isArray(selection) ? selection : selection ? [selection] : []
+  if (!id || !files.length || state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() ||
+      larpExe !== state.config.paths.larpExe) return
 
+  state.runtimeAuto?.retry([id])
   state.runtimeBusy = true
-  state.runtimeRequest++
+  const request = ++state.runtimeRequest
   state.runtimeLoading = false
-  state.runtimeProgress = {
-    id: id ?? act,
-    message: 'Preparing…',
-    bytes: 0,
-    total: null,
-  }
+  state.runtimeProgress = { id, message: 'Preparing…', bytes: 0, total: null }
   views.updateChrome()
   drawRuntimeProgress()
   setNotice()
-
   try {
-    const larpExe = state.config.paths.larpExe
-    state.packages =
-      act === 'import'
-        ? await invoke<Package[]>('import_runtime', { larpExe, id, files })
-        : await invoke<Package[]>('install_runtimes', { larpExe, id: act })
+    const packages = await invoke<Package[]>('import_runtime', { larpExe, id, files })
+    if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe) return
+    state.packages = packages
     state.runtimesChecked = true
-    setNotice(act === 'import' ? t('Verified and imported runtime files.') : t('Runtime installation complete.'))
+    setNotice(t('Verified and imported runtime files.'))
   } catch (error) {
     setNotice(error, true)
-    await refreshRuntimes(false)
+    if (request === state.runtimeRequest) await refreshRuntimes(false)
   } finally {
-    state.runtimeBusy = false
-    state.runtimeProgress = undefined
-    if (state.tab === 'System') views.renderPane()
-    else if (state.tab === 'Play') {
-      views.updateQuickGraphics()
-      views.updateFactsBar()
-    } else if (state.tab === 'Settings') {
-      views.drawSettingsTabContent()
-      views.updateChrome()
-    } else {
-      views.updateChrome()
-    }
+    finishRuntimeInstall()
   }
 }
 
@@ -318,8 +334,16 @@ function recommendedPreset(): { console: string; texture: string } | null {
   return null
 }
 
-async function refreshPcChecks(): Promise<void> {
-  if (state.setupLoading) return
+async function refreshPcChecks(coreChanged = false): Promise<void> {
+  if (coreChanged) {
+    state.setupRevision++
+    state.setupChecks = []
+    state.setupResults = {}
+  }
+  if (state.setupLoading) {
+    if (coreChanged) state.recheckCore = true
+    return
+  }
   state.setupLoading = true
   if (state.tab === 'System') views.renderPane()
   try {
@@ -338,6 +362,10 @@ async function refreshPcChecks(): Promise<void> {
     setNotice(error, true)
   } finally {
     state.setupLoading = false
+    if (state.recheckCore) {
+      state.recheckCore = false
+      await refreshPcChecks()
+    }
     if (state.tab === 'System') views.renderPane()
     else if (state.boot?.platform?.runnerChoices.length) views.updateChrome()
     updateSetupBadge()
@@ -359,14 +387,34 @@ async function applySetupFix(id: string): Promise<boolean> {
     if (id === 'preset') {
       const preset = recommendedPreset()
       if (preset) {
-        if (state.config.launch.console !== preset.console) {
-          state.config.launch.console = preset.console
-          await saveConfig(t('Console: Series S'))
+        const { launch, settings } = consoleProfileEdit(preset.console)
+        const previousConsole = state.config.launch.console
+        const changedConsole = previousConsole !== preset.console
+        if (changedConsole) {
+          Object.assign(state.config.launch, launch)
+          try {
+            await saveConfig()
+          } catch (error) {
+            state.config.launch.console = previousConsole
+            throw error
+          }
         }
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
-          saveTitleSetting('texture_detail', preset.texture, t('Texture Detail'))
-          await flushSettingWrites(t('Recommended settings'))
+          settings.texture_detail = preset.texture
         }
+        // The queue reports failures through the same marker as flushPendingWrites.
+        // A resolved queue alone doesn't mean settings.ini was written.
+        const previousFailure = state.lastSaveFailure
+        await applyPresetSettings(settings, t('Recommended settings'))
+        const failure = state.lastSaveFailure
+        if (failure && failure !== previousFailure) {
+          if (changedConsole && state.config.launch.console === preset.console) {
+            state.config.launch.console = previousConsole
+            await saveConfig()
+          }
+          throw failure.error
+        }
+        clearTrimUndo()
       }
       state.setupResults[id] = t('Recommended settings applied.')
     } else if (id === 'gpu') {
@@ -374,6 +422,7 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
+      if (['nvprofile', 'gpupref', 'shaders'].includes(id)) await state.runtimeAuto?.stop()
       state.setupResults[id] = await invoke<string>('pc_fix', { config: state.config, id })
     }
     return true
@@ -382,10 +431,68 @@ async function applySetupFix(id: string): Promise<boolean> {
     return false
   } finally {
     state.setupBusy = null
+    state.runtimeAuto?.settled()
     // An import button mounted during the PC fix was disabled by the shared lock.
     if (state.tab === 'Saves') views.renderPane()
     else if (state.tab !== 'System') views.updateChrome()
   }
+}
+
+/**
+ * Previews a reviewed change (`pagefile`, `dxr`) or its restore, applies it
+ * only after an explicit Apply, and reports the outcome. A canceled Windows
+ * prompt is reported neutrally.
+ */
+async function reviewSetupChange(id: string, restore: boolean): Promise<void> {
+  if (state.setupBusy || state.setupLoading || state.runtimeBusy || state.starting) return
+  const revision = state.setupRevision
+  const config = JSON.stringify(state.config)
+  let preview: SetupPreview
+  state.setupBusy = id
+  if (state.tab === 'System') views.renderPane()
+  try {
+    preview = await invoke<SetupPreview>('pc_setup_preview', { config: state.config, id, restore })
+  } catch (error) {
+    state.setupResults[id] = String(error)
+    setNotice(backendText(String(error)), true)
+    return
+  } finally {
+    state.setupBusy = null
+    state.runtimeAuto?.settled()
+    if (state.tab === 'System') views.renderPane()
+  }
+  if (!await confirmSetupPreview(id, preview)) {
+    el(`setup-${restore ? 'restore' : 'review'}-${id}`)?.focus({ preventScroll: true })
+    return
+  }
+  // Settings or the selected core changed while the dialog was open.
+  if (revision !== state.setupRevision || config !== JSON.stringify(state.config) || state.setupBusy) {
+    setNotice(t('Something changed since the preview, so nothing was changed. Review it again.'), true)
+    return
+  }
+  state.setupBusy = id
+  if (state.tab === 'System') views.renderPane()
+  let message: { text: string, error: boolean }
+  try {
+    if (id === 'dxr') {
+      await state.runtimeAuto?.stop()
+      if (revision !== state.setupRevision || config !== JSON.stringify(state.config)) {
+        setNotice(t('Something changed since the preview, so nothing was changed. Review it again.'), true)
+        return
+      }
+    }
+    const result = await invoke<SetupOutcome>('pc_setup_apply', { config: state.config, id, restore, token: preview.token })
+    message = setupOutcomeText(id, restore, result)
+  } catch (error) {
+    message = { text: backendText(String(error)), error: true }
+  } finally {
+    state.setupBusy = null
+    state.runtimeAuto?.settled()
+    if (state.tab === 'System') views.renderPane()
+  }
+  state.setupResults[id] = message.text
+  await refreshPcChecks()
+  setNotice(message.text, message.error)
 }
 
 async function applyAllSetupFixes(): Promise<void> {
@@ -411,7 +518,7 @@ function renderHardware(): string {
   const version = hw?.driverVersion || driver?.detail.match(/^Version (\d+(?:\.\d+)*)\.(?: |$)/)?.[1]
   const facts = [
     [t('Graphics'), compactGpuName(hw?.gpu)],
-    [t('Video memory'), hw?.vramBytes ? formatBytes(hw.vramBytes) : unknown],
+    [t('VRAM'), hw?.vramBytes ? t('{0} GB', Math.round(hw.vramBytes / 2 ** 30)) : unknown],
     [t('Driver'), version || (driver?.detail ? backendText(driver.detail) : state.setupLoading ? t('Checking…') : t('Not reported'))],
     [t('CPU'), hw?.logicalCores ? t('{0} threads', hw.logicalCores) : unknown],
     [t('OS'), hw?.os || unknown],
@@ -425,6 +532,19 @@ function renderSetupRow(check: SetupCheck): string {
   const busy = state.setupBusy === check.id
   const result = state.setupResults[check.id]
   const flags = [check.admin ? t('Admin') : '', check.reboot ? t('Restart') : ''].filter(Boolean)
+  const locked = state.setupBusy || state.setupLoading || state.runtimeBusy || state.starting ? ' disabled' : ''
+  const id = esc(check.id)
+  const actions = [
+    check.fix ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${id}"${locked}>
+          ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>
+        </button>` : '',
+    check.review ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" id="setup-review-${id}" data-action="setup-review" data-fix="${id}"${locked}>
+          ${busy ? icons.refresh : icons.search}<span>${busy ? tx('Checking…') : tx(check.review)}</span>
+        </button>` : '',
+    check.restore ? `<button type="button" class="btn sm ghost" id="setup-restore-${id}" data-action="setup-restore" data-fix="${id}"${locked}>
+          ${icons.revert}<span>${tx('Restore previous')}</span>
+        </button>` : '',
+  ].filter(Boolean)
   return `
     <article class="runtime-row setup-row" data-status="${esc(check.status)}">
       <div class="runtime-info">
@@ -433,15 +553,15 @@ function renderSetupRow(check: SetupCheck): string {
           <h3 class="runtime-title">${tx(check.title)}</h3>
           ${check.status === 'bad' ? `<span class="runtime-tag setup-tag-bad">${tx('Fix needed')}</span>` : ''}
           ${check.status === 'info' ? `<span class="runtime-tag">${tx('Info')}</span>` : ''}
+          ${check.pendingRestart ? `<span class="runtime-tag setup-tag-restart">${tx('Restart needed')}</span>` : ''}
         </div>
         ${check.detail && check.detail !== check.title ? `<p class="runtime-detail">${esc(backendText(check.detail))}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
+        ${renderSetupGuide(check)}
       </div>
-      ${check.fix ? `<div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
-        ${flags.map(flag => `<span class="runtime-tag">${esc(flag)}</span>`).join('')}
-        <button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
-          ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>
-        </button>
+      ${actions.length ? `<div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
+        ${check.fix || check.review ? flags.map(flag => `<span class="runtime-tag">${esc(flag)}</span>`).join('') : ''}
+        ${actions.join('')}
       </div>` : ''}
     </article>`
 }
@@ -453,13 +573,19 @@ function renderSetup(): string {
   const remaining = ['bad', 'warn', 'info'].flatMap(status => recommendations.filter(check => check.status === status))
   return `
     <div class="runtimes-stack system-page">
+      <div class="page-head">
+        <div><h1 id="health-title"></h1><p id="health-note"></p></div>
+        <button type="button" class="btn" id="setup-recheck" data-action="setup-recheck">${icons.refresh}<span>${tx('Recheck all')}</span></button>
+      </div>
       ${renderHardware()}
+      <div class="page-cols"><div class="page-main">
+      <div id="play-facts" hidden></div>
       ${state.boot?.platform?.runnerChoices.length ? renderRunnerSetup() : ''}
       <section aria-labelledby="recommendations-heading">
         <div class="card-head">
           <h2 class="card-title" id="recommendations-heading">${tx('PC recommendations')}</h2>
           ${state.setupLoading ? `<span class="runtime-detail" role="status">${tx('Checking…')}</span>` : ''}
-          ${fixable.length > 1 ? `<button type="button" class="btn sm" id="setup-apply-all" data-action="setup-apply-all"${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
+          ${fixable.length > 1 ? `<button type="button" class="btn sm" id="setup-apply-all" data-action="setup-apply-all"${state.setupBusy || state.setupLoading || state.runtimeBusy ? ' disabled' : ''}>
             ${icons.check}<span>${tx('Apply all recommended ({0})', fixable.length)}</span>
           </button>` : ''}
         </div>
@@ -472,8 +598,14 @@ function renderSetup(): string {
           ${passed.map(renderSetupRow).join('')}
         </details>` : ''}
       </section>
+      </div>
+      <aside class="side-card">
+        <h2>${tx('Need help?')}</h2>
+        <p>${tx('Copy diagnostics and paste them in the VODKA community. Personal paths are removed.')}</p>
+        <button type="button" class="btn" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
+        <button type="button" class="btn ghost" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
+      </aside></div>
       ${renderRuntimes()}
-      <div><button type="button" class="btn sm ghost" data-tab="Saves">${icons.folder}<span>${tx('Saves')}</span></button></div>
     </div>`
 }
 
@@ -491,20 +623,23 @@ const systemPage: Page = {
 }
 
 async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
-  if (state.setupBusy || state.updateInstalling) return
+  if (state.setupBusy || state.updateInstalling || state.runtimeBusy || state.starting) return
   switch (name) {
     case 'setup-recheck':
       if (state.setupLoading || state.runtimeLoading || state.runtimeBusy) return
       for (const check of state.setupChecks) delete state.setupResults[check.id]
-      await Promise.all([refreshPcChecks(), refreshRuntimes()])
+      await Promise.all([refreshPcChecks(), state.runtimeAuto?.active ? undefined : refreshRuntimes()])
       break
     case 'setup-pagefile':
-      if (state.setupChecks.some(c => c.id === 'pagefile' && c.fix)) {
-        const ok = await applySetupFix('pagefile')
-        await refreshPcChecks()
-        setNotice(state.setupResults.pagefile, !ok)
-      }
+      // The 1455 notice opens the same reviewed preview as the System row.
+      if (state.setupChecks.some(c => c.id === 'pagefile' && c.review)) await reviewSetupChange('pagefile', false)
       break
+    case 'setup-review':
+    case 'setup-restore': {
+      const id = triggerBtn?.dataset.fix ?? ''
+      if (id === 'pagefile' || id === 'dxr') await reviewSetupChange(id, name === 'setup-restore')
+      break
+    }
     case 'setup-fix': {
       const id = triggerBtn?.dataset.fix ?? ''
       if (id) {
@@ -528,6 +663,7 @@ export {
   openRuntimeFolder,
   refreshPcChecks,
   refreshRuntimes,
+  reviewSetupChange,
   runRuntimeAction,
   runSetupAction,
   systemPage,

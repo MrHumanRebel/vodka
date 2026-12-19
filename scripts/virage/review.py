@@ -263,6 +263,8 @@ def main():
             proof.validate(doc)
             replay(doc, root, cmp)
         proof.atomic(args.out, doc)
+        if args.command == "decide":
+            proof.review_outcome(doc, args.out)
         return 0
     except Exception as exc:
         print(f"INVALID: {exc}", file=sys.stderr)

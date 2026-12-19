@@ -27,7 +27,8 @@ mod tests_contract;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -40,6 +41,8 @@ use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
 struct Launcher {
     base: PathBuf,
     operations: Arc<Mutex<()>>,
+    runtime_batch: Arc<Mutex<(u64, Option<runtimes::InstallBatch>)>>,
+    auto_runtime: Arc<(Mutex<usize>, Condvar)>,
     pc_checks: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
     session: Arc<Mutex<quick_play::Session>>,
@@ -51,12 +54,60 @@ impl Launcher {
         Self {
             base,
             operations: Arc::default(),
+            runtime_batch: Arc::default(),
+            auto_runtime: Arc::default(),
             pc_checks: Arc::default(),
             settings_io: Arc::default(),
             session: Arc::default(),
             runner: process::Runner::default(),
         }
     }
+}
+
+struct AutoRuntimeGuard {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl AutoRuntimeGuard {
+    fn enter(state: &Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let mut active = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        *active += 1;
+        Self { state: Arc::clone(state) }
+    }
+}
+
+impl Drop for AutoRuntimeGuard {
+    fn drop(&mut self) {
+        let mut active = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.state.1.notify_all();
+        }
+    }
+}
+
+fn cancel_and_wait_automatic_runtimes(state: &Launcher, timeout: Duration) -> Reply<()> {
+    {
+        let mut current = state.runtime_batch.lock().unwrap_or_else(|e| e.into_inner());
+        if current.1.as_ref().is_some_and(|lease| lease.automatic)
+            && let Some(active) = current.1.take()
+        {
+            active.cancel();
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut active = state.auto_runtime.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *active > 0 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("Runtimes are still finishing installation. Try Play again in a moment.".into());
+        };
+        let (guard, wait) = state.auto_runtime.1.wait_timeout(active, remaining).unwrap_or_else(|e| e.into_inner());
+        active = guard;
+        if wait.timed_out() && *active > 0 {
+            return Err("Runtimes are still finishing installation. Try Play again in a moment.".into());
+        }
+    }
+    Ok(())
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -256,10 +307,25 @@ fn updater_success_rejects_late_operations_and_cannot_be_thawed_by_a_retry() {
     let change = change_mod(&state, || -> Result<()> { panic!("changed mods") });
     assert_eq!(change.unwrap_err(), frozen);
     assert_eq!(guarded_pc_checks(&state, || ()).unwrap_err(), frozen);
-    let install = runtime_operation(&state, &state.base.join("vodka.exe"), |_| panic!("installed"));
+    let install = runtime_operation(&state, &state.base.join("vodka.exe"), false, |_| panic!("installed"));
     assert_eq!(install.err().unwrap().to_string(), frozen);
     assert!(*state.settings_io.try_lock().unwrap());
     assert!(state.operations.try_lock().is_ok());
+}
+
+#[test]
+fn automatic_runtime_install_only_reserves_the_installation() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::new(temp.path().to_owned());
+    let exe = state.base.join("vodka.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    runtime_operation(&state, &exe, true, |root| {
+        assert!(begin_operation(&state, "busy").is_ok());
+        assert!(instance::lock_install(root).is_err());
+        Ok(())
+    }).unwrap();
+    freeze_for_update(&state, || Ok(())).unwrap();
+    assert!(runtime_operation(&state, &exe, true, |_| panic!("frozen")).is_err());
 }
 
 #[test]
@@ -268,7 +334,7 @@ fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
     let state = Launcher::new(temp.path().to_owned());
     let exe = state.base.join("vodka.exe");
     fs::write(&exe, b"fixture").unwrap();
-    runtime_operation(&state, &exe, |_| {
+    runtime_operation(&state, &exe, false, |_| {
         assert!(!*state.settings_io.try_lock().unwrap());
         assert!(state.operations.try_lock().is_err());
         let update = freeze_for_update(&state, || -> Result<()> { panic!("overlapped install") });
@@ -284,6 +350,7 @@ fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
 
 #[tauri::command]
 fn save_config(
+    app: AppHandle,
     state: State<'_, Launcher>,
     memory: State<'_, window_state::Memory>,
     config: Config,
@@ -291,6 +358,7 @@ fn save_config(
     let _lock = settings_write(&state.settings_io)?;
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
+    window_state::sync_windows_chrome(&app, &config.theme);
     Ok(())
 }
 
@@ -318,6 +386,12 @@ fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> 
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+}
+
+#[tauri::command]
+fn load_vram_observed(data_dir: PathBuf) -> Option<settings::VramObserved> {
+    if !data_dir.is_absolute() { return None; }
+    settings::load_vram_observed(&data_dir)
 }
 
 #[tauri::command]
@@ -389,8 +463,9 @@ fn launch_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
+    let quick_play = config.is_none();
     guarded_start(state, config, |config| {
-        reply(state.runner.start(app, &state.base, config, kind, changes))
+        reply(state.runner.start(app, &state.base, config, kind, changes, quick_play))
     })
 }
 
@@ -399,6 +474,10 @@ fn guarded_start(
     config: Option<Config>,
     start: impl FnOnce(Config) -> Reply<()>,
 ) -> Reply<()> {
+    // Quick-play (--play) bypasses the webview's runtime-auto join flow, so
+    // cancel any background automatic runtime batch and wait briefly for its
+    // install-folder lock to release before acquiring operations/runner locks.
+    cancel_and_wait_automatic_runtimes(state, Duration::from_secs(5))?;
     let (_operation, _settings) =
         begin_operation(state, "Another installation or update is already in progress")?;
     if state.runner.busy() {
@@ -418,11 +497,20 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.runner.stop())
 }
 
+#[derive(Serialize)]
+struct RuntimeStatus {
+    packages: Vec<runtimes::Status>,
+    mismatch: Option<pcsetup::CoreMismatch>,
+}
+
 #[tauri::command]
-async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
+async fn runtime_status(larp_exe: PathBuf) -> Reply<RuntimeStatus> {
     async_runtime::spawn_blocking(move || {
         let root = platform::validate_runtime(&larp_exe).and_then(|_| process::runtime_dir(&larp_exe)).ok();
-        runtimes::list(root.as_deref())
+        RuntimeStatus {
+            packages: runtimes::list(root.as_deref()),
+            mismatch: pcsetup::core_mismatch(&larp_exe),
+        }
     })
     .await
     .map_err(|error| error.to_string())
@@ -431,19 +519,133 @@ async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
 fn runtime_operation(
     state: &Launcher,
     exe: &Path,
+    automatic: bool,
     action: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Vec<runtimes::Status>> {
-    let (_operation, settings) = begin_operation(state, "An installation is already in progress")
-        .map_err(anyhow::Error::msg)?;
-    drop(settings);
-    ensure!(
-        !state.runner.busy(),
-        "Stop the current LARP operation before installing runtimes"
-    );
+    // Background transfers only need the installation lock. Reserving all
+    // launcher operations over network I/O would block profiles and saves.
+    let _operation = if automatic {
+        None
+    } else {
+        let (operation, _settings) = begin_operation(state, "An installation is already in progress")
+            .map_err(anyhow::Error::msg)?;
+        Some(operation)
+    };
+    if state.runner.busy() {
+        return Err(instance::InstallBusy(
+            "Stop the current VODKA operation before installing runtimes".into(),
+        ).into());
+    }
     let root = process::runtime_dir(exe)?;
     let _installation = instance::lock_install(&root)?;
+    if automatic {
+        drop(settings_write(&state.settings_io).map_err(instance::InstallBusy)?);
+    }
     action(&root)?;
     Ok(runtimes::list(Some(&root)))
+}
+
+#[tauri::command]
+fn begin_runtime_batch(state: State<'_, Launcher>, automatic: bool) -> u64 {
+    let mut current = state.runtime_batch.lock().unwrap();
+    if let Some(previous) = current.1.replace(runtimes::InstallBatch::new(automatic)) {
+        previous.cancel();
+    }
+    current.0 += 1;
+    current.0
+}
+
+#[tauri::command]
+fn cancel_runtime_batch(state: State<'_, Launcher>, batch: u64) {
+    let mut current = state.runtime_batch.lock().unwrap();
+    if current.0 == batch && let Some(active) = current.1.take() {
+        active.cancel();
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum RuntimeFailure {
+    Busy,
+    Cancelled,
+    // Preserve localized string errors for explicit repairs and download failures.
+    #[serde(untagged)]
+    Message(String),
+}
+
+fn runtime_failure(error: anyhow::Error, automatic: bool) -> RuntimeFailure {
+    if automatic && error.is::<instance::InstallBusy>() {
+        RuntimeFailure::Busy
+    } else if automatic && error.is::<runtimes::InstallCancelled>() {
+        RuntimeFailure::Cancelled
+    } else {
+        RuntimeFailure::Message(format!("{error:#}"))
+    }
+}
+
+#[test]
+fn runtime_contention_is_retryable_only_for_automatic_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let _held = instance::lock_install(dir.path()).unwrap();
+    let error = || instance::lock_install(dir.path()).unwrap_err();
+    let auto = runtime_failure(error(), true);
+    assert_eq!(serde_json::to_value(auto).unwrap(), serde_json::json!({"kind":"busy"}));
+    let manual = runtime_failure(error(), false);
+    assert_eq!(serde_json::to_value(manual).unwrap(), error().to_string());
+    let permanent = runtime_failure(anyhow::anyhow!("Access denied"), true);
+    assert!(matches!(permanent, RuntimeFailure::Message(_)));
+}
+
+fn claim_runtime_batch(
+    state: &Launcher,
+    automatic: bool,
+    batch: Option<u64>,
+) -> Result<(runtimes::InstallBatch, Option<AutoRuntimeGuard>), RuntimeFailure> {
+    if !automatic && batch.is_none() {
+        return Ok((runtimes::InstallBatch::new(false), None));
+    }
+    let current = state.runtime_batch.lock().unwrap();
+    let lease = current.1.as_ref()
+        .filter(|lease| Some(current.0) == batch && lease.automatic == automatic)
+        .ok_or_else(|| runtime_failure(runtimes::InstallCancelled.into(), automatic))?;
+    // Register before releasing runtime_batch so quick-play cannot cancel
+    // this lease and observe zero active installs between the two steps.
+    let guard = automatic.then(|| AutoRuntimeGuard::enter(&state.auto_runtime));
+    Ok((lease.clone(), guard))
+}
+
+#[test]
+fn cancel_and_wait_automatic_runtimes_cancels_auto_batch_and_waits_for_release() {
+    let state = Launcher::new(PathBuf::from("."));
+    let auto_batch = runtimes::InstallBatch::new(true);
+    let auto_clone = auto_batch.clone();
+    state.runtime_batch.lock().unwrap().1 = Some(auto_batch);
+
+    let (lease, guard) = claim_runtime_batch(&state, true, Some(0)).unwrap();
+    assert_eq!(*state.auto_runtime.0.lock().unwrap(), 1);
+    let waiter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        drop(guard);
+    });
+    assert!(cancel_and_wait_automatic_runtimes(&state, Duration::from_secs(2)).is_ok());
+    waiter.join().unwrap();
+    assert!(auto_clone.remaining().is_err(), "automatic batch should be canceled");
+    let cancelled = runtime_failure(lease.remaining().unwrap_err(), true);
+    assert_eq!(serde_json::to_value(cancelled).unwrap(), serde_json::json!({"kind":"cancelled"}));
+    assert!(matches!(claim_runtime_batch(&state, true, Some(0)), Err(RuntimeFailure::Cancelled)));
+    assert!(matches!(claim_runtime_batch(&state, false, Some(0)), Err(RuntimeFailure::Message(_))));
+
+    // Manual batches are not canceled by automatic quick-play cleanup.
+    let manual_batch = runtimes::InstallBatch::new(false);
+    let manual_clone = manual_batch.clone();
+    state.runtime_batch.lock().unwrap().1 = Some(manual_batch);
+    assert!(cancel_and_wait_automatic_runtimes(&state, Duration::from_millis(50)).is_ok());
+    assert!(manual_clone.remaining().is_ok(), "manual batch must stay active");
+
+    // Timeout returns a specific runtime message when an auto transfer is stuck.
+    let _stuck = AutoRuntimeGuard::enter(&state.auto_runtime);
+    let err = cancel_and_wait_automatic_runtimes(&state, Duration::from_millis(25)).unwrap_err();
+    assert!(err.contains("Runtimes are still finishing installation"), "{err}");
 }
 
 #[tauri::command]
@@ -452,16 +654,21 @@ async fn install_runtimes(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
     id: Option<String>,
-) -> Reply<Vec<runtimes::Status>> {
+    automatic: Option<bool>,
+    batch: Option<u64>,
+) -> Result<Vec<runtimes::Status>, RuntimeFailure> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply(runtime_operation(&state, &larp_exe, |root| {
+        let automatic = automatic.unwrap_or(false);
+        // Keep the guard until runtime_operation has released the installation lock.
+        let (lease, _auto_guard) = claim_runtime_batch(&state, automatic, batch)?;
+        runtime_operation(&state, &larp_exe, automatic, |root| {
             platform::validate_runtime(&larp_exe)?;
-            runtimes::install(&app, root, id.as_deref())
-        }))
+            runtimes::install(&app, root, id.as_deref(), &lease)
+        }).map_err(|error| runtime_failure(error, automatic))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| RuntimeFailure::Message(error.to_string()))?
 }
 
 #[tauri::command]
@@ -474,7 +681,7 @@ async fn import_runtime(
 ) -> Reply<Vec<runtimes::Status>> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply(runtime_operation(&state, &larp_exe, |root| {
+        reply(runtime_operation(&state, &larp_exe, false, |root| {
             platform::validate_runtime(&larp_exe)?;
             runtimes::import(&app, root, &id, &files)
         }))
@@ -564,6 +771,47 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
         drop(settings);
         let root = runtime_root(&state, &config);
         reply(pcsetup::apply(&id, &config, &root))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The exact change a reviewed PC Setup fix would make (`pagefile`, `dxr`),
+/// or its restore. Read-only.
+#[tauri::command]
+async fn pc_setup_preview(state: State<'_, Launcher>, config: Config, id: String, restore: bool) -> Reply<serde_json::Value> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        drop(settings);
+        reply(platform::setup_preview(&id, restore, &config))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Applies a previewed change by its token (one UAC prompt). Only tokens the
+/// preview issued are accepted, once.
+#[tauri::command]
+async fn pc_setup_apply(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    restore: bool,
+    token: String,
+) -> Reply<pcsetup::pagefile::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        drop(settings);
+        if state.runner.busy() {
+            return Err("Stop the game or shader preparation before changing PC settings.".into());
+        }
+        let root = runtime_root(&state, &config);
+        let _installation = reply(instance::lock_setup(&id, &root, &config))?;
+        reply(platform::setup_apply(&id, restore, &token, &config))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -673,6 +921,19 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     platform::startup_error(app, message);
 }
 
+#[tauri::command]
+fn finish_close(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Launcher>,
+) -> Result<bool, String> {
+    if state.runner.busy() || !updater::begin_close() {
+        return Ok(false);
+    }
+    window_state::flush_window(&window.as_ref().window());
+    window.destroy().map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 fn setup_launcher(app: &AppHandle) -> Result<()> {
     let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
     app.manage(Launcher::new(base));
@@ -683,6 +944,16 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
 }
 
 fn main() {
+    // Before any DLL load: never pick up game mod proxies beside the launcher.
+    #[cfg(windows)]
+    platform::dll_search::restrict();
+    // The narrow elevated helper of PC Setup, before any window or
+    // single-instance forwarding.
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(platform::review::HELPER_ARG.as_ref()) {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(platform::review::helper_main(&args));
+    }
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some("--playtest-plan".as_ref()) {
         if let Err(error) = process::export_playtest_plan() {
@@ -717,7 +988,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event
-                && (window.state::<Launcher>().runner.busy() || !updater::begin_close())
+                && (window.state::<Launcher>().runner.busy() || updater::busy())
             {
                 api.prevent_close();
             }
@@ -725,6 +996,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            finish_close,
             platform::check_setup,
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
@@ -737,6 +1009,7 @@ fn main() {
             edit_profile,
             export_profile,
             load_settings,
+            load_vram_observed,
             save_settings,
             load_bindings,
             save_bindings,
@@ -747,6 +1020,8 @@ fn main() {
             runtime_status,
             runtimes::open_runtime_folder,
             first_run::resolve_game_path,
+            begin_runtime_batch,
+            cancel_runtime_batch,
             install_runtimes,
             import_runtime,
             check_update,
@@ -763,6 +1038,8 @@ fn main() {
             open_link,
             pc_checks,
             pc_fix,
+            pc_setup_preview,
+            pc_setup_apply,
             find_saves,
             save_import::commands::import_saves,
             save_import::commands::current_saves,
@@ -774,7 +1051,7 @@ fn main() {
             save_import::commands::open_saves_folder,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("VODKA Launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive

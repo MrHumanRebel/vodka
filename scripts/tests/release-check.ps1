@@ -105,7 +105,7 @@ class Release(Offline):
         prep = recording(1, "prepare")
         prime = recording(2, "prime")
         pair = dict(prime=prime, restart=prime)
-        payload = dict(package=pkg, zip=ref(archive), setup=placeholder, checksums=ref(dist / "SHA256SUMS.txt"),
+        payload = dict(package=pkg, profileLock=f.profile(), zip=ref(archive), setup=placeholder, checksums=ref(dist / "SHA256SUMS.txt"),
                        build=placeholder, prepare=prep, restarts=[pair], prologue=placeholder,
                        comparisons=[placeholder, placeholder], reviews=[placeholder])
         evidence, out = self.root / "input.json", self.root / "release.json"
@@ -344,5 +344,7 @@ unittest.main(argv=["release-check"], verbosity=2)
 '@
 
 if ($MyInvocation.InvocationName -ne '.') {
+    & powershell.exe -NoProfile -File "$PSScriptRoot\collect-release-evidence.ps1"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Invoke-Proof $releaseAdapter ($fixtureAdapter + [Environment]::NewLine + $releaseTests)
 }

@@ -34,7 +34,7 @@ function fixture() {
     values: { frame_generation: '2x' }, pendingSettingWrites: {}, savingCount: 0, configQueue: Promise.resolve(),
     updateSyncPill() {}, flashSaved() {}, updateChrome() {}, redraw() {}, flushPendingWrites() {},
     reportSaveFailure(error) { calls.push(['failure', error]) },
-    definitions: new Map(), search: '', settingsTab: 'game', launchAfter: false, focusAfterStart: false,
+    bindingDefaults: {}, definitions: new Map(), search: '', settingsTab: 'launcher', launchAfter: false, focusAfterStart: false,
     playWhenDone: () => false, updateTopbarLiveChip() {}, updateShaderDrawer() {}, renderPane() {},
     setupChecks: [], setupRevision: 0, setupReport: {}, ready: true, tab: 'Settings',
     document: { getElementById() {}, querySelectorAll() { return [] }, querySelector() {}, body: {}, activeElement: null },
@@ -203,7 +203,7 @@ test('N01/N04 keyboard saves keep the selector mounted and unlock Play on succes
 
 test('N02 Changed counts and row/section resets use the shipped pins without changing title settings', async () => {
   const s = fixture()
-  s.settingsSections = (_, pins) => [{ id: 'game', label: 'Game', keys: pins.map(key => 'runner-' + key) }]
+  s.settingsSections = (_, pins) => [{ id: 'launcher', label: 'Launcher', keys: pins.map(key => 'runner-' + key) }]
   const changed = () => [...s.changedSettings(s.settingsSections(null, s.pinKeys))]
   assert.deepEqual(changed(), [])
   await s.editRunner('frame_rate', '30')

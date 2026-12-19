@@ -24,7 +24,7 @@ async function open(startupStatus, duringLoad = []) {
       for (const payload of duringLoad) listeners.get('process-status')({ payload })
     },
     tab: 'Play', telemetry: {}, window: { addEventListener() {}, setTimeout() {} },
-    mountShell() {}, wireEvents() {}, applyThemeToDocument() {}, applyUiScale() {},
+    mountShell() {}, startBootSplash() {}, playBrandIntro() {}, wireEvents() {}, applyThemeToDocument() {}, applyUiScale() {},
     renderPane() { mounted = true }, syncWindowMaxState() {}, drawUpdateUi() {},
     refreshReady() {}, refreshSettings() {}, refreshBindings() {}, refreshSetup() {},
     async detectHardware() {}, resetLiveMetrics() {},
@@ -63,4 +63,27 @@ test('an exit during UI startup wins over an active snapshot, with no dropped or
   assert.deepEqual(chrome, [running, failure, running])
   assert.deepEqual((await open(failure, [failure])).chrome, [failure])
   assert.deepEqual((await open(null)).chrome, [])
+})
+
+test('Dawn waits for bootstrap even after the animation and a slow startup', () => {
+  const functions = ['startBootSplash', 'scheduleSplashDismiss', 'dismissSplashNow', 'playBrandIntro']
+  const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && functions.includes(node.name?.text))
+  let now = 0
+  const timers = []
+  const classes = []
+  const splash = { classList: { add: name => classes.push(name) }, addEventListener() {}, remove() {} }
+  const app = {
+    splashDismissRequested: false, splashDismissed: false, splashStartedAt: null,
+    el: () => splash, performance: { now: () => now }, requestAnimationFrame: cb => cb(),
+    document: { visibilityState: 'visible' }, window: { setTimeout: (cb, delay) => timers.push({ cb, delay }) },
+  }
+  new Script(launcherScript(handlers.map(node => node.getText()).join('\n'))).runInNewContext(app)
+  app.startBootSplash()
+  now = 5000
+  for (const timer of timers.splice(0)) if (timer.delay <= now) timer.cb()
+  assert.deepEqual(classes, ['is-playing'])
+  app.playBrandIntro()
+  assert.equal(timers[0].delay, 0)
+  timers[0].cb()
+  assert.deepEqual(classes, ['is-playing', 'is-leaving'])
 })

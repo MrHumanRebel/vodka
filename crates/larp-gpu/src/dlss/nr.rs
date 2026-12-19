@@ -63,6 +63,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -250,6 +251,9 @@ pub fn clean_exit(code: u32) {
         {
             session_error("Cannot clear the NR session marker", e);
         }
+        if let Some(session) = crate::pipeline::evidence::session() {
+            session.end();
+        }
     }
 }
 
@@ -391,6 +395,10 @@ fn failure_status(why: &str) -> String {
     }
 }
 
+// F10 has one 74-column row. The log gives the full warning (#2435, #3756).
+const DIRECT_PAUSE: &str =
+    "openNR paused: MFG Unlocker GPU hang risk. Force: LARP_NR_DIRECT_LEGACY=1";
+
 /// The latest frame determines status. A cumulative count cannot establish
 /// that a new resolution or a resumed scene actually evaluated.
 pub fn status() -> String {
@@ -402,7 +410,7 @@ pub fn status() -> String {
     }
     match PAUSE.load(Relaxed) {
         MEMORY => return "Paused for GPU memory. Waiting for 300 stable frames.".into(),
-        DIRECT => return "Paused: openNR conflicts with DLSS FG and MFG Unlocker.".into(),
+        DIRECT => return DIRECT_PAUSE.into(),
         _ => {}
     }
     if !crate::dlss::on() {
@@ -892,7 +900,8 @@ fn pause(reason: u32) {
         match reason {
             MEMORY => tracing::warn!("DLSS neural rendering: paused for GPU memory pressure"),
             DIRECT => tracing::warn!(
-                "DLSS neural rendering: paused for openNR with DLSS FG and MFG Unlocker"
+                "DLSS neural rendering: openNR paused to avoid a known GPU hang with DLSS FG \
+                 and MFG Unlocker (#2435/#3756). Set LARP_NR_DIRECT_LEGACY=1 at your own risk."
             ),
             _ => tracing::info!("DLSS neural rendering: resuming with fresh guides"),
         }
@@ -1010,7 +1019,7 @@ impl State {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         let Some(finished) = reap_completed(finished, &mut self.retiring) else {
-            crate::host::fail(format_args!(
+            crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!(
                 "DLSS neural rendering: device removed while checking the submission fence"
             ));
         };
@@ -1098,7 +1107,7 @@ impl State {
         // The queue may have accepted the list before signalling failed:
         // what it names cannot be let go without the fence.
         if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
-            crate::host::fail(format_args!(
+            crate::host::fail_hr(error.code(), format_args!(
                 "DLSS neural rendering: a submitted list could not be tracked ({error})"
             ));
         }
@@ -1746,6 +1755,9 @@ mod tests {
 
     #[test]
     fn only_the_exact_direct_override_is_accepted() {
+        assert!(DIRECT_PAUSE.len() <= 74);
+        assert!(DIRECT_PAUSE.contains("MFG Unlocker GPU hang risk"));
+        assert!(DIRECT_PAUSE.contains("LARP_NR_DIRECT_LEGACY=1"));
         assert!(direct_override(Some("1")));
         for value in [None, Some(" 1 "), Some("true"), Some("on"), Some("0")] {
             assert!(!direct_override(value));

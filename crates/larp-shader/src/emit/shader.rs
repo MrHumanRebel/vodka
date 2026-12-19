@@ -1215,6 +1215,8 @@ impl Shader {
                             (6, _) => "class.Texture1DArray<vector<float, 4> >",
                             (7, 5) => "class.Texture2DArray<vector<uint, 4> >",
                             (7, _) => "class.Texture2DArray<vector<float, 4> >",
+                            (9, 5) => "class.TextureCubeArray<vector<uint, 4> >",
+                            (9, _) => "class.TextureCubeArray<vector<float, 4> >",
                             (10, 5) => "class.Buffer<vector<uint, 4> >",
                             _ => "class.Buffer<vector<float, 4> >",
                         };

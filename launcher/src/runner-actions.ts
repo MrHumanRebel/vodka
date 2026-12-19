@@ -161,6 +161,7 @@ export async function runRunnerAction(action: string): Promise<void> {
     config = JSON.stringify(state.config)
     if (compiler) {
       // Split installation and recheck so the UI can announce each phase.
+      if (state.runtimeAuto?.active) await state.runtimeAuto.stop()
       await installCompiler(true)
       installed = t('Shader compiler installed.') + ' '
       state.setupBusy = 'runner-check'
@@ -188,6 +189,7 @@ export async function runRunnerAction(action: string): Promise<void> {
       }
     }
     views.updateChrome()
+    state.runtimeAuto?.settled()
     if (restore && document.activeElement === document.body) document.getElementById('runner-' + action)?.focus({ preventScroll: true })
   }
 }

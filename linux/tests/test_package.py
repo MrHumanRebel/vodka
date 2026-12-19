@@ -21,8 +21,9 @@ SHADERS = (
 )
 FILES = (
     "LICENSE", "CHANGELOG.md", "README.md", "vodka.exe",
+    "licenses/Archivo-OFL.txt",
     "licenses/D3D12MA-LICENSE.txt", "licenses/D3D12MA-NOTICES.txt",
-    "licenses/VI-Ultrawide-CREDITS.txt", "linux/README.md",
+    "licenses/NIS-LICENSE.txt", "licenses/VI-Ultrawide-CREDITS.txt", "linux/README.md",
     "linux/common.sh", "linux/run.sh", "linux/setup.sh", *SHADERS,
 )
 
@@ -169,7 +170,8 @@ class PackageTests(unittest.TestCase):
 
     def test_incomplete_input_preserves_previous_release(self):
         self.output.write_bytes(b"previous")
-        for path in (self.portable / SHADERS[1], self.portable / "vodka.exe", self.launcher):
+        for path in (self.portable / SHADERS[1], self.portable / "licenses/Archivo-OFL.txt",
+                     self.portable / "vodka.exe", self.launcher):
             with self.subTest(path=path):
                 data = path.read_bytes()
                 path.unlink()

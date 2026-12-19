@@ -129,11 +129,45 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
+    resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+/// The backend Auto would use with the runtimes already prepared for this run.
+pub fn default_upscaler() -> u32 {
+    evidence_upscaler(None, false)
+}
+
+fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
+    match requested {
+        DEFAULT => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),
+        u if available(u) => u,
         _ => OWN,
     }
+}
+
+#[test]
+fn evidence_resolves_auto_and_explicit_backends_like_play() {
+    assert_eq!(resolve_upscaler(DEFAULT, |_| true), DLSS);
+    assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR), FSR);
+    assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), OWN);
+    assert_eq!(resolve_upscaler(DLSS, |u| u == FSR), OWN);
+    assert_eq!(resolve_upscaler(XESS, |u| u == XESS), XESS);
+    assert_eq!(resolve_upscaler(OWN, |_| true), OWN);
+}
+
+// Play has already probed the runtimes. Full only needs to probe the
+// requested candidates, once, after offline preparation has finished.
+pub(crate) fn evidence_upscaler(requested: Option<u32>, offline: bool) -> u32 {
+    if !wanted() || NOT_USED.get().is_some() {
+        return OWN;
+    }
+    resolve_upscaler(requested.unwrap_or(DEFAULT), |u| {
+        ready(u) || (offline && match u {
+            DLSS => prepare().is_ok(),
+            FSR => crate::fsr::prepare().is_ok(),
+            _ => false,
+        })
+    })
 }
 
 /// The settled output, only after the host has enlarged the write-combined
@@ -288,9 +322,9 @@ pub fn status() -> String {
             said.push("Series S native mode unavailable. Using Quality.".to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS answers.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
-            XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
+            DLSS => said.push("DLSS is active.".to_owned()),
+            FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
+            XESS => said.push(crate::xess::version().map_or("XeSS is active.".to_owned(), |v| format!("XeSS {v} is active."))),
             _ => {}
         },
     }
@@ -1580,9 +1614,11 @@ enum SrBackoff {
 static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
 
 impl SrBackoff {
+    const RECREATE_WINDOW: Duration = Duration::from_secs(15);
+
     fn created(&mut self, started: Instant) {
         if let Self::Released(released) = *self && let Some(elapsed) = started.checked_duration_since(released) {
-            if elapsed < Duration::from_secs(15) {
+            if elapsed < Self::RECREATE_WINDOW {
                 *self = Self::Disabled;
                 tracing::info!("DLSS: SR needed again soon after release, keeping it resident for this session");
             } else {
@@ -1649,6 +1685,18 @@ fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRe
 
 fn prewarm_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+}
+
+// A fresh RR context can briefly have room for a standby just after we
+// released SR. Creating it now would disable auto-release for the whole
+// session without a single SR fallback. Real SR requests bypass this gate.
+fn should_prewarm_sr(budget: u64, used: u64, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
+    if !prewarm_room(budget, used) {
+        return false;
+    }
+    let state = backoff.lock().unwrap_or_else(|e| e.into_inner());
+    !matches!(*state, SrBackoff::Released(at)
+        if now.saturating_duration_since(at) < SrBackoff::RECREATE_WINDOW)
 }
 
 // Only the feature changes on success. A prior refusal belongs to the
@@ -2077,7 +2125,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
-                            && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+                            && crate::cardmem::fresh_figures().is_some_and(|m| {
+                                should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF)
+                            })
                         {
                             let standby = {
                                 let _held = lock();
@@ -2661,6 +2711,58 @@ mod tests {
                 backoff.get_mut().unwrap().created(released + Duration::from_secs(60));
                 assert!(!run(released + Duration::from_secs(120), &backoff));
             }
+        }
+    }
+
+    #[test]
+    fn sr_standby_after_rr_reset_does_not_disarm_idle_release() {
+        let start = Instant::now();
+        let gb = 1u64 << 30;
+        let mut backoff = Mutex::new(SrBackoff::Armed);
+        let mut idle = SrIdle::default();
+        // 12 GiB card, 11 GiB budget. RR stays active and room runs low.
+        for n in 1..=4 {
+            let now = start + Duration::from_secs(n - 1);
+            let released = idle.after_rr(n, None, now, &backoff, || {
+                super::keep_sr_room(11 * gb, 10 * gb + 1)
+            });
+            assert_eq!(released, n == 4);
+        }
+        let released = start + Duration::from_secs(3);
+        // Replacing the RR context briefly restores 2 GiB of headroom.
+        // No frame has actually needed SR since the release.
+        let reset = released + Duration::from_secs(1);
+        if super::should_prewarm_sr(11 * gb, 9 * gb, reset, &backoff) {
+            backoff.get_mut().unwrap().created(reset);
+        }
+        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Released(_)));
+    }
+
+    #[test]
+    fn sr_standby_resumes_at_the_recreation_boundary_and_keeps_budget_checks() {
+        let start = Instant::now();
+        let gb = 1u64 << 30;
+        let allowed = |state, ms, used| {
+            super::should_prewarm_sr(11 * gb, used, start + Duration::from_millis(ms), &Mutex::new(state))
+        };
+        assert!(allowed(SrBackoff::Armed, 0, 9 * gb));
+        assert!(allowed(SrBackoff::Disabled, 0, 9 * gb));
+        assert!(!allowed(SrBackoff::Released(start), 14_999, 9 * gb));
+        assert!(allowed(SrBackoff::Released(start), 15_000, 9 * gb));
+        assert!(!allowed(SrBackoff::Released(start), 15_000, 9 * gb + 1));
+    }
+
+    #[test]
+    fn real_sr_fallback_still_disarms_auto_release_and_respects_explicit_keep() {
+        let released = Instant::now();
+        let mut backoff = Mutex::new(SrBackoff::Released(released));
+        let now = released + Duration::from_millis(14_999);
+        assert!(!super::should_prewarm_sr(11 << 30, 9 << 30, now, &backoff));
+        // A successful real SR request still reports creation directly.
+        backoff.get_mut().unwrap().created(now);
+        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Disabled));
+        for keep in [true, false] {
+            assert_eq!(SrIdle::default().after_rr(1, Some(keep), now, &backoff, || unreachable!()), !keep);
         }
     }
 

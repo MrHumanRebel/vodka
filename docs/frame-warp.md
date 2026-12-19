@@ -1,8 +1,8 @@
 # Frame Warp experiments
 
-VODKA uses NVIDIA NGX directly for Frame Warp. It looks for the optional `nvngx_latewarp.dll` at startup (available as a 1-click SHA-256-verified download in the launcher under **System -> Get Runtimes**, or via `scripts/get-runtimes.ps1 -Components DLSSLATEWARP`). The Streamline Latewarp bridge is unnecessary.
+VODKA uses NVIDIA NGX directly for Frame Warp. It looks for the optional `nvngx_latewarp.dll` at startup (available as a 1-click SHA-256-verified download in the launcher under **System → Runtimes**, or via `scripts/get-runtimes.ps1 -Components DLSSLATEWARP`). The Streamline Latewarp bridge is unnecessary.
 
-Frame Warp stays off by default. Turn it on with `frame_warp = on` in `settings.ini` or live in F10 under Picture. It needs an NVIDIA RTX card, `nvngx_latewarp.dll` in `dlss/` or `streamline/` (or beside `vodka.exe`) and an active upscaler. It works alone and, experimentally, with DLSS Frame Generation. FSR and XeSS frame generation take no distortion field, so the warp pauses while either runs. `frame_warp_reach` (F10, 1.0 to 4.0 degrees, default 1.9) caps the turn per frame before the third-person, vehicle, frame-rate and zoom limits. Values above 1.9 leave NGX's clean single-pass gather kernel and can smear screen edges.
+Frame Warp stays off by default. Turn it on with `frame_warp = on` in `settings.ini` or use **F10 → Graphics → Reflex Frame Warp** while playing. It needs an NVIDIA RTX GPU, `nvngx_latewarp.dll` in `dlss/` or `streamline/` (or beside `vodka.exe`) and an active upscaler. It works alone and, experimentally, with DLSS Frame Generation. FSR and XeSS frame generation take no distortion field, so the warp pauses while either runs. **F10 → Advanced → Frame Warp reach** (`frame_warp_reach`, 1.0 to 4.0 degrees, default 1.9) caps the turn per frame before the third-person, vehicle, frame-rate and zoom limits. Values above 1.9 leave NGX's clean single-pass gather kernel and can smear screen edges.
 
 ## Attribution
 
@@ -34,26 +34,26 @@ At startup the log records the effective values in a `frame warp: effective tuni
 The warp turns each frame by the camera motion that arrives after the frame's input snapshot. A newer validated viewport from the render thread takes precedence. The remaining motion comes from the input device that last moved.
 
 - **Stick.** The title eases and accelerates its stick camera, so no fixed gain follows it. The predictor instead uses the title camera's measured angular rate. The rate is smoothed over about 0.27 s below 4 deg/s and about 0.037 s above 40 deg/s. Each axis scales it by the current stick deflection against its mean over the last frame, capped at 1.25. Releasing or reversing an axis, a deflection below 0.02, a stick report older than 50 ms or a camera rate older than 150 ms predicts nothing. The stick needs no calibration.
-- **Mouse.** The online calibrator learns the scale from the camera's own turns. Its weight eases in and out, so trust gained or lost on one frame cannot shake the prediction. Two or fewer unconsumed counts use the mouse's rate over its recent reports, which reads a slow pan evenly. Eight or more counts use the exact counts, which keeps flicks immediate. Values in between blend the two. Until the scale is known, F9 and F10 report that the mouse is calibrating.
+- **Mouse.** The online calibrator learns the scale from the camera's own turns. Its weight eases in and out, so trust gained or lost on one frame cannot shake the prediction. Two or fewer unconsumed counts use the mouse's rate over its recent reports, which reads a slow pan evenly. Eight or more counts use the exact counts, which keeps flicks immediate. Values in between blend the two. The full F9 overlay shows when the mouse is calibrating.
 - **Timing.** Each prediction is normalized to the smoothed time from input to warp. A warp that runs a few milliseconds early or late therefore leads by the usual amount. Turns slower than 1 deg/s fade out completely, and turns from 4 deg/s apply fully. The lead from very slow turns is not visible, but its jitter is.
 
 A camera cut, look lock, menu, view switch or missed present clears the camera rate, stick mean, frame time, timing estimate, correction, orbit and mouse calibration.
 
 ## Status
 
-F10 and the expanded F9 panel report why the warp is or is not running:
+With Frame Warp enabled, press **F9** until the full overlay appears. Check the Frame Warp status.
 
 | F9 | Meaning |
 | --- | --- |
-| `Reflex 2` with input age and GPU time | Warping. |
-| `Reflex 2 ready` | Armed. The camera is still. |
-| `calibrating mouse` | Mouse input is in use and its scale is not yet known. |
-| `no latewarp DLL` | `nvngx_latewarp.dll` was not found. |
-| `NGX failed` | NGX or feature 15 failed. This stays for the session. See the log. |
-| `FG unsupported` | FSR or XeSS frame generation is running. |
-| `off with FG (env)` | DLSS-G is running and `LARP_FRAME_WARP_WITH_FG=0`. |
-| `field refused` | Streamline refused the distortion field. The warp pauses under DLSS-G until a resize. |
-| `off: stretched` | The picture is stretched to the window, which bypasses the warp. |
+| Angle in degrees, **Input age** and **Warp GPU time** | Warping. |
+| `Ready` | Armed. The camera is still. |
+| `Calibrating mouse` | Mouse input is in use and its scale is not yet known. |
+| `Missing Frame Warp library` | `nvngx_latewarp.dll` was not found. |
+| `NVIDIA feature failed` | NGX or feature 15 failed. This stays for the session. See the log. |
+| `Incompatible frame generation` | FSR or XeSS frame generation is running. |
+| `Off with frame generation` | DLSS-G is running and `LARP_FRAME_WARP_WITH_FG=0`. |
+| `Warp rejected` | Streamline refused the distortion field. The warp pauses under DLSS-G until a resize. |
+| `Off while stretched` | The picture is stretched to the window, which bypasses the warp. |
 
 ## Frame generation
 
@@ -74,4 +74,4 @@ cargo test --locked --offline -p larp-gpu --lib framewarp::field::tests::gpu_rot
 
 The second command requires an NVIDIA D3D12 adapter. It checks both directions at every texel and checks for stale offsets on the next frame. It runs independently of the game and DLSS-G.
 
-For live checks, use the same camera turns, input device and resolution with one change per run. Compare controller slow, medium and fast pans, abrupt stops, reversals, vehicles and aiming. Compare mouse slow pans and flicks. Inspect HUD stability, screen edges, near characters, rapid direction reversals and stops. Test resizing, Alt-Tab, toggling Frame Warp and generation in F10, and repeated changes in render size. Remove `nvngx_latewarp.dll` to check the failure status. Record allocation pressure and verify that generation resumes after a rejected frame. Check generation on a supported RTX 40 or newer card. Measure input-to-display latency independently. The F9 GPU timer covers the warp and any padding. It excludes the subsequent field pass and cannot measure end-to-end latency.
+For live checks, use the same camera turns, input device and resolution with one change per run. Compare controller slow, medium and fast pans, abrupt stops, reversals, vehicles and aiming. Compare mouse slow pans and flicks. Inspect HUD stability, screen edges, near characters, rapid direction reversals and stops. Test resizing, Alt-Tab, toggling **Reflex Frame Warp** and **Frame generation** under **F10 → Graphics**, and repeated changes in render size. Remove `nvngx_latewarp.dll` to check the failure status. Record allocation pressure and verify that generation resumes after a rejected frame. Check generation on a supported RTX 40 or newer card. Measure input-to-display latency independently. The F9 GPU timer covers the warp and any padding. It excludes the subsequent field pass and cannot measure end-to-end latency.

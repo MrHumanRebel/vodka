@@ -3,9 +3,10 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { recordOutcome, finishTask, reportEvent } from '../outcomes.mjs'
+import { recordOutcome, finishTask, reportEvent, terminalEvent } from '../outcomes.mjs'
 
 const event = { kind: 'review', task: 'repo/pr/1928/review', revision: 'a'.repeat(40), verification: 'passed' }
 function log(t) {
@@ -90,4 +91,57 @@ test('report identity follows immutable subjects, independent of envelope clock,
   assert.equal(rows()[2].revision, release.payload.package.revision)
   assert.equal(rows()[2].verification, 'failed')
   assert.ok(rows().every(r => r.outcome === 'unknown'))
+})
+
+test('terminal callbacks retain an implementation, reviews and subsequent revert of one revision', async t => {
+  const { write, rows, file } = log(t)
+  const input = { ...event, terminal: true, actor: { model: 'model-a', harness: 'host' },
+    operationKey: 'private operation body', evidenceSha256: 'b'.repeat(64) }
+  for (const [operation, disposition] of [['implementation', undefined], ['review', 'accepted'],
+    ['review', 'rejected'], ['revert', 'reverted']]) {
+    const callback = terminalEvent({ ...input, operation, disposition })
+    assert.equal(await write(callback), true)
+    assert.equal(await write(callback), false)
+  }
+  assert.deepEqual(rows().map(x => x.outcome), ['unknown', 'accepted', 'rejected', 'reverted'])
+  assert.ok(rows().every(x => x.revision === event.revision && x.model === 'model-a' &&
+    x.harness === 'host' && x.evidenceSha256 === input.evidenceSha256))
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /operation body/)
+  assert.throws(() => terminalEvent({ ...input, operation: 'review', revision: undefined }))
+  assert.equal(await write({ outcome: 'accepted' }), true)
+  assert.equal(await write({ outcome: 'reverted' }), true)
+})
+
+test('a corrected visual decision for the same bundle is distinct from a retry', async t => {
+  const { write, rows } = log(t)
+  const decision = (verification, digest) => terminalEvent({ ...event, terminal: true,
+    operation: 'review', operationKey: 'bundle-1', verification, evidenceSha256: digest.repeat(64) })
+  assert.equal(await write(decision('passed', 'a')), true)
+  assert.equal(await write(decision('failed', 'b')), true)
+  assert.equal(await write(decision('failed', 'B')), false)
+  assert.deepEqual(rows().map(row => row.verification), ['passed', 'failed'])
+})
+
+test('stdin terminal callback records explicit dispositions only in an isolated private log', t => {
+  const { file, rows } = log(t)
+  if (process.platform !== 'win32' || !/^F:[\\/]/i.test(file)) return t.skip('requires private F: temp')
+  const env = { ...process.env, VODKA_OUTCOMES_PATH: file, VODKA_MODEL: 'model-a', VODKA_HARNESS: 'host' }
+  for (const key of ['CI', 'NODE_TEST_CONTEXT', 'VODKA_EVIDENCE_FIXTURE', 'VODKA_FIXTURE',
+    'VODKA_DRY_RUN', 'VODKA_OUTCOMES_DISABLED']) delete env[key]
+  const script = fileURLToPath(new URL('../outcomes.mjs', import.meta.url))
+  const callback = fields => {
+    const input = JSON.stringify({ ...event, terminal: true, operation: 'review', operationKey: 'private',
+      evidenceSha256: 'c'.repeat(64), ...fields })
+    const child = spawnSync(process.execPath, [script, '--terminal'], { input, env, encoding: 'utf8' })
+    assert.equal(child.status, 0, child.stderr)
+    assert.equal(child.stderr, '')
+  }
+  callback({ pending: true })
+  assert.equal(existsSync(file), false)
+  callback({ verification: 'failed' })
+  callback({ disposition: 'rejected' })
+  callback({ disposition: 'rejected' })
+  callback({ operation: 'revert', disposition: 'reverted' })
+  assert.deepEqual(rows().map(x => x.outcome), ['unknown', 'rejected', 'reverted'])
+  assert.ok(rows().every(x => x.model === 'model-a' && x.harness === 'host'))
 })

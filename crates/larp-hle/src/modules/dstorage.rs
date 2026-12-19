@@ -749,6 +749,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                 (primary, burst_workers_for(base, primary, ecores))
             }
         };
+        let guard = starvation_guard(
+            std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
+            parallelism,
+            ecores,
+            explicit.is_some(),
+        );
         let mut slot = 0;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
             let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
@@ -757,7 +763,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 .name(name)
                 .spawn(move || {
                     READER_SLOT.set(reader);
-                    work(scheduler, helper, reader.0);
+                    work(scheduler, helper, reader.0, guard && guard_reader(helper, reader.0, workers));
                 })
                 .is_ok();
             slot += usize::from(started);
@@ -826,9 +832,29 @@ enum ReadBoost {
     Urgent,
 }
 
+// The automatic shared-core pool alone needs a priority escape. Respect
+// configured worker counts and dedicated background placement.
+fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool) -> bool {
+    !explicit && threads <= 12 && ecores == 0
+        && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+// Reader slots count successful spawns, so the first helper always follows
+// the last primary even if an earlier spawn failed.
+fn guard_reader(burst: bool, reader: usize, primaries: usize) -> bool {
+    reader == if burst { primaries } else { 0 }
+}
+
 impl ReadBoost {
-    fn for_read(burst: bool, waiting: usize, class: usize, age: Duration, stream_yield: bool) -> Self {
-        if stream_yield && (age >= Duration::from_millis(30) || class >= 2 && age >= Duration::from_millis(10)) {
+    fn for_read(burst: bool, waiting: usize, class: usize, age: Duration, stream_yield: bool, guard: bool) -> Self {
+        // Preserve the legacy opt-in thresholds and both of its helpers.
+        // Queue depth alone must never put a reader above normal.
+        let urgent = if stream_yield {
+            age >= Duration::from_millis(30) || class >= 2 && age >= Duration::from_millis(10)
+        } else {
+            guard && (age >= Duration::from_millis(25) || class >= 2 && age >= Duration::from_millis(8))
+        };
+        if urgent {
             Self::Urgent
         } else if burst || waiting >= 8 || age >= Duration::from_millis(4) {
             Self::Normal
@@ -866,7 +892,7 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
 }
 
 /// Run the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
+fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) {
     crate::modules::placement::bind_background_ecores(true);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
@@ -887,7 +913,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
     loop {
-        let mut job = match lanes.start_for(burst, &scheduler.work) {
+        let mut job = match lanes.start_for(burst, guard, &scheduler.work) {
             Some(job) => job,
             None => {
                 if current != base {
@@ -902,7 +928,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
                     }
                     // Avoid spinning when the OS rejects demotion; retry on the
                     // next wake/job while keeping `current` accurate.
-                    if let Some(next) = lanes.start_for(burst, &scheduler.work) {
+                    if let Some(next) = lanes.start_for(burst, guard, &scheduler.work) {
                         next
                     } else {
                         lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
@@ -962,11 +988,11 @@ impl Lanes {
     /// threshold or a High/Realtime lane (`class >= 2`) is waiting while the
     /// primary workers are occupied. Declining due to low load must not mark
     /// staging as starved or count a refusal.
-    fn start_for(&mut self, burst: bool, work: &Condvar) -> Option<Job> {
+    fn start_for(&mut self, burst: bool, guard: bool, work: &Condvar) -> Option<Job> {
         if burst && !self.burst_needed() {
             return None;
         }
-        let job = self.start_read(burst)?;
+        let job = self.start_read(burst, guard)?;
         if !burst {
             self.busy_primaries += 1;
             // A helper can wake on submit, see an idle primary, and sleep
@@ -990,7 +1016,7 @@ impl Lanes {
 
     #[cfg(test)]
     fn start(&mut self) -> Option<Job> {
-        self.start_for(false, &Condvar::new())
+        self.start_for(false, false, &Condvar::new())
     }
 
     /// Starts the next read of the class with the least virtual time, from
@@ -1000,7 +1026,7 @@ impl Lanes {
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
-    fn start_read(&mut self, burst: bool) -> Option<Job> {
+    fn start_read(&mut self, burst: bool, guard: bool) -> Option<Job> {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
@@ -1010,13 +1036,11 @@ impl Lanes {
         // A full worker probe must never transfer one request's wait to a
         // different lane. Serve fronts at the bypass bound first, breaking
         // ties by the same weighted order as ordinary work.
-        let mut waiting = 0;
         let ((can_bypass, _), winner, bytes) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, ..) = l.reads.front()?;
-                waiting += l.reads.len();
                 let order = (l.bypasses < MAX_HOL_BYPASS, key(l, *seq));
                 Some((order, id, staging_bytes(req)))
             })
@@ -1074,7 +1098,9 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        let (_, stream_yield) = self.publish_pressure();
+        // No other lane can change under the scheduler lock. The queue
+        // depth before this pop is exactly one above the published depth.
+        let (remaining, stream_yield) = self.publish_pressure();
         Some(Job {
             lane: id,
             seq,
@@ -1083,7 +1109,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: ReadBoost::for_read(burst, waiting, class, submitted.at.elapsed(), stream_yield),
+            boost: ReadBoost::for_read(burst, remaining + 1, class, submitted.at.elapsed(), stream_yield, guard),
         })
     }
 
@@ -1107,10 +1133,12 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns whether any lane has
+    /// reads waiting, including the ones just added. Status entries are
+    /// completed here or by a finishing read.
+    fn submit(&mut self, id: u64) -> bool {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return self.reads_waiting();
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -1122,7 +1150,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return self.reads_waiting();
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -1152,13 +1180,21 @@ impl Lanes {
         batch.limit = lane.room();
         drop(batch);
         lane.flush();
-        stats::depth(self.publish_pressure().0);
+        let (waiting, _) = self.publish_pressure();
+        stats::depth(waiting);
+        waiting != 0
+    }
+
+    /// Whether any lane has a submitted read no worker has started: work a
+    /// woken worker could take (or, short of staging, record as starved).
+    fn reads_waiting(&self) -> bool {
+        self.lanes.values().any(|l| !l.reads.is_empty())
     }
 
     // The scheduler lock already serializes lane fronts. Publish only scalars,
     // never call into the GPU device or take a second queue lock here.
-    // Return queue depth and the GPU scheduler's cached opt-in together so
-    // readers and translators always use the same streaming policy.
+    // Always forward pressure. The GPU owns its publication policy and
+    // returns the legacy yield switch. The reader guard never enables shedding.
     fn publish_pressure(&self) -> (usize, bool) {
         let mut waiting = 0;
         let mut oldest = None;
@@ -1584,12 +1620,33 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
-    lanes.submit(id);
-    // Workers recheck the lane predicate under this lock. Release it first
-    // so a woken worker can start a read without contending with Submit.
-    drop(lanes);
-    scheduler.work.notify_all();
+    scheduler.submit_explicit(id);
+}
+
+impl Scheduler {
+    /// The title's own Submit: the batch goes to the workers through
+    /// [`Lanes::submit`] (flush, clocks and pressure as for any submit),
+    /// and the workers are woken unless the batch added no read and no
+    /// read waits on any lane. Returns whether it woke them.
+    ///
+    /// Skipping that empty wake is adapted from recompdev/tequila v0.3.0
+    /// (49973e7, GPL-3.0), after larp-more-better (GPL-3.0-or-later),
+    /// narrowed to the explicit Submit: a full queue's automatic submit
+    /// ([`Scheduler::enqueue`]) always wakes. A status-only batch has
+    /// nothing for a worker to start: its entries are written by
+    /// [`Lane::flush`] here or by the finish of an earlier read, which has
+    /// its own wakes. A backlog keeps the broadcast.
+    fn submit_explicit(&self, id: u64) -> bool {
+        let mut lanes = self.lock();
+        let wake = lanes.submit(id);
+        // Workers recheck the lane predicate under this lock. Release it first
+        // so a woken worker can start a read without contending with Submit.
+        drop(lanes);
+        if wake {
+            self.work.notify_all();
+        }
+        wake
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1666,6 +1723,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if matches!(into, None | Some(Destination::Refused)) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
+        // A mip hold pins private, unguarded memory until landed(). A
+        // failed read may write a prefix, but landed(false) discards the
+        // entire buffer. Keep range validation and the exact-read retries.
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            check_file_range(request)?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if !out.is_empty() {
+                        read_into(request, out)?;
+                    }
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain);
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1727,6 +1799,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let source = unpacked_source(request, bc)?;
     if let Some(miss) = miss {
         let entry = miss.serve(request, source)?;
+        if let inflate_cache::Entry::Decoded(bytes) = &entry {
+            // The RAM cache already owns the verified prefix. Give the
+            // disk writer a share only after the destination succeeded.
+            let result = write_decoded(request, into, None, |out| entry.fill(request, out))?;
+            if let Some(store) = wanted
+                && let Some(kept) = stats::timed(Phase::Store, || store.keep_shared(bytes))
+            {
+                store.put(kept);
+            }
+            return Ok(result);
+        }
         return write_decoded(request, into, wanted, |out| entry.fill(request, out));
     }
     write_decoded(request, into, wanted, |out| unpack(request, bc, tables, &source, out))
@@ -1946,15 +2029,11 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// Reads `request.source`'s file for `source_size` bytes at `offset`.
-///
-/// The range is checked against the file's length first: a request past the
-/// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
-/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
-    let size = request.source_size as usize;
-    if size == 0 {
-        return Scratch::read(0).map_err(|_| E_OUTOFMEMORY);
+/// Reject past-EOF and overflowing ranges before writing mip memory or
+/// allocating scratch (a title request can be as large as u32::MAX).
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    if request.source_size == 0 {
+        return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1972,6 +2051,16 @@ fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
         .is_none_or(|end| end > file_len)
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
+    }
+    Ok(())
+}
+
+/// Reads `request.source`'s file for `source_size` bytes at `offset`.
+fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
+    check_file_range(request)?;
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Scratch::read(0).map_err(|_| E_OUTOFMEMORY);
     }
     let mut bytes = Scratch::read(size)
         .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
@@ -2245,7 +2334,7 @@ mod queue_tests {
         let mut lanes = test_lanes(STAGING);
         lanes.lanes.insert(1, Lane::new(0, 8));
         push_read(&mut lanes, 1, 4096);
-        let job = lanes.start_for(roles[0], &Condvar::new()).expect("one ordinary read must run");
+        let job = lanes.start_for(roles[0], false, &Condvar::new()).expect("one ordinary read must run");
         lanes.finish(&job, Ok(()));
 
         roles.clear();
@@ -2276,7 +2365,7 @@ mod queue_tests {
             let s = &scheduler;
             let helper = scope.spawn(move || {
                 let mut lanes = s.lock();
-                assert!(lanes.start_for(true, &s.work).is_none());
+                assert!(lanes.start_for(true, false, &s.work).is_none());
                 // The primaries cannot acquire the lock until the helper waits.
                 ready.send(()).unwrap();
                 let deadline = Instant::now() + LIMIT;
@@ -2285,7 +2374,7 @@ mod queue_tests {
                     let (guard, timeout) = s.work.wait_timeout(lanes, left).unwrap();
                     lanes = guard;
                     assert!(!timeout.timed_out() && Instant::now() < deadline, "helper stayed asleep");
-                    if let Some(job) = lanes.start_for(true, &s.work) {
+                    if let Some(job) = lanes.start_for(true, false, &s.work) {
                         lanes.finish(&job, Ok(()));
                         return job.seq;
                     }
@@ -2293,9 +2382,9 @@ mod queue_tests {
             });
             waiting.recv_timeout(LIMIT).unwrap();
             let mut lanes = scheduler.lock();
-            let first = lanes.start_for(false, &scheduler.work).unwrap();
+            let first = lanes.start_for(false, false, &scheduler.work).unwrap();
             assert!(!lanes.burst_needed());
-            let second = lanes.start_for(false, &scheduler.work).unwrap();
+            let second = lanes.start_for(false, false, &scheduler.work).unwrap();
             drop(lanes);
             assert_eq!(helper.join().unwrap(), 2);
             let mut lanes = scheduler.lock();
@@ -2322,12 +2411,12 @@ mod queue_tests {
         for _ in 0..3 {
             push_read(&mut lanes, 1, 1 << 20);
         }
-        assert!(lanes.start_for(true, &Condvar::new()).is_none());
+        assert!(lanes.start_for(true, false, &Condvar::new()).is_none());
         assert!(!lanes.starved);
 
         // Once backlog hits threshold (4 queued), burst worker assists.
         push_read(&mut lanes, 1, 1 << 20);
-        let assisted = lanes.start_for(true, &Condvar::new()).expect("burst wakes on backlog");
+        let assisted = lanes.start_for(true, false, &Condvar::new()).expect("burst wakes on backlog");
         assert_eq!(assisted.lane, 1);
         lanes.finish(&assisted, Ok(()));
         // Drain remaining 3 normal reads back to 0.
@@ -2344,7 +2433,7 @@ mod queue_tests {
         let p1 = lanes.start().unwrap();
         let p2 = lanes.start().unwrap();
         push_read(&mut lanes, 2, 1 << 20);
-        let urgent = lanes.start_for(true, &Condvar::new()).expect("burst wakes for urgent lane");
+        let urgent = lanes.start_for(true, false, &Condvar::new()).expect("burst wakes for urgent lane");
         assert_eq!(urgent.lane, 2);
         lanes.finish(&urgent, Ok(()));
         lanes.finish(&p1, Ok(()));
@@ -2418,11 +2507,55 @@ mod queue_tests {
     }
 
     #[test]
+    fn priority_guard_is_limited_to_the_automatic_shared_pool() {
+        assert!(starvation_guard(None, 12, 0, false));
+        assert!(starvation_guard(Some("1"), 8, 0, false));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!starvation_guard(Some(off), 12, 0, false));
+        }
+        assert!(!starvation_guard(None, 13, 0, false));
+        assert!(!starvation_guard(None, 12, 4, false));
+        assert!(!starvation_guard(None, 12, 0, true));
+        for (class, ms, urgent) in [(1, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {
+            let age = Duration::from_millis(ms);
+            for reader in 0..4 {
+                let burst = reader >= 2;
+                let guard = guard_reader(burst, reader, 2);
+                let boost = ReadBoost::for_read(burst, 32, class, age, false, guard);
+                assert_eq!(boost == ReadBoost::Urgent, urgent && matches!(reader, 0 | 2));
+                let base = if burst { -1 } else { 0 };
+                let expected = base + i32::from(urgent && matches!(reader, 0 | 2));
+                assert_eq!(active_priority(base, burst, true, boost, false, reader), expected);
+                assert_eq!(active_priority(base, burst, false, boost, false, reader), base);
+            }
+        }
+        assert_eq!(ReadBoost::for_read(false, 1, 3, Duration::ZERO, false, true), ReadBoost::None);
+        assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::ZERO, false, true), ReadBoost::Normal);
+        assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::from_millis(8), true, true), ReadBoost::Normal);
+    }
+
+    #[test]
+    fn aged_high_backlog_boosts_the_primary_and_first_helper() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        for _ in 0..8 {
+            push_read(&mut lanes, 1, 4096);
+            lanes.lanes.get_mut(&1).unwrap().reads.back_mut().unwrap().2.at -= Duration::from_millis(50);
+        }
+        for reader in [0, 2] {
+            let burst = reader == 2;
+            let job = lanes.start_for(burst, guard_reader(burst, reader, 2), &Condvar::new()).unwrap();
+            assert_eq!(job.boost, ReadBoost::Urgent);
+            lanes.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
     fn only_the_first_primary_escapes_starvation_on_shared_cores() {
         for (class, ms, urgent) in [(1, 5, false), (1, 29, false), (1, 30, true),
             (2, 9, false), (2, 10, true), (3, 12, true), (0, 35, true)]
         {
-            let boost = ReadBoost::for_read(false, 32, class, Duration::from_millis(ms), true);
+            let boost = ReadBoost::for_read(false, 32, class, Duration::from_millis(ms), true, false);
             assert_eq!(boost == ReadBoost::Urgent, urgent);
             assert_eq!(active_priority(0, false, true, boost, false, 0), i32::from(urgent));
             assert_eq!(active_priority(0, false, true, boost, false, 1), 0);
@@ -2448,9 +2581,9 @@ mod queue_tests {
     }
 
     #[test]
-    fn disabling_stream_yield_keeps_only_the_original_large_host_boost() {
+    fn disabling_both_policies_keeps_only_the_original_large_host_boost() {
         for (class, ms) in [(1, 30), (2, 10), (3, 40)] {
-            let boost = ReadBoost::for_read(false, 1, class, Duration::from_millis(ms), false);
+            let boost = ReadBoost::for_read(false, 1, class, Duration::from_millis(ms), false, false);
             assert_eq!(boost, ReadBoost::Normal);
             for reader in 0..3 {
                 assert_eq!(active_priority(0, false, true, boost, false, reader), 0);
@@ -2472,7 +2605,7 @@ mod queue_tests {
         assert_eq!(active_priority(0, false, true, first.boost, false, 1), 0);
         assert_eq!(active_priority(0, false, false, first.boost, true, 1), 0);
         assert_eq!(active_priority(2, false, false, first.boost, true, 1), 2);
-        let helper = lanes.start_for(true, &Condvar::new()).unwrap();
+        let helper = lanes.start_for(true, false, &Condvar::new()).unwrap();
         assert_eq!(active_priority(-1, true, true, helper.boost, true, 2), 0);
         let shared = if helper.boost == ReadBoost::Urgent { 0 } else { -1 };
         assert_eq!(active_priority(-1, true, true, helper.boost, false, 2), shared);
@@ -3273,6 +3406,57 @@ mod queue_tests {
     }
 
     #[test]
+    fn plain_file_reads_use_the_mip_hold_directly_and_clear_the_tail() {
+        use larp_gpu::mips;
+
+        let path = std::env::temp_dir().join(format!("larp-dstorage-mip-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let mut state = File::new(std::fs::File::open(&path).unwrap(), None);
+        // Simulate a short read after a successful range check.
+        state.length = Some(8);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        for (offset, size, expected) in [
+            (2, 3, Ok(())),
+            (0, 8, Err(END_OF_FILE)),
+            (u64::MAX, 3, Err(END_OF_FILE)),
+            (u64::MAX, 0, Ok(())),
+        ] {
+            // A detached read has a real pooled buffer and hold but drops
+            // the bytes at landing without creating a GPU texture.
+            let at = mips::read_into(mips::HANDLE, 0, 8);
+            let into = mips::destination(at as usize, 8);
+            assert!(matches!(into, Destination::Buffer(_)));
+            // SAFETY: our hold covers all eight bytes, with no other writer.
+            unsafe { at.write_bytes(0xa5, 8) };
+            let request = Request {
+                destination: at.cast(),
+                destination_size: 8,
+                source: file.cast_const(),
+                offset,
+                ..test_req(size, 0)
+            };
+            Scratch::read(8).unwrap().fill(0xcc);
+            inflate_cache::tests::NOTIFIED.set(None);
+            let result = execute(&request, Some(&into));
+            assert_eq!(result.map(drop), expected);
+            assert_eq!(inflate_cache::tests::NOTIFIED.take(), None);
+            assert_eq!(&*Scratch::read(8).unwrap(), &[0xcc; 8]);
+            // SAFETY: execution is complete and the hold remains live.
+            let out = unsafe { std::slice::from_raw_parts(at, 8) };
+            match size {
+                0 => assert_eq!(out, &[0; 8]),
+                3 if offset == 2 => assert_eq!(out, b"llo\0\0\0\0\0"),
+                3 => assert_eq!(out, &[0xa5; 8]),
+                8 => assert_eq!(out, b"hello\xa5\xa5\xa5"),
+                _ => unreachable!(),
+            }
+            mips::landed(into, expected.is_ok());
+        }
+        release::<File>(file.cast());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_short_file_read_cannot_publish_an_earlier_requests_bytes() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-short-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
@@ -3287,10 +3471,13 @@ mod queue_tests {
             ..test_req(8, 0)
         };
         Scratch::read(8).unwrap().fill(0xcc);
+        inflate_cache::tests::NOTIFIED.set(None);
         assert!(matches!(execute(&request, Some(&Destination::Title)), Err(END_OF_FILE)));
+        assert_eq!(inflate_cache::tests::NOTIFIED.take(), None);
         assert_eq!(out, [0xa5; 8]);
         let short = Request { source_size: 3, offset: 2, ..request };
         assert!(matches!(execute(&short, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert_eq!(inflate_cache::tests::NOTIFIED.take(), Some((out.as_ptr() as usize, 3)));
         assert_eq!(&out, b"llo\xa5\xa5\xa5\xa5\xa5");
         release::<File>(file.cast());
         std::fs::remove_file(path).unwrap();
@@ -3416,5 +3603,185 @@ mod queue_tests {
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn closed_queue_submit_still_wakes_for_another_lanes_backlog() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let s = test_scheduler(lanes);
+        assert!(!s.submit_explicit(2));
+        s.lock().lanes[&1]
+            .unsubmitted
+            .lock()
+            .unwrap()
+            .push(Command::Read(QueuedRequest::new(test_req(64, 0)), None));
+        assert!(s.submit_explicit(1));
+        assert!(s.submit_explicit(2));
+        let job = s.lock().start().unwrap();
+        assert!(!s.submit_explicit(2));
+        s.lock().finish(&job, Ok(()));
+    }
+
+    fn test_status_array() -> Array {
+        Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        )
+        .cast()
+    }
+
+    fn test_scheduler(lanes: Lanes) -> Scheduler {
+        Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() }
+    }
+
+    #[test]
+    fn an_empty_explicit_submit_skips_the_wake_but_still_submits() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let s = test_scheduler(lanes);
+        // Nothing enqueued, nothing waiting anywhere: no wake.
+        assert!(!s.submit_explicit(1));
+        // The lane's batch was still taken through `Lanes::submit`: its room
+        // is republished as the batch limit.
+        {
+            let lanes = s.lock();
+            let lane = &lanes.lanes[&1];
+            assert_eq!(lane.unsubmitted.lock().unwrap().limit, lane.room());
+        }
+        // A batch with a read wakes, and the read is there for a worker.
+        s.lock().lanes[&1]
+            .unsubmitted
+            .lock()
+            .unwrap()
+            .push(Command::Read(QueuedRequest::new(test_req(64, 0)), None));
+        assert!(s.submit_explicit(1));
+        assert!(s.lock().reads_waiting());
+        // While that read waits, even an empty Submit keeps the broadcast.
+        assert!(s.submit_explicit(1));
+        let job = s.lock().start().expect("the submitted read runs");
+        assert!(!s.lock().reads_waiting());
+        // Running is not waiting: an empty Submit now wakes nobody.
+        assert!(!s.submit_explicit(1));
+        s.lock().finish(&job, Ok(()));
+        assert!(!s.submit_explicit(1));
+        // A Submit for a queue already closed adds nothing and wakes nobody.
+        s.close_lane(1);
+        assert!(!s.submit_explicit(1));
+    }
+
+    #[test]
+    fn a_status_only_submit_completes_without_a_wake_and_a_backlog_keeps_it() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        let s = test_scheduler(lanes);
+        let array = test_status_array();
+        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let observer = status();
+        // Status alone with nothing before it: written by the flush in Submit.
+        add_ref_instance(array);
+        s.lock().lanes[&1].unsubmitted.lock().unwrap().push(Command::Status(status()));
+        assert!(!s.submit_explicit(1));
+        assert_eq!(observer.entry().load(Ordering::Acquire), S_OK);
+
+        // A status behind a running read: no wake, and the read's finish
+        // writes it.
+        observer.entry().store(E_PENDING, Ordering::Release);
+        s.lock().lanes[&1]
+            .unsubmitted
+            .lock()
+            .unwrap()
+            .push(Command::Read(QueuedRequest::new(test_req(64, 0)), None));
+        assert!(s.submit_explicit(1));
+        let job = s.lock().start().unwrap();
+        add_ref_instance(array);
+        s.lock().lanes[&1].unsubmitted.lock().unwrap().push(Command::Status(status()));
+        assert!(!s.submit_explicit(1));
+        assert_eq!(observer.entry().load(Ordering::Acquire), E_PENDING);
+        s.lock().finish(&job, Ok(()));
+        assert_eq!(observer.entry().load(Ordering::Acquire), S_OK);
+
+        // A status-only Submit while another lane has a backlog: the
+        // broadcast stays.
+        observer.entry().store(E_PENDING, Ordering::Release);
+        s.lock().lanes[&2]
+            .unsubmitted
+            .lock()
+            .unwrap()
+            .push(Command::Read(QueuedRequest::new(test_req(64, 0)), None));
+        assert!(s.submit_explicit(2));
+        add_ref_instance(array);
+        s.lock().lanes[&1].unsubmitted.lock().unwrap().push(Command::Status(status()));
+        assert!(s.submit_explicit(1));
+        assert_eq!(observer.entry().load(Ordering::Acquire), S_OK);
+        let job = s.lock().start().unwrap();
+        assert_eq!(job.lane, 2);
+        s.lock().finish(&job, Ok(()));
+        s.close_lane(1);
+        s.close_lane(2);
+    }
+
+    #[test]
+    fn a_read_blocked_on_staging_keeps_the_explicit_submit_wake() {
+        // Staging for one large read: the second waits, and a worker that
+        // found no room recorded the starvation.
+        let mut lanes = test_lanes(4 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        push_read(&mut lanes, 1, 4 << 20);
+        push_read(&mut lanes, 1, 4 << 20);
+        let s = test_scheduler(lanes);
+        let first = s.lock().start().expect("the first read fits");
+        assert!(s.lock().start().is_none());
+        assert!(s.lock().reads_waiting());
+        // An empty Submit while a read waits for staging still wakes.
+        assert!(s.submit_explicit(1));
+        s.lock().finish(&first, Ok(()));
+        let second = s.lock().start().expect("progress once staging returns");
+        s.lock().finish(&second, Ok(()));
+        assert!(!s.lock().reads_waiting());
+        assert!(!s.submit_explicit(1));
+        s.close_lane(1);
+    }
+
+    #[test]
+    fn a_sleeping_worker_wakes_for_an_explicit_submit_with_a_read() {
+        use std::time::{Duration, Instant};
+        const LIMIT: Duration = Duration::from_secs(5);
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let s = test_scheduler(lanes);
+        std::thread::scope(|scope| {
+            let (ready, waiting) = std::sync::mpsc::channel();
+            let s = &s;
+            let worker = scope.spawn(move || {
+                let mut lanes = s.lock();
+                assert!(lanes.start_for(false, false, &s.work).is_none());
+                ready.send(()).unwrap();
+                let deadline = Instant::now() + LIMIT;
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (guard, timeout) = s.work.wait_timeout(lanes, left).unwrap();
+                    lanes = guard;
+                    assert!(!timeout.timed_out() && Instant::now() < deadline, "worker stayed asleep");
+                    if let Some(job) = lanes.start_for(false, false, &s.work) {
+                        lanes.finish(&job, Ok(()));
+                        return job.seq;
+                    }
+                }
+            });
+            waiting.recv_timeout(LIMIT).unwrap();
+            // The worker holds the lock until it waits: an empty Submit now
+            // must not be what it depends on.
+            assert!(!s.submit_explicit(1));
+            s.lock().lanes[&1]
+                .unsubmitted
+                .lock()
+                .unwrap()
+                .push(Command::Read(QueuedRequest::new(test_req(64, 0)), None));
+            assert!(s.submit_explicit(1));
+            assert_eq!(worker.join().unwrap(), 0);
+        });
+        s.close_lane(1);
     }
 }

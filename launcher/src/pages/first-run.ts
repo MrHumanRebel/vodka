@@ -78,7 +78,7 @@ function setupBlocked(action: string): boolean {
   if (!state.firstRunPending || state.updateInstalling || state.setupBusy || finishing) return true
   if (action === 'finish' || action === 'skip') return false
   if ((action === 'gameDir' || action === 'larpExe') && state.pathStates[action].detail === 'Checking…') return true
-  return isBusyProcess() || state.runtimeBusy || (action === 'prepare' && state.modsBusy)
+  return isBusyProcess() || state.runtimeBusy || (action === 'prepare' && (state.modsBusy || !!state.runtimeAuto?.active))
 }
 
 // Starting a process or opening a picker can lock the controls without remounting Play.
@@ -128,7 +128,7 @@ function pathIssue(key: 'dataDir' | 'cacheDir'): string {
   if (check.state === 'ok' || check.detail === 'Checking…') return ''
   const description = key === 'dataDir' ? t('Data directory: {0}', backendText(check.detail)) : t('Cache directory: {0}', backendText(check.detail))
   return `<div class="setup-extra-issue">${errorLine(description)}
-    <button type="button" class="link-btn" data-jump-settings="folders" data-focus-path="${key}">${tx('Fix in Settings')}</button>
+    <button type="button" class="link-btn" data-jump-settings="launcher" data-focus-path="${key}">${tx('Fix in Settings')}</button>
   </div>`
 }
 
@@ -219,7 +219,8 @@ function pcNote(): string {
 }
 
 export function renderFirstRunSetup(): string {
-  return `<section class="onboarding-card guided-setup" aria-label="${tx('Set up VODKA')}">
+  return `<section class="onboarding-card guided-setup" aria-labelledby="setup-title">
+    <div class="page-head"><div><h1 id="setup-title">${tx('Set up VODKA')}</h1><p>${esc(firstRunSubtitle())}</p></div></div>
     <ol class="setup-steps">
       ${pathStep('gameDir', true)}
       ${pathStep('larpExe', state.pathStates.gameDir.state === 'ok')}

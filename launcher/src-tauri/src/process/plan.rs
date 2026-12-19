@@ -20,12 +20,20 @@ pub(super) fn append_action_args(
         Kind::Play => {} // Already built by prepare_command.
         Kind::Shaders => {
             crate::platform::prepare(child, config, translate);
+            // Offline pipelines are keyed by console. Legacy translate has no such flag.
+            if !translate {
+                child.args(["--console", &config.launch.console]);
+            }
             child.args(prepare_args(&config.launch.prepare_mode));
         }
         Kind::Profile => {
             child.arg("nvprofile");
         }
     }
+}
+
+pub(super) fn rejected_console(lower: &str) -> bool {
+    lower.contains("unexpected argument '--console'")
 }
 
 pub(super) fn unsupported_preparation(lower: &str) -> bool {
@@ -76,8 +84,9 @@ fn planned_with_writes(
     write: bool,
 ) -> Result<Command> {
     let warp = ctx.warp();
+    let display = crate::platform::primary_display();
     let create = |write| -> Result<Command> {
-        let mut child = build(ctx, config, root, kind, warp.as_deref(), write)?;
+        let mut child = build(ctx, config, root, kind, warp.as_deref(), write, display)?;
         append_action_args(&mut child, config, kind, translate);
         Ok(child)
     };
@@ -143,4 +152,42 @@ pub(crate) fn export_playtest_plan() -> Result<()> {
     });
     serde_json::to_writer(std::io::stdout().lock(), &plan)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_uses_the_gameplay_console_in_every_mode() {
+        let mut config = Config::default();
+        for console in ["series-s", "series-x"] {
+            config.launch.console = console.into();
+            for mode in ["fast", "balanced", "full"] {
+                config.launch.prepare_mode = mode.into();
+                let mut child = Command::new("vodka");
+                append_action_args(&mut child, &config, Kind::Shaders, false);
+                let args: Vec<_> = child.get_args().collect();
+                let options = if crate::platform::WRAPPED {
+                    assert_eq!(args[2], "--");
+                    &args[3..]
+                } else {
+                    &args[2..]
+                };
+                assert_eq!(&options[..2], ["--console", console]);
+                assert_eq!(&options[2..], prepare_args(mode));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_translate_omits_console() {
+        let mut config = Config::default();
+        for mode in ["fast", "full"] {
+            config.launch.prepare_mode = mode.into();
+            let mut child = Command::new("vodka");
+            append_action_args(&mut child, &config, Kind::Shaders, true);
+            assert!(!child.get_args().any(|arg| arg == "--console"));
+        }
+    }
 }

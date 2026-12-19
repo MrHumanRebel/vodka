@@ -6,13 +6,15 @@ Verify a clean candidate and an existing v1 releaseInput. Never launches the tit
 Keep the input and its references below the output's parent. The build reference
 is a JSON record with base (shipped SHA), tag, package, baseline (v1 packages),
 argv (starting scripts/build-release.ps1), exitCode, log, notes and manifest
-(v1 references relative to the record). The manifest is the checked private
+(v1 references relative to the record). For -Toolchain or -PgoProfdata the
+verified log must include the packager's Runtime build inputs record, including
+the profile SHA-256 when used. The manifest is the checked private
 shader-manifest inventory. The prologue run includes a rainControl reference to
 the independent rain-off run. Both include GPU percent in their exact samples.
 .EXAMPLE
-.\scripts\release-check.ps1 -Dist dist -Evidence release-input.json -JsonOut release.json
+.\scripts\release-check.ps1 -Dist dist -Evidence release-input.json -Profile profile.json -JsonOut release.json
 #>
-param([string]$Dist, [string]$Evidence, [string]$JsonOut)
+param([string]$Dist, [string]$Evidence, [string]$JsonOut, [string]$Profile)
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot\lib\Proof.psm1" -Force
 
@@ -59,6 +61,40 @@ def clean_build_log(log, pkg):
         r"^\s*(?:fatal )?error(?:\[[^\]]+\])?:|\bexit(?:ed)?(?: with)?(?: ?code)?[ :=]+-?[1-9]\d*\b",
         log), "build log")
 
+def runtime_inputs(argv, log, pkg):
+    require(type(argv) is list and argv and all(type(a) is str for a in argv)
+            and argv[0] == "scripts/build-release.ps1", "build command")
+    expected = {"buildId": pkg["buildId"]}
+    seen = set()
+    args = iter(argv[1:])
+    for flag in args:
+        require(flag in ("-WithLinux", "-Toolchain", "-PgoProfdata") and flag not in seen,
+                "unexpected or duplicate build flag")
+        seen.add(flag)
+        if flag == "-WithLinux":
+            continue
+        value = next(args, "")
+        require(value.strip() and not value.lstrip().startswith("-") and not re.search(r"[\x00-\x1f]", value),
+                "missing or invalid build argument")
+        if flag == "-Toolchain":
+            require(re.fullmatch(r"[A-Za-z0-9._-]+", value), "invalid toolchain")
+            expected["toolchain"] = value
+        else:
+            expected["pgoProfdata"] = value
+    records = [line.removeprefix("Runtime build inputs: ") for line in log.splitlines()
+               if line.startswith("Runtime build inputs:")]
+    if len(expected) == 1:
+        require(not records, "undeclared runtime inputs")
+        return
+    require(len(records) == 1, "missing or duplicate runtime inputs")
+    actual = proof.loads(records[0])
+    require(type(actual) is dict, "invalid runtime inputs")
+    if "pgoProfdata" in expected:
+        digest = actual.get("pgoProfdataSha256")
+        require(type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest), "profile SHA-256")
+        expected["pgoProfdataSha256"] = digest
+    require(actual == expected, "runtime inputs disagree with build command")
+
 def provenance(build, pkg):
     b = proof.read(build)
     base, head = b["base"], pkg["revision"]
@@ -78,11 +114,11 @@ def provenance(build, pkg):
     require(not git("status", "--porcelain", "--untracked-files=all"), "dirty checkout")
     proof.verify_package(b["baseline"])
     require(b["baseline"]["revision"] == base and b["tag"] == "v" + pkg["version"]
-            and b["package"] == pkg and b["argv"][0] == "scripts/build-release.ps1"
-            and all(x == "-WithLinux" for x in b["argv"][1:])
+            and b["package"] == pkg
             and type(b["exitCode"]) is int and b["exitCode"] == 0, "clean build provenance")
     log = proof.verify(build.parent, b["log"]).read_text("utf-8-sig")
     clean_build_log(log, pkg)
+    runtime_inputs(b["argv"], log, pkg)
     hygiene(proof.verify(build.parent, b["notes"]).read_text("utf-8-sig"), "notes")
     manifest = proof.verify(build.parent, b["manifest"])
     require(manifest.name == "manifest.txt" and manifest.stat().st_size and
@@ -171,8 +207,8 @@ def prologue(path, pkg, checks):
         p = doc["payload"]
         require(p["mode"] == "prologue" and p["package"] == pkg and p["settings"]["weather"] == rain,
                 "prologue identity")
-        samples = telemetry.parse(file.parent, doc)
-        require(samples[-1]["qpcNs"] - samples[0]["qpcNs"] >= 120_000_000_000 and
+        samples = prologue_samples(telemetry.parse(file.parent, doc))
+        require(samples and samples[-1]["qpcNs"] - samples[0]["qpcNs"] >= 120_000_000_000 and
                 (proof.timestamp(samples[0]["utc"]) - proof.timestamp(p["processStartUtc"])).total_seconds()
                 >= 15 and all(0 < telemetry.counter(x, "gpuPercent") <= 100 for x in samples), "prologue window")
         fps = median(b["frames"] * 1e9 / (b["qpcNs"] - a["qpcNs"]) for a, b in zip(samples, samples[1:]))
@@ -209,7 +245,7 @@ def comparisons(root, p, baseline, checks):
             sorted(routes) == sorted(["jason-house", "vice-city-downtown-1", "fast-drive", "rain-day-night"]),
             "review or route coverage")
 
-def release(dist, evidence, output):
+def release(dist, evidence, output, profile=None):
     dist, evidence = full_path(dist), full_path(evidence)
     output = report_path(output, [dist, evidence], "release")
     root = evidence.parent
@@ -264,6 +300,9 @@ def release(dist, evidence, output):
         prologue(source("prologue"), pkg, checks)
         step = "VISUAL"
         comparisons(root, p, baseline, checks)
+        step = "PROFILE"
+        require(profile and proof.read(full_path(profile)) == p["profileLock"], "missing or stale requested profile")
+        proof.check_release_profiles(root, p)
         step = "TESTS"
         tests(dist, payload["tests"])
         step = "REBUILD"
@@ -280,5 +319,5 @@ def release(dist, evidence, output):
 '@
 
 if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-Proof $releaseAdapter 'sys.exit(terminal(release))' @($Dist,$Evidence,$JsonOut)
+    Invoke-Proof $releaseAdapter 'sys.exit(terminal(release))' @($Dist,$Evidence,$JsonOut,$Profile)
 }

@@ -56,7 +56,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, pools: *mut [u64; 2]);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -110,7 +110,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     {
         return mb << 20;
     }
-    match figures {
+    match crate::cardmem::pressure_figures(figures) {
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -369,24 +369,37 @@ pub(crate) fn trim_empty_if_over_target() -> u64 {
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+    block_usage().map(|([count, pooled, all, _], _)| [count, pooled, all])
 }
 
-/// Same pass, including allocated bytes for compaction.
-pub(crate) fn block_usage() -> Option<[u64; 4]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+/// [Block bytes, allocated bytes] in pool_for order: medium, targets, 4 KiB, large, huge.
+pub(crate) type PoolBytes = [[u64; 2]; 5];
+
+/// Sample the pool pairs alongside the totals, without a second statistics walk.
+pub(crate) fn block_usage() -> Option<([u64; 4], PoolBytes)> {
+    sample_blocks(ALLOCATOR.get()?.as_ref())
+}
+
+fn sample_blocks(allocator: Option<&Allocator>) -> Option<([u64; 4], PoolBytes)> {
+    let allocator = allocator?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    let mut pools = PoolBytes::default();
+    // SAFETY: the allocator is live and the shim writes exactly five pairs.
     unsafe {
-        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
+        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled, pools.as_mut_ptr());
         larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
-    Some([count, pooled, all, taken])
+    Some(([count, pooled, all, taken], pools))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_allocator_has_no_pool_sample() {
+        assert_eq!(sample_blocks(None), None);
+    }
 
     /// The cache's key holds every field of a description: two that differ
     /// in any one are two keys.
@@ -506,6 +519,9 @@ mod tests {
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
             larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            let allocator = Allocator { raw: heaps, block: BLOCK_COMPACT };
+            let (_, empty) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(empty, [[0, 0]; 5]);
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
@@ -538,6 +554,9 @@ mod tests {
             place(&mut texture).ok().expect("placed once memory is there");
             let texture = ID3D12Resource::from_raw(texture);
             assert!(taken() > 0);
+            let ([_, pooled, _, allocated], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(pools.iter().map(|p| p[0]).sum::<u64>(), pooled);
+            assert_eq!(pools.iter().map(|p| p[1]).sum::<u64>(), allocated);
 
             // The sparse heaps' list cannot grow: none is found, nothing is free.
             let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
@@ -557,6 +576,9 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
+        assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
+        assert_eq!(select_block_size(Some("32"), card(0, GIB)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(14 * GIB, GIB)), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);

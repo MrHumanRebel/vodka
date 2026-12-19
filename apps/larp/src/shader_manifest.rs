@@ -1,6 +1,6 @@
 //! Checked release manifest generation, adapted from ka1qux / Clancy.
 //! Each fixture is isolated from device selection and from every other fixture.
-use crate::translate::digests::{self, Inventory, sidecar};
+use crate::translate::digests::{self, CollectOptions, Inventory, sidecar};
 use anyhow::{Context, Result, ensure};
 use larp_gpu::TranslationProfile;
 use larp_shader::emit::{
@@ -12,6 +12,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 fn check_environment(release: bool, diagnostics: bool, present: impl Fn(&str) -> bool) -> Result<()> {
     ensure!(
@@ -33,55 +34,107 @@ fn release_environment() -> Result<()> {
     })
 }
 fn checked_equal(rows: &str, facts: &str, other: &str, other_facts: &str) -> Result<()> {
-    ensure!(!rows.is_empty() && rows == other, "different translation inventories");
-    ensure!(!facts.is_empty() && facts == other_facts, "different translation facts");
+    ensure!(rows.ends_with('\n') && other.ends_with('\n'), "incomplete inventory");
+    let mut child = other.split_terminator('\n');
+    for row in rows.split_terminator('\n') {
+        let mut fields: Vec<_> = row.split('\t').collect();
+        ensure!(fields.len() == 10, "invalid inventory row");
+        let id = fields[0];
+        let expected = if fields[4] == "ok" { "pass" } else { "na" };
+        ensure!(fields[8] == expected, "unexpected validation result for {id}");
+        fields[8] = "na";
+        let line = child.next().context("missing child translation")?;
+        ensure!(
+            fields.into_iter().eq(line.split('\t')),
+            "different translation for {id}"
+        );
+    }
+    ensure!(child.next().is_none(), "extra child translation");
+
+    // Only the primary loads and fingerprints the validator DLL.
+    fn comparable(facts: &str) -> impl Iterator<Item = &str> {
+        facts.split_inclusive('\n').filter(|line| !line.starts_with("validator="))
+    }
+    ensure!(
+        facts.lines().any(|line| line.starts_with("corpus=")) && comparable(facts).eq(comparable(other_facts)),
+        "different translation facts"
+    );
     Ok(())
 }
 
-pub(crate) fn check_profile(paths: &[PathBuf], profile: &str, jobs: usize, scratch: &Path) -> Result<Inventory> {
+pub(crate) fn check_profile(
+    paths: &[PathBuf],
+    profile: &str,
+    jobs: usize,
+    scratch: &Path,
+    validated_cache: Option<&Path>,
+) -> Result<Inventory> {
     release_environment()?;
     ensure!(jobs > 0 && !paths.is_empty(), "missing paths or zero jobs");
     digests::publish(profile)?;
-    let single = digests::collect(paths, true, 1)?;
-    let many = digests::collect(paths, true, jobs.max(2))?;
-    let rows = single.tsv();
-    let facts = single.facts();
-    checked_equal(&rows, &facts, &many.tsv(), &many.facts())?;
+    let index = TranslationProfile::ALL
+        .iter()
+        .position(|p| p.name() == profile)
+        .context("unknown profile")?
+        + 1;
+    let label = format!("[{index}/{}] {profile}", TranslationProfile::ALL.len());
+    let start = Instant::now();
+    eprintln!("{label}: pass 1/2 ({jobs} threads, validated)...");
+    let mut primary = digests::collect_with(
+        paths,
+        CollectOptions {
+            validate: true,
+            validated_cache,
+            jobs,
+            promoted_only: true,
+            reverse: false,
+        },
+    )?;
+    let rows = primary.tsv();
+    pack_rows(&rows)?;
+    require_stage_coverage(&primary)?;
+
+    let child_jobs = jobs.saturating_sub(1).max(2);
+    eprintln!("{label}: pass 2/2 ({child_jobs} threads, reversed child)...");
     fs::create_dir_all(scratch)?;
     let out = scratch.join(format!("{profile}.tsv"));
     let child = sidecar(&out, ".child");
     let status = Command::new(std::env::current_exe()?)
-        .args(["translate", "--profile", profile, "--validate", "--digests"])
+        .args(["translate", "--profile", profile])
+        .args(["--promoted-only", "--reverse", "--digests"])
         .arg(&child)
         .arg("--jobs")
-        .arg(jobs.max(2).to_string())
+        .arg(child_jobs.to_string())
         .arg("--")
         .args(paths)
         .status()?;
     ensure!(status.success(), "independent measurement failed for {profile}");
     checked_equal(
         &rows,
-        &facts,
+        &primary.facts(),
         &fs::read_to_string(&child)?,
         &fs::read_to_string(sidecar(&child, ".facts"))?,
     )?;
-    let stamp = format!("sources={}", key::SOURCES_DIGEST);
     ensure!(
         fs::read_to_string(sidecar(&child, ".meta"))?
             .lines()
-            .any(|line| line == stamp),
+            .filter_map(|line| line.strip_prefix("sources="))
+            .eq([key::SOURCES_DIGEST]),
         "child source mismatch"
     );
-    single.write(&out)?;
-    pack_rows(&rows)?;
-    require_stage_coverage(&single)?;
+    primary.write(&out)?;
     let settings = emit::effective_settings();
     ensure!(!settings.custom(), "unexpected translation override");
     fs::write(
         sidecar(&out, ".settings"),
         format!("{}\n{}", key::SOURCES_DIGEST, settings.text()),
     )?;
-    Ok(single)
+    let (validated_new, validated_reused) = primary.finish_validation(validated_cache)?;
+    eprintln!(
+        "{label}: done in {:.1}s (validated {validated_new} new, {validated_reused} reused)",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(primary)
 }
 
 fn require_stage_coverage(inventory: &Inventory) -> Result<()> {
@@ -109,6 +162,8 @@ fn pack_rows(tsv: &str) -> Result<(Population, String)> {
         tsv.ends_with('\n') && tsv.is_ascii() && !tsv.contains('\r'),
         "noncanonical inventory"
     );
+    // Require one consistent inventory format across the entire population.
+    let full_inventory = tsv.contains("\tbase-lean\t");
     let mut lines = tsv.lines();
     let mut programs = Vec::<([u8; 32], String)>::new();
     let mut text = String::new();
@@ -127,9 +182,10 @@ fn pack_rows(tsv: &str) -> Result<(Population, String)> {
         );
         let stage = first_fields.next().context("missing stage")?;
         let forms: &[&str] = match stage {
-            "ps" => &["base", "quad", "base-lean", "quad-lean"],
-            "vs" | "cs" | "ms" => &["base", "base-lean"],
-            "-" => &["base"],
+            "ps" if full_inventory => &["base", "quad", "base-lean", "quad-lean"],
+            "vs" | "cs" | "ms" if full_inventory => &["base", "base-lean"],
+            "ps" => &["base", "quad"],
+            "vs" | "cs" | "ms" | "-" => &["base"],
             _ => anyhow::bail!("unknown stage {stage}"),
         };
         programs.push((hash, stage.into()));
@@ -203,58 +259,88 @@ fn publish_set(out: &Path, header: &str, files: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(paths: Vec<PathBuf>, out: PathBuf, check: bool, jobs: Option<usize>) -> Result<()> {
+// Expand only complete game roots, once, before launching either pass. Keep
+// explicit inputs in argument order and let the inventory walk other directories.
+fn manifest_inputs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut inputs = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let containers = [path.join("game_scarlett_master.exe"), path.join("shaders.rpf")];
+            if containers.iter().all(|p| p.is_file()) {
+                inputs.extend(containers);
+                continue;
+            }
+        }
+        inputs.push(path);
+    }
+    inputs
+}
+
+struct ValidationCache {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl ValidationCache {
+    fn new(persistent: Option<PathBuf>, scratch: &Path, inputs: &[PathBuf]) -> Result<Self> {
+        let Some(path) = persistent else {
+            return Ok(Self { path: scratch.join("validated-dxil.bin"), temporary: true });
+        };
+        if path.try_exists()? {
+            let cache = path.canonicalize()?;
+            ensure!(cache.is_file(), "validation cache must be a file");
+            for input in inputs {
+                ensure!(input.canonicalize()? != cache, "validation cache would overwrite a shader input");
+            }
+        } else if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(Self { path, temporary: false })
+    }
+}
+
+impl Drop for ValidationCache {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) fn run(
+    paths: Vec<PathBuf>,
+    out: PathBuf,
+    check: bool,
+    jobs: Option<usize>,
+    validation_cache: Option<PathBuf>,
+) -> Result<()> {
     ensure!(check, "shader-manifest requires --check");
     release_environment()?;
     let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
     ensure!(jobs > 0, "jobs must be positive");
-    let paths = crate::default_paths(paths)?;
+    let paths = manifest_inputs(crate::default_paths(paths)?);
     let scratch = unique_directory(&std::env::temp_dir())?;
     eprintln!("checked inventories: {}", scratch.display());
+    let validated = ValidationCache::new(validation_cache, &scratch, &paths)?;
     let mut header = format!("format {}\nsources {}\n", key::MANIFEST_FORMAT, key::SOURCES_DIGEST);
     let mut population = None;
     let mut files = Vec::new();
     let exe = std::env::current_exe()?;
-    let worker_jobs = (jobs / TranslationProfile::ALL.len()).max(2);
-    let mut children = Vec::with_capacity(TranslationProfile::ALL.len());
+    // Keep the process-global fixture isolated and give each profile the full budget.
     for profile in TranslationProfile::ALL {
         let name = profile.name();
-        match Command::new(&exe)
+        let status = Command::new(&exe)
             .args(["shader-manifest", "--check", "--worker", name, "--jobs"])
-            .arg(worker_jobs.to_string())
+            .arg(jobs.to_string())
             .arg("--out")
             .arg(&scratch)
+            .arg("--validated-cache")
+            .arg(&validated.path)
             .arg("--")
             .args(&paths)
-            .spawn()
-        {
-            Ok(child) => children.push((name, child)),
-            Err(err) => {
-                for (_, mut child) in children {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Err(err).with_context(|| format!("spawning worker for {name}"));
-            }
-        }
-    }
-    let mut failed = None;
-    for (name, mut child) in children {
-        match child.wait() {
-            Ok(status) if status.success() => {}
-            Ok(_) if failed.is_none() => failed = Some(anyhow::anyhow!("profile check failed for {name}")),
-            Ok(_) => {}
-            Err(err) if failed.is_none() => {
-                failed = Some(anyhow::Error::new(err).context(format!("waiting for worker {name}")))
-            }
-            Err(_) => {}
-        }
-    }
-    if let Some(err) = failed {
-        return Err(err);
-    }
-    for profile in TranslationProfile::ALL {
-        let name = profile.name();
+            .status()
+            .with_context(|| format!("running worker for {name}"))?;
+        ensure!(status.success(), "profile check failed for {name}");
         let path = scratch.join(format!("{name}.tsv"));
         let settings = fs::read_to_string(sidecar(&path, ".settings"))?;
         let (sources, text) = settings.split_once('\n').context("missing settings")?;
@@ -384,6 +470,29 @@ mod tests {
     }
 
     #[test]
+    fn promoted_and_full_inventories_pack_identically() {
+        let mut full = rows();
+        for (byte, stage) in [("34", "vs"), ("56", "cs"), ("78", "ms")] {
+            let id = byte.repeat(32);
+            for form in ["base", "base-lean"] {
+                let short = &id[..16];
+                writeln!(
+                    full,
+                    "{short}\t{id}\t{stage}\t{form}\tok\t{id}\t{id}\t0000000000000002\tpass\t0"
+                )
+                .unwrap();
+            }
+        }
+        let promoted: String = full
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("-lean"))
+            .collect();
+        assert_eq!(pack_rows(&full).unwrap(), pack_rows(&promoted).unwrap());
+        assert!(pack_rows(promoted.split_inclusive('\n').next().unwrap()).is_err());
+        assert!(pack_rows(&full.split_inclusive('\n').take(3).collect::<String>()).is_err());
+    }
+
+    #[test]
     fn duplicate_program_id_bails() {
         assert!(pack_rows(&rows().repeat(2)).is_err());
         assert!(pack_rows("").is_err());
@@ -414,10 +523,102 @@ mod tests {
     }
     #[test]
     fn check_child_mismatch_bails() {
-        assert!(checked_equal("a", "f", "b", "f").is_err());
-        assert!(checked_equal("a", "f", "a", "g").is_err());
-        assert!(checked_equal("", "f", "", "f").is_err());
+        let mut primary: String = rows().split_inclusive('\n').take(2).collect();
+        let id = "34".repeat(32);
+        writeln!(primary, "{}\t{id}\tcs\tbase\tunsupported\t-\t-\t-\tna\t0", &id[..16]).unwrap();
+        pack_rows(&primary).unwrap();
+        let child = primary.replace("\tpass\t", "\tna\t");
+        let facts = "corpus=abc\nprofile=amd\nvalidator=123\n";
+        let child_facts = "corpus=abc\nprofile=amd\nvalidator=\n";
+        let check = |other: &str| checked_equal(&primary, facts, other, child_facts);
+        check(&child).unwrap();
+        for column in 0..10 {
+            let (first, rest) = child.split_once('\n').unwrap();
+            let mut fields: Vec<_> = first.split('\t').collect();
+            fields[column] = if column == 9 { "1" } else { "changed" };
+            let changed = format!("{}\n{rest}", fields.join("\t"));
+            assert!(check(&changed).is_err(), "accepted mismatch in column {column}");
+        }
+        for bad in ["fail", "off", "na"] {
+            let invalid = primary.replacen("pass", bad, 1);
+            assert!(checked_equal(&invalid, facts, &child, child_facts).is_err());
+        }
+        for bad in ["corpus=xyz\nprofile=amd\n", "corpus=abc\nprofile=nvidia\n", ""] {
+            assert!(checked_equal(&primary, facts, &child, bad).is_err());
+        }
+        assert!(check(&child.repeat(2)).is_err());
+        assert!(check(child.split_inclusive('\n').next().unwrap()).is_err());
+        assert!(check(child.trim_end()).is_err());
+        assert!(checked_equal("", facts, "", facts).is_err());
     }
+    #[test]
+    fn worker_cache_flag_is_internal_to_profile_workers() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["vodka", "shader-manifest", "--check", "--out", "scratch", "--validated-cache", "file"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--worker", "amd"]).is_ok());
+        assert!(parse(&["--worker", "amd", "--validation-cache", "other"]).is_err());
+        let cli = crate::Cli::try_parse_from([
+            "vodka", "shader-manifest", "--check", "--out", "scratch", "--validation-cache", "cache.bin",
+        ]).unwrap();
+        assert!(matches!(cli.command, crate::Command::ShaderManifest {
+            validation_cache: Some(path), ..
+        } if path == Path::new("cache.bin")));
+    }
+
+    #[test]
+    fn only_session_validation_cache_is_removed() {
+        let scratch = unique_directory(&std::env::temp_dir()).unwrap();
+        let session = ValidationCache::new(None, &scratch, &[]).unwrap();
+        let temporary = session.path.clone();
+        fs::write(&temporary, []).unwrap();
+        drop(session);
+        assert!(!temporary.exists());
+
+        let path = scratch.join("persistent/cache.bin");
+        let persistent = ValidationCache::new(Some(path.clone()), &scratch, &[]).unwrap();
+        fs::write(&persistent.path, b"saved").unwrap();
+        drop(persistent);
+        assert!(ValidationCache::new(Some(path.clone()), &scratch, std::slice::from_ref(&path)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn game_root_selects_only_shader_containers_in_name_order() {
+        let dir = unique_directory(&std::env::temp_dir()).unwrap();
+        let archive = dir.join("shaders.rpf");
+        let exe = dir.join("game_scarlett_master.exe");
+        fs::write(&archive, []).unwrap();
+        fs::write(&exe, []).unwrap();
+        fs::File::create(dir.join("anim.rpf"))
+            .unwrap()
+            .set_len(crate::shader::MAX_FILE + 1)
+            .unwrap();
+        fs::create_dir(dir.join("XboxGDK")).unwrap();
+        fs::write(dir.join("XboxGDK/foo.zip"), []).unwrap();
+        assert_eq!(manifest_inputs(vec![dir.clone()]), [exe, archive]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_files_keep_argument_order_and_duplicates() {
+        let dir = unique_directory(&std::env::temp_dir()).unwrap();
+        let archive = dir.join("shaders.rpf");
+        let exe = dir.join("game_scarlett_master.exe");
+        fs::write(&archive, []).unwrap();
+        fs::write(&exe, []).unwrap();
+        let paths = vec![archive.clone(), exe, archive];
+        assert_eq!(manifest_inputs(paths.clone()), paths);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn digests_deterministic_across_jobs() {
         const CHILD: &str = "TEST_INVENTORY_WORKER";
@@ -449,10 +650,32 @@ mod tests {
         let measure = |n| digests::collect(std::slice::from_ref(&file), false, n);
         let single = measure(1).unwrap();
         let many = measure(4).unwrap();
+        let nested = dir.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("duplicate.bin"), a).unwrap();
+        let walked = digests::collect(&manifest_inputs(vec![dir.clone()]), false, 2).unwrap();
+        assert_eq!(walked.tsv(), single.tsv());
+        assert_eq!(walked.meta.facts["files"], "2");
+        assert_eq!(walked.meta.facts["duplicates"], "3");
         assert_eq!(single.rows.len(), 4);
         assert!(require_stage_coverage(&single).is_err());
         assert_eq!(single.meta.facts["duplicates"], "2");
-        checked_equal(&single.tsv(), &single.facts(), &many.tsv(), &many.facts()).unwrap();
+        assert_eq!(single.tsv(), many.tsv());
+        assert_eq!(single.facts(), many.facts());
+        assert!(single.rows.iter().all(|r| r.validation == digests::Validation::Off));
+
+        let promoted = |jobs, reverse| {
+            let options = CollectOptions { validate: false, jobs, promoted_only: true, reverse, validated_cache: None };
+            digests::collect_with(std::slice::from_ref(&file), options).unwrap()
+        };
+        let forward = promoted(1, false);
+        let reversed = promoted(4, true);
+        assert_eq!(forward.rows.len(), 2);
+        assert!(forward.rows.iter().all(|r| {
+            r.form == digests::Form::Base && r.validation == digests::Validation::Na
+        }));
+        assert_eq!(forward.tsv(), reversed.tsv());
+        assert_eq!(forward.facts(), reversed.facts());
         fs::write(&file, b"SGD5").unwrap();
         assert!(measure(1).is_err());
         fs::remove_dir_all(dir).unwrap();

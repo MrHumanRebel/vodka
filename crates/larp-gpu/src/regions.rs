@@ -247,6 +247,7 @@ impl OwnedTable {
 
 #[derive(Clone, Copy)]
 struct OwnedSnapshot {
+    seq: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -314,6 +315,7 @@ impl OwnedFast {
             return None;
         }
         let snap = OwnedSnapshot {
+            seq: s1,
             pool_count: self.pool_count.load(Relaxed),
             pool_min: self.pool_min.load(Relaxed),
             pool_max: self.pool_max.load(Relaxed),
@@ -330,6 +332,23 @@ impl OwnedFast {
         }
         Some(snap)
     }
+}
+
+// In a disjoint table the last range starting before the query end
+// answers both containment and overlap. It stays the predecessor for
+// any end in (start, max(range_end, queried_end)], including the gap
+// already searched above it. No table references escape the read lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Predecessor {
+    seq: u64,
+    start: usize,
+    end: usize,
+    through: usize,
+    owner: Owner,
+}
+
+thread_local! {
+    static LAST_OWNED: std::cell::Cell<Option<Predecessor>> = const { std::cell::Cell::new(None) };
 }
 
 struct OwnedIndex {
@@ -354,6 +373,36 @@ impl OwnedIndex {
     }
 
     #[inline]
+    fn predecessor(&self, seq: u64, end: usize) -> Option<Predecessor> {
+        // Only the process-wide table shares this TLS slot. Independent
+        // indexes can have the same generation, even at a reused address.
+        if std::ptr::eq(self, &OWNED) {
+            LAST_OWNED.with(|last| self.predecessor_with(seq, end, last))
+        } else {
+            self.predecessor_with(seq, end, &std::cell::Cell::new(None))
+        }
+    }
+
+    #[inline]
+    fn predecessor_with(&self, seq: u64, end: usize, last: &std::cell::Cell<Option<Predecessor>>) -> Option<Predecessor> {
+        if let Some(p) = last.get()
+            && p.seq == seq && p.start < end && end <= p.through
+        {
+            return Some(p);
+        }
+        let table = self.read();
+        // A writer could have published a non-disjoint table after the
+        // snapshot. Let the original exact lookup handle a changed epoch.
+        if self.fast.seq.load(Relaxed) != seq {
+            return None;
+        }
+        let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
+        let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
+        last.set(Some(p));
+        Some(p)
+    }
+
+    #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
         if let Some(snap) = self.fast.snapshot() {
@@ -367,6 +416,9 @@ impl OwnedIndex {
             let maybe_taken = snap.taken_count > 1 && snap.taken_min <= at && end <= snap.taken_max;
             if !maybe_pool && !maybe_taken {
                 return false;
+            }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                return p.start <= at && end <= p.end;
             }
         }
         self.read().map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
@@ -387,6 +439,9 @@ impl OwnedIndex {
             if !maybe_pool && !maybe_taken {
                 return false;
             }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                return at < p.end;
+            }
         }
         meeting(&self.read().map, at, end).next().is_some()
     }
@@ -401,6 +456,15 @@ impl OwnedIndex {
             if snap.taken_count == 1 {
                 return true;
             }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                if p.owner == Owner::Taken {
+                    return at < p.end;
+                }
+                // A query starting below the pool may also touch a taken range.
+                if p.start <= at {
+                    return false;
+                }
+            }
         }
         meeting(&self.read().map, at, end).any(|r| r.2 == Owner::Taken)
     }
@@ -414,6 +478,9 @@ impl OwnedIndex {
             }
             if snap.taken_count == 1 {
                 return true;
+            }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                return p.owner == Owner::Taken && p.start <= at && end <= p.end;
             }
         }
         self.read()
@@ -2222,6 +2289,43 @@ mod tests {
             assert_ne!(taken_epoch(), epoch);
             epoch = taken_epoch();
         }
+    }
+
+    #[test]
+    fn cached_predecessor_reuses_only_proven_ends_and_expires_on_interior_changes() {
+        let idx = OwnedIndex::new();
+        let last = std::cell::Cell::new(None);
+        let query = |end| idx.predecessor_with(idx.fast.snapshot().unwrap().seq, end, &last);
+        {
+            let mut table = idx.write();
+            assert!(table.insert_taken(10, 20));
+            assert!(table.insert_taken(40, 50));
+            idx.fast.publish(&table);
+        }
+        let first = query(35).unwrap();
+        assert_eq!((first.start, first.end, first.through), (10, 20, 35));
+        // A fresh lookup at 11 would only prove the interval through 20.
+        for end in [11, 20, 21, 35] {
+            assert_eq!(query(end), Some(first));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut table = idx.write();
+                assert!(table.insert_taken(25, 30));
+                idx.fast.publish(&table);
+            });
+        });
+        assert_eq!(query(35).unwrap().start, 25);
+        assert_eq!(query(25).unwrap().start, 10);
+        assert_eq!(query(41).unwrap().start, 40);
+        assert_eq!(query(40).unwrap().start, 25);
+        assert_eq!(query(10), None);
+        {
+            let mut table = idx.write();
+            assert_eq!(table.remove_taken(25), Some(30));
+            idx.fast.publish(&table);
+        }
+        assert_eq!(query(30).unwrap().start, 10);
     }
 
     #[test]

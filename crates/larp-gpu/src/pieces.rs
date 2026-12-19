@@ -36,17 +36,16 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_size`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
-//!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
-//!   are placed first fit, which keeps them low and the chunks few. Where
+//!   pieces' bytes rounded to chunks. Prefer holes in the fullest occupied
+//!   chunks so that lightly used ones can drain and unmap. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
 //!   the buffer is committed whole.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
 //!   alignment), its length the buffer's count times stride rounded up to
-//!   256. Free space per large buffer: a first-fit list in 256-byte units.
+//!   256. Free space per large buffer: runs in 256-byte units.
 //! - **Bytes up.** At the making the system copy's bytes are read into
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
@@ -113,7 +112,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -129,12 +128,11 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-pub(crate) const CHUNK: u64 = 4 << 20;
+/// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
+pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
+pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
+/// Shorter than the 500 ms sparse idle window under pressure.
+const RECENT_EMPTY_MS: u64 = 450;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -143,6 +141,60 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+
+fn parse_chunk_override(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "1" => Some(1 << 20),
+        "2" => Some(2 << 20),
+        "4" => Some(4 << 20),
+        _ => None,
+    }
+}
+
+fn chunk_size_for(tight: bool, override_bytes: Option<u64>) -> u64 {
+    override_bytes.unwrap_or(if tight { CHUNK_TIGHT } else { CHUNK_NORMAL })
+}
+
+/// Latch the chunk size and heap policy together. A size override does not
+/// change how many chunks a heap holds. Do not keep a pre-host default.
+pub(crate) fn geometry_sizing() -> (u64, bool) {
+    static SIZING: OnceLock<(u64, bool)> = OnceLock::new();
+    if let Some(&sizing) = SIZING.get() {
+        return sizing;
+    }
+    let override_bytes = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|raw| {
+        let parsed = parse_chunk_override(&raw);
+        if parsed.is_none() {
+            tracing::warn!("LARP_GEOMETRY_CHUNK_MB expects 1, 2 or 4, using automatic sizing");
+        }
+        parsed
+    });
+    if crate::host::host().is_none() {
+        return (chunk_size_for(false, override_bytes), false);
+    }
+    *SIZING.get_or_init(|| {
+        let tight = crate::heaps::geometry_tight();
+        let size = chunk_size_for(tight, override_bytes);
+        tracing::info!(chunk_mb = size >> 20, tight, overridden = override_bytes.is_some(), "pieces: geometry sparse chunk size");
+        (size, tight)
+    })
+}
+
+pub(crate) fn chunk_size() -> u64 {
+    geometry_sizing().0
+}
+
+fn fullest_first() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    // Opt-in pending further 8 GB fast-drive testing: default-on regressed
+    // Geometry pool peak by +164 to +318 MB on 1080q-60 vodka-gate while
+    // 2 MiB tight chunks and 8 MiB heaps alone reduced Geometry below v0.7.7.
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_GEOMETRY_FULLEST_FIRST").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -249,11 +301,73 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// Only large buffers are suballocated.
+    space: Option<Space>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
+/// Free runs and occupancy change together under STATE. Resting pieces still
+/// occupy their units until settlement. Placement never needs the sparse lock.
+struct Space {
+    free: BTreeMap<u32, u32>,
+    chunk_units: u32,
+    chunk_used: Vec<u32>,
+    chunk_emptied_ms: Vec<u64>,
+}
+
+impl Space {
+    fn new(chunk: u64) -> Self {
+        let count = (LARGE / chunk) as usize;
+        Self {
+            free: BTreeMap::from([(0, UNITS)]),
+            chunk_units: (chunk / UNIT) as u32,
+            chunk_used: vec![0; count],
+            chunk_emptied_ms: vec![0; count],
+        }
+    }
+
+    fn chunk_range(&self, c: usize) -> (u32, u32) {
+        let start = c as u32 * self.chunk_units;
+        (start, (start + self.chunk_units).min(UNITS))
+    }
+
+    fn chunk_cap(&self, c: usize) -> u32 {
+        let (start, end) = self.chunk_range(c);
+        end.saturating_sub(start)
+    }
+
+    fn take(&mut self, first: u32, n: u32) {
+        take_range(&mut self.free, first, n);
+        self.adjust_chunks(first, n, true, 0);
+    }
+
+    /// A rollback passes zero so it cannot advertise a failed mapping as recent.
+    fn release(&mut self, first: u32, n: u32, now_ms: u64) {
+        give(&mut self.free, first, n);
+        self.adjust_chunks(first, n, false, now_ms);
+    }
+
+    fn adjust_chunks(&mut self, first: u32, n: u32, add: bool, now_ms: u64) {
+        let end = first + n;
+        let mut at = first;
+        while at < end {
+            let c = (at / self.chunk_units) as usize;
+            let next = ((c as u32 + 1) * self.chunk_units).min(end);
+            let delta = next - at;
+            if add {
+                self.chunk_used[c] += delta;
+                self.chunk_emptied_ms[c] = 0;
+            } else {
+                self.chunk_used[c] -= delta;
+                if self.chunk_used[c] == 0 {
+                    self.chunk_emptied_ms[c] = now_ms;
+                }
+            }
+            at = next;
+        }
+    }
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -366,8 +480,8 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                    if let Some(space) = self.buffers.get_mut(&slot).and_then(|b| b.space.as_mut()) {
+                        space.release(first, n, crate::host::now_ms().max(1));
                     }
                     drop(span);
                 }
@@ -418,10 +532,11 @@ impl State {
         let host = crate::host::host()?;
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
+        let chunk = chunk_size();
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -459,8 +574,8 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        let space = large.then(|| Space::new(chunk));
+        self.buffers.insert(slot, Buffer { resource, slots, space, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -481,31 +596,28 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
-            }
-        }
+        let mut spaces = self.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?)));
+        let found = if fullest_first() {
+            pick_place(spaces, n, crate::host::now_ms())
+        } else {
+            spaces.find_map(|(slot, s)| {
+                let (&first, _) = s.free.iter().find(|&(_, &len)| len >= n)?;
+                Some((slot, first))
+            })
+        };
         let (slot, first) = match found {
             Some(found) => found,
-            None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
-            }
+            None => (self.new_buffer(1, LARGE, true)?, 0),
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
+        let space = b.space.as_mut()?;
+        space.take(first, n);
         let span = match &b.sparse {
             Some(sparse) => match sparse.span(offset, len) {
                 Some(span) => Some(span),
                 None => {
-                    if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
-                    }
+                    space.release(first, n, 0);
                     add(NO_BUFFER, 1);
                     return None;
                 }
@@ -534,7 +646,7 @@ impl State {
             self.by_object.remove(&p.object);
         }
         let started = crate::host::submissions().0;
-        let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
+        let own = self.buffers.get(&p.slot).is_some_and(|b| b.space.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
     }
@@ -627,30 +739,146 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
+/// Remove a possibly interior range, retaining both free remainders.
+fn take_range(free: &mut BTreeMap<u32, u32>, at: u32, n: u32) {
+    // First-fit takes the head of a run. Only an interior placement
+    // needs a predecessor search and leaves a prefix behind.
+    let end = if let Some(len) = free.remove(&at) {
+        at + len
+    } else {
+        let (&start, len) = free.range_mut(..at).next_back().expect("placement in a free run");
+        let end = start + *len;
+        *len = at - start;
+        end
+    };
+    debug_assert!(at + n <= end);
+    if at + n < end {
+        free.insert(at + n, end - (at + n));
     }
-    Some(first)
+}
+
+fn first_fit_in_chunk(free: &BTreeMap<u32, u32>, (start, end): (u32, u32), n: u32) -> Option<u32> {
+    if end.saturating_sub(start) < n {
+        return None;
+    }
+    if let Some((&a, &len)) = free.range(..start).next_back()
+        && a + len >= start + n
+    {
+        return Some(start);
+    }
+    free.range(start..=end - n).find_map(|(&a, &len)| (len >= n).then_some(a))
+}
+
+/// Search across all slots before falling back to the next tier. Keep the
+/// lowest slot and address on ties. Only take the winning range in room().
+fn pick_place<'a>(
+    spaces: impl Iterator<Item = (u32, &'a Space)> + Clone,
+    n: u32,
+    now_ms: u64,
+) -> Option<(u32, u32)> {
+    // 1. Pack the fullest occupied chunk with a contiguous fit.
+    let mut best: Option<(u32, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
+        }
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used == 0 || best.is_some_and(|(score, ..)| used <= score) || s.chunk_cap(c) - used < n {
+                continue;
+            }
+            if let Some(first) = first_fit_in_chunk(&s.free, s.chunk_range(c), n) {
+                best = Some((used, slot, first));
+            }
+        }
+    }
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
+    }
+
+    // 2. Straddle two occupied chunks, maximizing the less occupied side.
+    // A free run spanning more than one boundary has an empty middle
+    // chunk. With no intra-chunk fit, a qualifying run must straddle.
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
+        }
+        for (&first, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let c = (first / s.chunk_units) as usize;
+            if (first + len - 1) / s.chunk_units != c as u32 + 1 {
+                continue;
+            }
+            let score = s.chunk_used[c].min(s.chunk_used[c + 1]);
+            if score > 0 && best.is_none_or(|(prev, ..)| score > prev) {
+                best = Some((score, slot, first));
+            }
+        }
+    }
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
+    }
+
+    // 3. A wholly free chunk is one contiguous fit. Prefer the most
+    // recently emptied chunk while it is likely to still be mapped.
+    let mut empty: Option<(u64, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
+        }
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used != 0 || s.chunk_cap(c) < n {
+                continue;
+            }
+            let at = s.chunk_emptied_ms[c];
+            let score = if now_ms.saturating_sub(at) <= RECENT_EMPTY_MS { at } else { 0 };
+            if empty.is_none_or(|(prev, ..)| score > prev) {
+                empty = Some((score, slot, s.chunk_range(c).0));
+            }
+        }
+    }
+    if let Some((_, slot, first)) = empty {
+        return Some((slot, first));
+    }
+
+    // 4. For a large or fragmented request minimize new chunks, then total
+    // chunks touched. Check the run start and the first aligned alternative.
+    let mut multi: Option<((usize, usize), u32, u32)> = None;
+    for (slot, s) in spaces {
+        for (&start, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let aligned = start.next_multiple_of(s.chunk_units);
+            let extra = (aligned > start && aligned + n <= start + len).then_some(aligned);
+            for first in std::iter::once(start).chain(extra) {
+                let a = (first / s.chunk_units) as usize;
+                let b = ((first + n - 1) / s.chunk_units) as usize;
+                let new = s.chunk_used[a..=b].iter().filter(|&&used| used == 0).count();
+                let score = (new, b - a + 1);
+                if multi.is_none_or(|(prev, ..)| score < prev) {
+                    multi = Some((score, slot, first));
+                }
+            }
+        }
+    }
+    multi.map(|(_, slot, first)| (slot, first))
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
+fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) {
+    // Remove the right neighbour once, then extend the left one in place.
+    if let Some(right) = free.remove(&(first + n)) {
+        n += right;
+    }
+    if let Some((&left, width)) = free.range_mut(..first).next_back()
+        && left + *width == first
     {
-        free.remove(&a);
-        first = a;
-        n += len;
+        *width += n;
+    } else {
+        free.insert(first, n);
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1184,6 +1412,145 @@ pub(crate) fn released(system: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_size_for_selects_2mib_on_tight_and_honors_valid_overrides() {
+        for (tight, default) in [(true, 2 << 20), (false, 4 << 20)] {
+            assert_eq!(chunk_size_for(tight, None), default);
+            for (raw, mib) in [("1", 1), ("2", 2), ("4", 4), (" 2 ", 2)] {
+                let chunk = chunk_size_for(tight, parse_chunk_override(raw));
+                assert_eq!(chunk, mib << 20);
+                assert!(chunk.is_multiple_of(64 << 10) && LARGE.is_multiple_of(chunk));
+                let space = Space::new(chunk);
+                let last = space.chunk_used.len() - 1;
+                assert_eq!(space.chunk_cap(last), ((chunk - TAIL) / UNIT) as u32);
+                assert_eq!(space.chunk_range(last).1, UNITS);
+            }
+            for invalid in ["", "0", "3", "8", "16", "-1", "2MB"] {
+                assert_eq!(parse_chunk_override(invalid), None);
+                assert_eq!(chunk_size_for(tight, parse_chunk_override(invalid)), default);
+            }
+        }
+    }
+
+    fn pick(s: &Space, n: u32, now_ms: u64) -> Option<u32> {
+        pick_place(std::iter::once((0, s)), n, now_ms).map(|(_, first)| first)
+    }
+
+    #[test]
+    fn fullest_chunk_first_packs_occupied_before_unmapped_and_drains_sparse_chunks() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        let piece = u / 10;
+        s.take(0, piece);
+        s.take(2 * u, u - 2 * piece);
+        for expected in [3 * u - 2 * piece, 3 * u - piece] {
+            let first = pick(&s, piece, 100).unwrap();
+            assert_eq!(first, expected);
+            s.take(first, piece);
+        }
+        assert_eq!(pick(&s, piece, 100), Some(piece));
+        assert_eq!(&s.chunk_used[..3], &[piece, 0, u]);
+
+        // The last old piece can settle without a new piece pinning chunk 0.
+        s.release(0, piece, 100);
+        assert_eq!(s.chunk_used[0], 0);
+        s.release(3 * u - piece, piece, 200);
+        assert_eq!(pick(&s, piece, 1000), Some(3 * u - piece));
+    }
+
+    #[test]
+    fn fullest_fit_across_slots_can_start_inside_a_run_but_never_crosses_a_boundary() {
+        let mut low = Space::new(CHUNK_TIGHT);
+        let mut high = Space::new(CHUNK_TIGHT);
+        let u = low.chunk_units;
+        low.take(0, 1);
+        high.take(u + 32, u - 32);
+        assert_eq!(pick_place([(1, &low), (5, &high)].into_iter(), 32, 100), Some((5, u)));
+        assert_eq!(pick(&high, 33, 100), Some(0));
+        // Two separate holes are not one contiguous fit.
+        high.release(u + 64, 16, 100);
+        assert_eq!(pick(&high, 40, 100), Some(0));
+    }
+
+    #[test]
+    fn straddle_only_when_no_intra_chunk_fit_and_prefer_the_fuller_pair() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        s.take(0, u - 4);
+        s.take(u + 4, u - 4);
+        s.take(2 * u, u - 4);
+        s.take(3 * u + 4, u - 4);
+        s.release(8, 6, 10);
+        assert_eq!(pick(&s, 8, 100), Some(3 * u - 4));
+        s.release(32, 8, 10);
+        assert_eq!(pick(&s, 8, 100), Some(32));
+        assert_eq!(pick(&s, 9, 100), Some(4 * u));
+    }
+
+    #[test]
+    fn empty_chunk_prefers_recently_emptied_within_idle_window() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        for (c, at) in [(1, 900), (2, 1000)] {
+            s.take(c * u, 1);
+            s.release(c * u, 1, at);
+        }
+        assert_eq!(pick(&s, u, 1100), Some(2 * u));
+        assert_eq!(pick(&s, u, 1450), Some(2 * u));
+        assert_eq!(pick(&s, u, 1451), Some(0));
+        s.take(2 * u, 1);
+        assert_eq!(s.chunk_emptied_ms[2], 0);
+    }
+
+    #[test]
+    fn multi_chunk_piece_aligns_to_chunk_boundary_to_avoid_extra_chunk() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        let start = 3 * u / 4;
+        let n = 5 * u / 4;
+        s.take(0, start);
+        s.take(start + 3 * u, UNITS - (start + 3 * u));
+        // 1.5 + 2.5 MiB ends exactly at 4 MiB and needs just one new chunk.
+        assert_eq!(pick(&s, n, 100), Some(start));
+        // One unit later would touch three chunks with the same two new maps.
+        s.take(start, 1);
+        assert_eq!(pick(&s, n, 100), Some(u));
+    }
+
+    #[test]
+    fn run_edges_and_bridges_preserve_free_units() {
+        let mut free = BTreeMap::from([(2, 8), (14, 4)]);
+        take_range(&mut free, 2, 3);
+        assert_eq!(free, BTreeMap::from([(5, 5), (14, 4)]));
+        take_range(&mut free, 14, 4);
+        take_range(&mut free, 8, 2);
+        assert_eq!(free, BTreeMap::from([(5, 3)]));
+        give(&mut free, 2, 3);
+        give(&mut free, 14, 4);
+        give(&mut free, 8, 6);
+        assert_eq!(free, BTreeMap::from([(2, 16)]));
+    }
+
+    #[test]
+    fn take_range_splits_middle_of_free_run_and_rollback_restores_chunk_used() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        s.take(32768, UNITS - 32768);
+        s.take(8192, 4096);
+        assert_eq!(s.free, BTreeMap::from([(0, 8192), (12288, 20480)]));
+        assert_eq!(s.chunk_used[1], 4096);
+        s.release(8192, 4096, 0);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+        assert_eq!(s.chunk_used[1], 0);
+        assert_eq!(s.chunk_emptied_ms[1], 0);
+
+        s.take(8191, 8194);
+        assert_eq!(&s.chunk_used[..3], &[1, 8192, 1]);
+        s.release(8191, 8194, 0);
+        assert_eq!(&s.chunk_used[..3], &[0; 3]);
+        assert_eq!(&s.chunk_emptied_ms[..3], &[0; 3]);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+    }
 
     pub(super) fn insert(s: &mut State, address: u64, system: usize, used: usize) {
         s.pieces.insert(
@@ -1735,8 +2102,8 @@ pub(crate) fn report(frames: f64) {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
-            s.buffers.values().filter(|b| b.free.is_some()).count(),
-            s.buffers.values().filter(|b| b.free.is_none()).count(),
+            s.buffers.values().filter(|b| b.space.is_some()).count(),
+            s.buffers.values().filter(|b| b.space.is_none()).count(),
             s.resting.len(),
         )
     });
@@ -1784,10 +2151,10 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, CHUNK_TIGHT, CHUNK_NORMAL];
+    let on_steps = state().as_ref().map_or([0; STEPS.len()], |s| {
+        let mut held = [0u64; STEPS.len()];
+        let mut next = [0u64; STEPS.len()];
         for (&address, p) in &s.pieces {
             for (i, step) in STEPS.iter().enumerate() {
                 let first = (address / step).max(next[i]);
@@ -1802,15 +2169,16 @@ pub(crate) fn report(frames: f64) {
     });
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
+         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks of {} MiB mapped); per frame: chunks mapped \
          {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
+         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 2 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
         n.mapped,
+        chunk_size() >> 20,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
@@ -1820,6 +2188,7 @@ pub(crate) fn report(frames: f64) {
         mib(on_steps[1]),
         mib(on_steps[2]),
         mib(on_steps[3]),
+        mib(on_steps[4]),
     );
     let (answered, answerers) = ANSWERED.take(frames);
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);

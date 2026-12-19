@@ -4,13 +4,15 @@ import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
-  'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
-  'formatSliderReadout',
+  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
+  'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
+  'saveSegmentedSetting', 'setLaunchOptionValue',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -20,16 +22,16 @@ const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
 assert.equal(parts.length, names.length + variables.length)
-const script = new Script(launcherScript(parts.map(node => node.getText()).join('\n')), { filename: 'launcher:settings' })
+const script = new Script(launcherScript(parts.map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:settings' })
 
 function launcher(hardware, saved) {
   const state = {
     values: { ...saved }, pendingSettingWrites: {}, settingsRequest: 0, settingFlushTimer: undefined,
     definitions: new Map([
-      ['frame_generation', { label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
+      ['frame_generation', { key: 'frame_generation', label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    settingCopy, friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -54,14 +56,15 @@ function detecting(tab, saved) {
     tab, probe, config: { paths: { dataDir: 'A' }, launch: {} }, savingCount: 0,
     invoke(command) { assert.equal(command, 'hardware_info'); return probe.promise },
     updateChrome() {}, updateFactsBar() {}, el() {},
-    updateQuickGraphics() { app.html = app.renderQuickGraphicsInner() },
-    drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) },
+    updateQuickGraphics() { app.drawSettingsTabContent() },
+    drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) + app.renderTitleSettingRow(app.definitions.get('frame_generation')) },
     renderSegmentedHtml(_kind, key, _current, _options, disabled) {
-      return key === 'frame_generator' ? (disabled ? 'generator-disabled' : 'generator-enabled') : ''
+      return key.startsWith('frame_gen') ? key + (disabled ? '-disabled' : '-enabled') : ''
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
     percentageKeys: new Set(), displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
-    renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '', renderFitHint: () => '',
+    consoleField: { label: 'Console profile', description: '' }, renderConsoleProfileControl: () => '',
+    renderPresetRow: () => '', runtimeNote: () => '', renderFitHint: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()
@@ -69,14 +72,14 @@ function detecting(tab, saved) {
   return app
 }
 
-test('Play and Settings wait for GPU detection before accepting Auto or reset, then save once', async () => {
+test('Graphics controls wait for GPU detection before accepting Auto or reset, then save once', async () => {
   for (const [tab, gpu, amount] of [['Play', amd, '3x'], ['Settings', intel, '4x']]) {
     const app = detecting(tab, { frame_generator: 'xess', frame_generation: amount })
-    assert.match(app.html, tab === 'Play' ? /<select [^>]*data-setting="frame_generator" disabled>/ : /generator-disabled/)
+    assert.match(app.html, /frame_generator-disabled/)
     if (tab === 'Settings') assert.match(app.html, /data-revert-key="frame_generator"[^>]* disabled>/)
     app.probe.resolve(gpu)
     await app.done
-    assert.match(app.html, tab === 'Play' ? /<select [^>]*data-setting="frame_generator">/ : /generator-enabled/)
+    assert.match(app.html, tab === 'Play' ? /frame_generation-enabled/ : /frame_generator-enabled/)
     assert.doesNotMatch(app.html, /data-revert-key="frame_generator"[^>]* disabled>/)
     assert.equal(app.settingValue('frame_generation'), amount)
     assert.equal(app.flashes.length, 0)
@@ -97,7 +100,7 @@ test('NVIDIA, unknown and failed probes unlock Auto without rewriting high multi
       await assert.rejects(app.done, /GPU unavailable/)
       assert.equal(app.compactGpuName(undefined), 'No GPU reported')
     }
-    assert.match(app.html, /<select [^>]*data-setting="frame_generator">/)
+    assert.match(app.html, /frame_generation-enabled/)
     assert.equal(app.flashes.length, 0)
     app.saveTitleSetting('frame_generator', 'default')
     assert.deepEqual(app.batch, { frame_generator: 'default' })
@@ -118,7 +121,7 @@ test('probe completion cannot edit an Auto profile loaded during startup or undo
   off.saveTitleSetting('frame_generation', 'default')
   off.probe.resolve(intel)
   await off.done
-  assert.match(off.html, /<select [^>]*data-setting="frame_generator" disabled>/)
+  assert.match(off.html, /frame_generation-enabled/)
   assert.deepEqual(off.batch, { frame_generation: 'default' })
   assert.equal(off.flashes.length, 1)
 })
@@ -126,7 +129,11 @@ test('probe completion cannot edit an Auto profile loaded during startup or undo
 test('a debounced edit invalidates an older read and keeps its timer when detection settles', async () => {
   const app = detecting('Play', { frame_generation: '3x' })
   const read = Promise.withResolvers()
-  app.invoke = command => { assert.equal(command, 'load_settings'); return read.promise }
+  app.invoke = command => {
+    if (command === 'load_vram_observed') return Promise.resolve(null)
+    assert.equal(command, 'load_settings')
+    return read.promise
+  }
   const loading = app.refreshSettings()
   app.saveTitleSetting('gamma', '15', undefined, 180)
   read.resolve({ gamma: '1', frame_generation: '4x' })
@@ -169,8 +176,58 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
   }
 })
 
+test('manual multipliers and INT8 changes save only the effective unlocker and refresh its warning', () => {
+  for (const arch of ['ada', 'blackwell', 'ampere', 'turing']) {
+    const app = launcher({ ...nvidia, arch }, { neural_rendering: 'on' })
+    const launch = { useMfgUnlocker: true, dlssInt8: 'off' }
+    const writes = []
+    Object.assign(app, {
+      hardwarePending: false, config: { launch }, tx: String, launchFields: [],
+      saveConfig: async () => { writes.push({ ...launch }) }, refreshSettingsViewPreservingFocus() {},
+    })
+    const older = ['ampere', 'turing'].includes(arch)
+    for (const value of ['2x', '3x', '4x', '2x']) {
+      app.saveSegmentedSetting('frame_generation', value)
+      const unlock = older || (arch === 'ada' && value !== '2x')
+      assert.equal(launch.useMfgUnlocker, unlock)
+      assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !unlock)
+      assert.equal(app.neuralRenderingWarning().includes('openNR'), unlock)
+    }
+    app.values.upscaler = 'fsr'
+    assert.equal(app.getFieldDimState('dlssInt8').disabled, !older)
+    assert.equal(app.getFieldDimState('ray_reconstruction').disabled, true)
+    app.setLaunchOptionValue('dlssInt8', 'm-int8')
+    assert.equal(writes.at(-1).useMfgUnlocker, false)
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
+    assert.equal(app.neuralRenderingWarning(), '')
+    app.setLaunchOptionValue('dlssInt8', 'off')
+    assert.equal(writes.at(-1).useMfgUnlocker, older)
+    app.saveSegmentedSetting('frame_generator', 'fsr')
+    assert.equal(app.getFieldDimState('dlssInt8').disabled, true)
+    assert.equal(launch.useMfgUnlocker, older, 'FSR keeps the choice for the next switch to DLSS')
+    // With openNR on, the unlocker loads only for a saved DLSS choice.
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
+    app.values.neural_rendering = 'off'
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    app.values.neural_rendering = 'on'
+    assert.equal(app.neuralRenderingWarning(), '')
+    app.saveSegmentedSetting('frame_generator', 'dlss')
+    assert.equal(launch.useMfgUnlocker, older)
+    app.saveSegmentedSetting('frame_generation', 'default')
+    assert.equal(launch.useMfgUnlocker, older, 'RTX 20/30 stay ready while frame generation is off')
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
+    app.values.neural_rendering = 'off'
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    app.values.neural_rendering = 'on'
+    assert.equal(app.neuralRenderingWarning(), '')
+    launch.useMfgUnlocker = false
+    app.saveSegmentedSetting('frame_generation', 'off')
+    assert.equal(launch.useMfgUnlocker, false, 'turning frame generation off never opts back in')
+  }
+})
+
 test('the save confirmation names the selected default option', () => {
-  for (const [key, label] of [['frame_generation', 'Frame generation'], ['display_mode', 'Display mode'], ['texture_detail', 'Texture detail']]) {
+  for (const [key, label] of [['frame_generation', 'Frame generation'], ['display_mode', 'Display mode'], ['texture_detail', 'Texture quality']]) {
     const app = launcher(nvidia, {})
     const clicked = segmentedTitleControls[key].find(opt => opt.value === 'default')
     assert.notEqual(clicked.label, 'Auto')
@@ -212,11 +269,13 @@ test('HDR controls remain gated and use the runtime choices in the split rendere
 
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {
   for (const [key, value, label] of [
-    ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off (0)'], ['motion_blur', 'default', 'Auto'],
+    ['texture_detail', '1 level down', 'Half'], ['texture_detail', '2 levels down', 'Quarter'],
+    ['perf_alerts', 'always', 'Always'], ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off'], ['taa', '1', 'On'], ['taa', '2', 'On (alternate)'], ['motion_blur', 'default', 'Auto'],
   ]) {
     const app = launcher(nvidia, {})
     app.saveTitleSetting(key, value)
-    assert.deepEqual(app.flashes, [key + ': ' + label])
+    assert.deepEqual(app.flashes, [settingCopy[key].label + ': ' + label])
+    assert.equal(app.batch[key], value)
   }
 })
 
@@ -377,4 +436,105 @@ test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
       assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
     }
   }
+})
+
+test('the FPS cap control offers exactly the runtime frame_rate choices, 120 included', async () => {
+  const { readFileSync } = await import('node:fs')
+  const rust = readFileSync(new URL('../../crates/larp-game/src/settings.rs', import.meta.url), 'utf8')
+  const block = rust.slice(rust.indexOf('key: "frame_rate"'))
+  const choices = [...block.slice(0, block.indexOf('when:')).matchAll(/c\("(\d+)", \d+\.0\)/g)].map(match => match[1])
+  assert.deepEqual(choices, ['20', '30', '40', '60', '120'])
+  assert.deepEqual(segmentedTitleControls.frame_rate.map(option => option.value), ['default', ...choices])
+  assert.deepEqual(segmentedTitleControls.frame_rate.slice(1).map(option => option.label), choices)
+})
+
+const writeHandlers = ['applySetupFix', 'applyPresetSettings', 'flushSettingWrites', 'reportSaveFailure',
+  'saveConfig', 'listenForClose', 'closeAfterSaving', 'flushPendingWrites', 'runAction']
+const writesScript = new Script(launcherScript(statements
+  .filter(node => ts.isFunctionDeclaration(node) && writeHandlers.includes(node.name?.text))
+  .map(node => node.getText().replace(/^export /, '')).join('\n')))
+
+function writeFixture() {
+  const calls = [], notices = []
+  const appWindow = {
+    async onCloseRequested(handler) { appWindow.request = handler; return () => calls.push('unlisten') },
+    async close() { calls.push('close') },
+  }
+  const app = {
+    config: { activeProfile: 'Mine', paths: { dataDir: 'data' }, launch: { console: 'series-x' } },
+    values: { bvh_quality: 'ultra' }, pendingSettingWrites: {}, settingsRequest: 0, savingCount: 0,
+    setupResults: {}, tab: 'System', structuredClone, t: String, el() {}, updateSyncPill() {},
+    configQueue: Promise.resolve(), settingsQueue: Promise.resolve(), bindingsQueue: Promise.resolve(),
+    renderPane() {}, refreshSettings() {}, flashSaved() {}, window: { clearTimeout() {} },
+    setTimeout, clearTimeout, CLOSE_FLUSH_TIMEOUT_MS: 5000,
+    recommendedPreset: () => ({ console: 'series-s', texture: 'default' }),
+    consoleProfileEdit: console => ({ launch: { console }, settings: { bvh_quality: 'default' } }),
+    setNotice(error) { notices.push(String(error)) }, notices, calls, appWindow,
+    closing: false, closeFlushFailed: false, closeListener: undefined, updateLocksClose: () => false,
+    isTauri: () => true, getCurrentWindow: () => appWindow,
+    async invoke(cmd, args) {
+      if (cmd === 'save_config') calls.push(args.config.launch.console)
+      else if (cmd === 'save_settings') {
+        calls.push({ ...args.changes })
+        return app.saveIni()
+      } else if (cmd === 'finish_close') {
+        calls.push('finish_close')
+        return app.finishClose ? app.finishClose() : true
+      } else assert.fail(cmd)
+    },
+  }
+  writesScript.runInNewContext(app)
+  return app
+}
+
+test('PC Setup rolls back the saved console and reports a rejected INI write', async () => {
+  const app = writeFixture()
+  app.saveIni = () => { throw Error('settings.ini read only') }
+  assert.equal(await app.applySetupFix('preset'), false)
+  assert.deepEqual(app.calls, ['series-s', { bvh_quality: 'default' }, 'series-x'])
+  assert.equal(app.config.launch.console, 'series-x')
+  assert.match(app.setupResults.preset, /read only/)
+  assert.match(app.notices[0], /read only/)
+})
+
+test('custom and native close drain debounce timers and call finish_close without unlistening', async () => {
+  for (const native of [false, true]) {
+    const app = writeFixture()
+    const ini = Promise.withResolvers()
+    app.saveIni = () => ini.promise
+    app.settingFlushTimer = 1
+    app.colorSaveTimer = 2
+    app.pendingSettingWrites.gamma = '15'
+    app.listenForClose()
+    const close = native
+      ? app.appWindow.request({ preventDefault() { app.calls.push('prevented') } })
+      : app.runAction('win-close')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(app.settingFlushTimer, undefined)
+    assert.equal(app.colorSaveTimer, undefined)
+    assert.deepEqual(app.calls, [...(native ? ['prevented'] : []), 'series-x', { gamma: '15' }])
+    app.pendingSettingWrites.gamma = '16'
+    app.settingFlushTimer = 3
+    ini.resolve({ gamma: '15' })
+    await close
+    // Listener stays registered and window closes via finish_close (safe across F5 reload and busy refusals).
+    assert.deepEqual(app.calls.slice(-2), [{ gamma: '16' }, 'finish_close'])
+    assert.ok(!app.calls.includes('unlisten'))
+    assert.ok(!app.calls.includes('close'))
+    assert.ok(app.closeListener)
+  }
+})
+
+test('a failed close flush keeps the window open, skips finish_close, and lets a second close exit', async () => {
+  const app = writeFixture()
+  app.saveIni = () => { throw Error('write failed') }
+  app.pendingSettingWrites.gamma = '15'
+  app.listenForClose()
+  await app.appWindow.request({ preventDefault() { app.calls.push('prevented') } })
+  assert.deepEqual(app.calls, ['prevented', { gamma: '15' }])
+  assert.match(app.notices.at(-1), /write failed/)
+  assert.ok(!app.calls.includes('finish_close'))
+  // Second close after failure exits without getting stuck forever.
+  await app.runAction('win-close')
+  assert.equal(app.calls.at(-1), 'finish_close')
 })

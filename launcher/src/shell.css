@@ -375,45 +375,6 @@ html[dir="rtl"] .nav-item {
   min-height: 30px;
 }
 
-/* the version card at the bottom of the rail, like DHR's rider card */
-.rail-update-btn {
-  min-height: 46px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: var(--r);
-  background: var(--raise);
-  color: var(--fg-muted);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.rail-update-btn:hover:not(:disabled) {
-  background: var(--raise-hi);
-  border: 0;
-  color: var(--fg);
-}
-
-.rail-update-btn.has-update {
-  border: 0;
-  background: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 750;
-}
-
-.rail-update-btn.has-update .dot.live {
-  background: var(--accent-fg);
-}
-
-.compact-update { display: none; }
-
-.rail-update-ver {
-  font-family: var(--font-sans);
-  font-size: 13px;
-  font-weight: 800;
-  color: var(--fg);
-  opacity: 1;
-}
-
 /* page */
 .workspace {
   --content-inset: 40px;
@@ -524,7 +485,7 @@ html[dir="rtl"] .nav-item {
   margin-inline-end: auto;
   padding-inline-end: 12px;
   overflow-wrap: anywhere;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   font-size: 12px;
 }
 
@@ -1629,6 +1590,20 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   overflow-y: auto;
 }
 
+@media (max-height: 520px) {
+  .console-surface { min-height: 48px; }
+  #canvas.is-console .canvas-inner { padding-block: 6px; gap: 6px; }
+  .console-shell, .console-toolbar { gap: 6px; }
+  .console-toolbar { flex-wrap: nowrap; }
+  .console-toolbar .search-wrap { flex-basis: 112px; min-width: 112px; }
+  .console-toolbar .segmented {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .console-toolbar .seg-btn { flex: none; padding-inline: 5px; }
+}
+
 .log-row:hover {
   background: var(--raise);
 }
@@ -1714,8 +1689,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
   /* Keep an accessible name when only the icon fits. */
   .nav-label,
-  .rail-link-text,
-  .rail-update-label {
+  .rail-link-text {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1728,26 +1702,10 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
     padding: 0;
   }
 
-  .rail-update-btn,
   .rail-link {
     justify-content: center;
     padding: 0 4px;
   }
-
-  .rail-update-ver {
-    font-size: 10px;
-  }
-
-  .has-update .rail-update-ver { display: none; }
-  .compact-update {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 2px;
-    font-size: 10px;
-    overflow-wrap: anywhere;
-  }
-  .compact-update svg { width: 14px; height: 14px; }
 
   .setting-row,
   .runtime-row {
@@ -1936,8 +1894,8 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 }
 
 #update-menu {
-  inset-inline-start: 12px;
-  bottom: calc(var(--footer-height) + 70px);
+  max-width: calc(100vw - 24px);
+  overflow-y: auto;
 }
 
 .action-menu button {
@@ -1966,7 +1924,6 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .action-menu p { padding: 10px; color: var(--fg-muted); font-size: 13px; overflow-wrap: anywhere; }
 .action-menu .error { color: var(--danger); }
 #menu-update:enabled, .update-banner-head > svg { color: var(--accent); }
-.has-update .rail-update-ver { color: inherit; }
 
 .release-notes {
   overflow: auto;
@@ -2049,14 +2006,14 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 #update-banner small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .quick-card .section-head { min-height: 36px; align-items: center; }
 .quick-card .sync-pill { flex: 1; justify-content: end; }
-.quick-pair .generator-select { width: 132px; }
 /* Leave room for the localized Auto mode and its render dimensions. */
-.quick-pair .select-wrap:has(#quick-upscaler-mode) { width: max-content; min-width: min(230px, 100%); }
 .setting-control-cell.wide:has(#setting-upscaler_mode) { width: max-content; min-width: min(300px, 100%); }
 .quick-pair .seg-btn { padding-inline: 8px; }
-.quick-item:has(#quick-upscaler-mode) { column-gap: 10px; }
-.quick-item:has(#quick-upscaler-mode) .quick-copy { flex-basis: 94px; }
-.quick-item:has(#quick-generator) .quick-copy { flex-basis: 148px; }
+.preset-row .segmented { display: flex; width: 100%; }
+.preset-row .seg-btn { flex: 1 1 92px; }
+.preset-row .seg-btn small { display: block; font-weight: 500; }
+.preset-info { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; width: 100%; }
+.preset-info .link-btn:first-of-type { margin-inline-start: auto; }
 .quick-runtime {
   display: flex;
   align-items: center;

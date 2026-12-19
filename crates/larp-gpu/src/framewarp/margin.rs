@@ -466,6 +466,20 @@ fn target_slot<T>(slots: &[Option<Arc<T>>], matches: impl Fn(&T) -> bool) -> Opt
         })
 }
 
+fn trim_idle<T>(targets: &mut [Option<Arc<T>>]) -> bool {
+    let mut busy = false;
+    for entry in targets {
+        if let Some(target) = entry {
+            if Arc::strong_count(target) == 1 {
+                *entry = None;
+            } else {
+                busy = true;
+            }
+        }
+    }
+    busy
+}
+
 impl Margin {
     fn disable(&mut self) {
         // No retry this session. Only in-flight guards need these now.
@@ -477,11 +491,12 @@ impl Margin {
     pub(super) fn before_resize(&mut self) {
         // Keep delayed guards visible to target_slot, so even across repeated
         // resizes at most two sets of textures and NGX handles can exist.
-        for entry in &mut self.targets {
-            if entry.as_ref().is_some_and(|t| Arc::strong_count(t) == 1) {
-                *entry = None;
-            }
-        }
+        self.trim_idle_targets();
+    }
+
+    /// Returns true while a recorded list still owns a target set.
+    pub(super) fn trim_idle_targets(&mut self) -> bool {
+        trim_idle(&mut self.targets)
     }
 
     /// Inputs enter and leave in READ, output in WRITE. None means no
@@ -569,6 +584,44 @@ impl Margin {
             self.disable();
         }
         Some((ok, hold))
+    }
+}
+
+#[cfg(test)]
+mod idle_target_tests {
+    use super::*;
+
+    #[test]
+    fn off_releases_idle_targets_and_retries_until_all_holds_retire() {
+        let first = Arc::new(1);
+        let second = first.clone();
+        let idle = Arc::new(2);
+        let weak = Arc::downgrade(&idle);
+        let mut targets = [Some(first.clone()), Some(idle)];
+
+        assert!(trim_idle(&mut targets));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(target_slot(&targets, |&id| id == 1), Some(0));
+        assert_eq!(target_slot(&targets, |_| false), Some(1));
+        drop(first);
+        assert!(trim_idle(&mut targets));
+        drop(second);
+        assert!(!trim_idle(&mut targets));
+        assert!(targets.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn rapid_off_on_cannot_bypass_the_two_busy_slot_limit() {
+        let first = Arc::new(1);
+        let second = Arc::new(2);
+        let mut targets = [Some(first.clone()), Some(second.clone())];
+        assert!(trim_idle(&mut targets));
+        assert_eq!(target_slot(&targets, |_| false), None);
+        drop(second);
+        assert!(trim_idle(&mut targets));
+        assert_eq!(target_slot(&targets, |_| false), Some(1));
+        drop(first);
+        assert!(!trim_idle(&mut targets));
     }
 }
 

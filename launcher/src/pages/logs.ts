@@ -83,11 +83,11 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
 
   if (isPagefileOom) {
     const pf = state.setupChecks.find(c => c.id === 'pagefile')
-    if (pf?.fix) {
+    if (pf?.review) {
       return {
-        text: t('Windows ran out of virtual memory (os error 1455). {0} Click below to set your pagefile to System Managed, then restart Windows.', backendText(pf.detail)),
+        text: t('Windows ran out of virtual memory (os error 1455). {0} Review the suggested pagefile change below, then restart Windows.', backendText(pf.detail)),
         actions: [
-          { label: 'Set Pagefile to System Managed', action: 'setup-pagefile', primary: true },
+          { label: 'Review pagefile fix', action: 'setup-pagefile', primary: true },
           { label: 'Open System', action: 'notice-open-setup' },
           { label: 'Open Logs Folder', action: 'open-logs' },
         ],
@@ -177,7 +177,7 @@ let pendingFrame: number | undefined
 
 function renderLogActions(): string {
   return `<div class="console-actions log-header-actions">
-    <button type="button" class="btn sm primary" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
+    <button type="button" class="btn sm" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
     <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
   </div>`
 }
@@ -263,6 +263,18 @@ function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivE
 
 function appendLogs(batch: DiagnosticLogLine[], timestamp: string): void {
   logBuffer.append(batch, timestamp)
+  // Adapted from https://git.gtahub.st/joshdude/PengVIn (GPL-3.0-or-later),
+  // 988fe7da and 92932246. Normalize complete CSI controls once on ingestion
+  // so search, highlighting and copy share identical text even for older hosts.
+  const lines = logBuffer.lines
+  for (let i = Math.max(0, lines.length - batch.length); i < lines.length; i++) {
+    const line = lines[i]
+    if (/[\x1b\x9b]/.test(line.text)) {
+      const suffix = line.text.endsWith(' [truncated]') ? ' [truncated]' : ''
+      const body = line.text.slice(0, line.text.length - suffix.length)
+      line.text = body.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '') + suffix
+    }
+  }
   if (state.tab !== 'Logs' || pendingFrame !== undefined) return
   pendingFrame = requestAnimationFrame(() => {
     pendingFrame = undefined

@@ -26,7 +26,7 @@ export function renderLauncherRows(): string {
     ${state.boot?.platform?.shortcut === false ? '' : `<div class="setting-row" data-row-key="desktopShortcut">
       <div class="setting-info">
         <span class="setting-label" id="shortcut-label">${tx('Desktop shortcut')}</span>
-        <p class="setting-desc">${tx('One click starts the game with these settings, without opening the launcher.')}</p>
+        <p class="setting-desc">${tx('Creates a shortcut that launches straight into the game.')}</p>
       </div>
       <div class="setting-control-cell shortcut-actions" role="group" aria-labelledby="shortcut-label">
         <button type="button" class="btn sm" id="shortcut-create" data-shortcut="create"${disabled}>${tx('Create shortcut')}</button>

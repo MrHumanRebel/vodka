@@ -302,7 +302,7 @@ test('manual checking keeps the trigger focusable, ignores duplicates and shows 
     assert.equal(check['aria-disabled'], 'false')
     assert.ok(!check.disabled)
     assert.match(rail['aria-label'], /0\.7\.1.*0\.7\.2/)
-    assert.match(rail.innerHTML, /compact-update.*<svg\/>.*0\.7\.2/)
+    assert.match(rail.innerHTML, /rail-update-ver.*0\.7\.1.*rail-update-label.*0\.7\.2/)
   }
 })
 

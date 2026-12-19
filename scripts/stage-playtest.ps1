@@ -7,11 +7,11 @@ Use a portable build from this checkout's HEAD with its SHA256SUMS.txt.
 The report's references are relative to the receipt directory (proof.py --root).
 No save or cache is replaced. Keep the old installation and the transaction files.
 .EXAMPLE
-.\scripts\stage-playtest.ps1 -Package dist\vodka-win64.zip -JsonOut playtest.json
+.\scripts\stage-playtest.ps1 -Package dist\vodka-win64.zip -Profile profile.json -JsonOut playtest.json
 .EXAMPLE
 .\scripts\stage-playtest.ps1 --restore F:\private\receipt.json -JsonOut playtest.json
 #>
-param([string]$Package, [Alias('-restore')][string]$Restore, [string]$JsonOut)
+param([string]$Package, [Alias('-restore')][string]$Restore, [string]$JsonOut, [string]$Profile)
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot\lib\Proof.psm1" -Force
 
@@ -162,7 +162,7 @@ def stable(rows):
         return [{k: row[k] for k in ("present", "making", "pending_writes")} for row in samples]
     return []
 
-def live_ready(folder):
+def live_ready(folder, prologue=False):
     # Ignore an incomplete last write. Final validation replays all logs after close.
     rows = {}
     for name in ("stdout.log", "stderr.log"):
@@ -178,6 +178,10 @@ def live_ready(folder):
     ordered = [rows[q] for q in sorted(rows)]
     if not ordered or ordered[0]["event"] != "effective":
         return False, []
+    if prologue:
+        samples = prologue_samples(ordered)
+        if not samples or samples[-1]["qpcNs"] - samples[0]["qpcNs"] < 120_000_000_000:
+            return True, []
     return True, stable(ordered)
 
 def request_close(pid, birth):
@@ -187,12 +191,12 @@ def request_close(pid, birth):
 class PendingSession(RuntimeError):
     pass
 
-def wait_warm(proc, pid, birth, folder, *, startup_timeout=45, warm_timeout=600, close_timeout=45):
+def wait_warm(proc, pid, birth, folder, *, prologue=False, startup_timeout=45, warm_timeout=600, close_timeout=45):
     exited = False
     try:
         started = time.monotonic()
         while _winapi.WaitForSingleObject(proc, 400) == _winapi.WAIT_TIMEOUT:
-            effective, drain = live_ready(folder)
+            effective, drain = live_ready(folder, prologue)
             elapsed = time.monotonic() - started
             if not effective and elapsed >= startup_timeout:
                 raise TimeoutError("missing effective telemetry")
@@ -234,7 +238,7 @@ def run_process(folder, cmd, kind):
     require(job.value, "cannot create process job")
     proc = thread = None
     try:
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("LARP_", "DARNER_"))}
         for key, val in cmd["env"].items():
             if val is None:
                 env.pop(key, None)
@@ -263,8 +267,8 @@ def run_process(folder, cmd, kind):
                 _winapi.TerminateProcess(proc, 2)  # Only our never-started, suspended child.
                 raise
             birth = times[0].value
-            if kind == "localWarm":
-                wait_warm(proc, pid, birth, folder)
+            if kind != "prepare":
+                wait_warm(proc, pid, birth, folder, prologue=kind == "prologue")
             else:
                 deadline = time.monotonic() + 3600
                 while _winapi.WaitForSingleObject(proc, 400) == _winapi.WAIT_TIMEOUT:
@@ -305,7 +309,7 @@ def collect(folder, plan, kind, pkg, tx, verify):
     require(settings["adapter"] == plan["adapter"], "adapter mismatch")
     samples = [r for r in rows if r["event"] == "sample"]
     window = samples if samples else rows
-    tool = SCRIPTS / "stage-playtest.ps1"
+    tool = SCRIPTS / ("collect-release-evidence.ps1" if plan.get("release") else "stage-playtest.ps1")
     data = dict(runId=folder.name + tx, role="local", mode=kind, package=pkg, pid=pid, exitCode=0,
                 startedUtc=began, endedUtc=ended, processStartUtc=start, cacheInstanceId=tx,
                 cacheSeedSha256=seed, settings=settings,
@@ -316,7 +320,9 @@ def collect(folder, plan, kind, pkg, tx, verify):
                                startQpcNs=window[0]["qpcNs"], endQpcNs=window[-1]["qpcNs"] - 1))
     proof.atomic(folder / "evidence.json", proof.envelope("run", data, refs, tool))
 
-def stage(base, archive, result, path, diagnostics):
+def stage(base, archive, result, path, diagnostics, profile):
+    expected = proof.profile_settings(profile, local=True)
+    result["profileLock"] = profile
     tx = result["transactionId"]
     config = full_path(base / CONFIG)
     original = config.read_bytes()
@@ -382,6 +388,10 @@ def stage(base, archive, result, path, diagnostics):
     idle("plan")
     plan = proof.loads(native([root / "vodka-launcher.exe", "--playtest-plan", path.parent], cwd=root, timeout=30))
     check_plan(plan, root, paths)
+    inventory_path = path.parent / "package.json"
+    proof.atomic(inventory_path, pkg)
+    for kind in ("prepare", "localWarm"):
+        plan[kind]["env"]["LARP_EVIDENCE_INVENTORY"] = str(inventory_path)
     idle("plan-exit")
     require(proof.sha(backup) == before and preview.read_bytes() == staged, "changed backup or plan")
     verify_stage(root, pkg)
@@ -389,6 +399,7 @@ def stage(base, archive, result, path, diagnostics):
     result["configSha256"] = journal["after"]
     def verify():
         verify_stage(root, pkg)
+        require(proof.read(proof.plain(inventory_path)) == pkg, "changed package inventory")
         require_unchanged(config.read_bytes() == staged, backup)
         require(proof.sha(backup) == before and inventory(old, paths.get("shaderReplace")) == old_files,
                 "transaction changed")
@@ -405,6 +416,7 @@ def stage(base, archive, result, path, diagnostics):
         p = doc["payload"]
         require(p["mode"] == kind and p["package"] == pkg and p["settings"]["adapter"] == plan["adapter"],
                 "local recording mismatch")
+        require(p["settings"] == expected, "playtest settings drift")
         text = (folder / "victory.log").read_text("utf-8-sig")
         if kind == "prepare":
             prep_summary(text)
@@ -417,13 +429,13 @@ def stage(base, archive, result, path, diagnostics):
     idle("handoff")
     proof.atomic(path, dict(journal, phase="ready"))
 
-def playtest(operation, source, output):
+def playtest(operation, source, output, profile=None):
     tx = str(uuid.uuid4())
     restoring = operation == "restore"
     result = dict(operation="restore" if restoring else "stage", transactionId=tx,
                   configSha256=None, backup=None, rollback="failed" if restoring else "none")
     if not restoring:
-        result.update(package=None, prepare=None, localWarm=None, drain=[], contention=False)
+        result.update(package=None, profileLock=None, prepare=None, localWarm=None, drain=[], contention=False)
     diagnostics, checks = [], []
     output = report_path(output, [BASE, Path(os.path.abspath(source))], "playtest")
     phase = "arguments"
@@ -435,6 +447,7 @@ def playtest(operation, source, output):
             diagnostics.append(dict(receipt=str(path)))
             result["transactionId"] = tx
         else:
+            require(profile, "stage requires -Profile")
             require(source.name == ZIP and source.is_file(), "missing package")
             path = BASE / "playtests" / tx / JOURNAL
         base = full_path(BASE)
@@ -447,7 +460,8 @@ def playtest(operation, source, output):
                 if restoring:
                     restore(base, path, result)
                 else:
-                    stage(base, source, result, path, diagnostics)
+                    stage(base, source, result, path, diagnostics,
+                          proof.read(full_path(profile)))
                 checks.append(proof.check("LOCAL", phase))
                 return publish("playtest", SCRIPTS / "stage-playtest.ps1", output, result, checks, [], diagnostics)
             except Exception as failure:
@@ -473,5 +487,5 @@ if ($MyInvocation.InvocationName -ne '.') {
               elseif ($Restore -and -not $Package) { 'restore' }
               else { 'invalid' }
     $source = if ($Restore) { $Restore } elseif ($Package) { $Package } else { 'missing' }
-    Invoke-Proof $stageAdapter 'sys.exit(terminal(playtest))' @($action,$source,$JsonOut)
+    Invoke-Proof $stageAdapter 'sys.exit(terminal(playtest))' @($action,$source,$JsonOut,$Profile)
 }

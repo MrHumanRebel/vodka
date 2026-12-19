@@ -139,7 +139,11 @@ fn sources_digest_covers_every_file() {
         "../../Cargo.lock",
         "../../rust-toolchain.toml",
     ] {
-        entries.push((p.into(), fs::read_to_string(root.join(p)).unwrap()));
+        let mut text = fs::read_to_string(root.join(p)).unwrap();
+        if p == "../../Cargo.lock" {
+            text = translator_lock(&text).unwrap();
+        }
+        entries.push((p.into(), text));
     }
     entries.sort();
     let mut h = blake3::Hasher::new();
@@ -152,6 +156,89 @@ fn sources_digest_covers_every_file() {
     }
     assert_eq!(h.finalize().to_hex().as_str(), SOURCES_DIGEST);
     assert_eq!(hex(&sources_digest(root).unwrap()), SOURCES_DIGEST);
+}
+
+#[test]
+fn sources_digest_tracks_only_translator_packages() {
+    let workspace = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("shader-lock-{}", std::process::id()));
+    let root = workspace.join("crates/larp-shader");
+    fs::create_dir_all(root.join("src")).unwrap();
+    for input in INPUTS {
+        fs::write(root.join(input), "").unwrap();
+    }
+    let digest = |lock: &str| {
+        fs::write(workspace.join("Cargo.lock"), lock).unwrap();
+        sources_digest(&root)
+    };
+    let lock = include_str!("../../../Cargo.lock").replace("\r\n", "\n");
+    let (prefix, app) = lock.split_once("name = \"larp\"\nversion = \"").unwrap();
+    let (_, tail) = app.split_once('"').unwrap();
+    let with_version = |v: &str| format!("{prefix}name = \"larp\"\nversion = \"{v}\"{tail}");
+    let beta = digest(&with_version("0.7.8-beta.1")).unwrap();
+    assert_eq!(beta, digest(&with_version("0.7.8")).unwrap());
+    let mut changed = lock.clone();
+    let gpu = changed.find("name = \"larp-gpu\"\n").unwrap();
+    let deps = "dependencies = [\n";
+    let first = gpu + changed[gpu..].find(deps).unwrap() + deps.len();
+    let end = first + changed[first..].find('\n').unwrap();
+    changed.replace_range(first..end, "");
+    assert_eq!(beta, digest(&changed).unwrap());
+
+    // blake3 is a direct dependency and arrayvec is reached through blake3.
+    for name in ["blake3", "arrayvec"] {
+        let start = lock.find(&format!("name = \"{name}\"\n")).unwrap();
+        let checksum = "checksum = \"";
+        let at = start + lock[start..].find(checksum).unwrap() + checksum.len();
+        let mut changed = lock.clone();
+        let digit = if lock.as_bytes()[at] == b'0' { "1" } else { "0" };
+        changed.replace_range(at..at + 1, digit);
+        assert_ne!(beta, digest(&changed).unwrap(), "{name}");
+    }
+    assert!(digest("invalid").is_err());
+    assert!(digest("version = 4\n[[package]]\nname = \"other\"\nversion = \"1.0.0\"").is_err());
+}
+
+#[test]
+fn lock_qualifiers_and_order_do_not_change_resolved_records() {
+    let shader = "[[package]]\nname = \"larp-shader\"\nversion = \"0.1.0\"\n";
+    let dep = "[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\nsource = \"git+https://a#abc\"\n";
+    let edge = |id: &str| format!("{shader}dependencies = [\n \"{id}\",\n]\n");
+    let original = translator_lock(&format!("version = 4\n{}{dep}", edge("dep"))).unwrap();
+    let second = dep.replace("1.0.0", "2.0.0");
+    let lock = format!("version = 4\n{second}{dep}{}", edge("dep 1.0.0"));
+    assert_eq!(original, translator_lock(&lock).unwrap());
+    let other = dep.replace("https://a", "https://b");
+    let qualified = format!(
+        "version = 4\n{other}{dep}{}",
+        edge("dep 1.0.0 (git+https://a)")
+    );
+    assert_eq!(original, translator_lock(&qualified).unwrap());
+    assert_ne!(
+        original,
+        translator_lock(&lock.replace("dep 1.0.0", "dep 2.0.0")).unwrap()
+    );
+    // Both versions stay reachable. Only the helper's choice changes.
+    let both = format!(
+        "version = 4\n{dep}{second}{shader}dependencies = [\n \"dep 1.0.0\",\n \"dep 2.0.0\",\n \"helper\",\n]\n"
+    );
+    let via_helper = |id| {
+        let helper = edge(id).replace("larp-shader", "helper");
+        translator_lock(&format!("{both}{helper}")).unwrap()
+    };
+    assert_ne!(via_helper("dep 1.0.0"), via_helper("dep 2.0.0"));
+    for invalid in [
+        lock.replace("dep 1.0.0", "dep"),
+        lock.replace("dep 1.0.0", "missing"),
+        lock.replace("dep 1.0.0", "dep 9.0.0"),
+        lock.replace("1.0.0", "bad"),
+        lock.replace("]\n", ""),
+        format!("{lock}{dep}"),
+        format!("{lock}unknown = 1\n"),
+        format!("{lock}{other}"),
+    ] {
+        assert!(translator_lock(&invalid).is_err(), "{invalid}");
+    }
 }
 
 fn child(test: &str, mode: &str, env: Option<(&str, &std::ffi::OsStr)>) -> String {
@@ -473,6 +560,10 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         "ON",
         EnvCache("LARP_BINDLESS_WIDE"),
     ),
+    ("emit/by_hash.rs", "cube_arrays_on", "ON", EnvCache("LARP_CUBE_ARRAYS")),
+    ("emit/by_hash.rs", "local_wave_body_on", "ON", EnvCache("LARP_LOCAL_WAVE_BODY")),
+    ("emit/by_hash.rs", "rounded_point_samples_on", "ON", EnvCache("LARP_ROUNDED_POINT_SAMPLES")),
+    ("emit/by_hash.rs", "submerged_volume_columns_on", "ON", EnvCache("LARP_SUBMERGED_VOLUME_COLUMNS")),
     ("emit/by_hash.rs", "sun_tile_pack", "ON", EnvCache("LARP_SUN_TILE_PACK")),
     (
         "emit/by_hash.rs",

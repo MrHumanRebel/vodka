@@ -99,6 +99,40 @@ test('delete requires confirmation, import errors reset the selector, export wai
   assert.equal(app.notice, 'Profile exported.')
 })
 
+test('invisible names stay in the editor, while Unicode names keep their shaping characters', async () => {
+  for (const kind of ['create', 'rename']) {
+    const app = fixture()
+    app.config.activeProfile = 'Original'
+    for (const name of ['\u200b', '\ufeff', ' \u202e\u2066\u2069 ', '\u200c\u200d\ufe0f', '\u00ad\u034f\u3164\u2800']) {
+      await app.editProfile({ kind, name })
+      assert.equal(app.notice, 'Use a profile name of 1 to 40 characters.')
+      assert.equal(app.config.activeProfile, 'Original')
+      assert.deepEqual(app.calls, [])
+    }
+    const name = 'می\u200cخواهم'
+    await app.editProfile({ kind, name })
+    assert.equal(app.config.activeProfile, name)
+    assert.equal(app.notice, undefined)
+  }
+})
+
+test('import explains an invalid root and accepts the filename chosen by the backend on retry', async () => {
+  const app = fixture()
+  app.open = async () => 'Filename.json'
+  app.invoke = async () => { throw 'profile-root' }
+  await app.runProfileAction('profile-import')
+  assert.equal(app.notice, 'The profile must be a JSON object.')
+  assert.equal(app.select.value, 'Default')
+  app.invoke = async (command, { config, action }) => {
+    assert.equal(command, 'edit_profile')
+    assert.equal(action.name, 'Filename.json')
+    return [{ ...config, activeProfile: 'Filename' }, {}]
+  }
+  await app.runProfileAction('profile-import')
+  assert.equal(app.select.value, 'Filename')
+  assert.equal(app.notice, undefined)
+})
+
 test('a profile swap waits for a machine-local DLL path still being validated on blur', async () => {
   const app = fixture()
   const validation = Promise.withResolvers()

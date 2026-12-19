@@ -6,7 +6,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
-  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'compactGpuName', 'formatBytes', 'larpRootDir',
+  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
   'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
@@ -23,7 +23,8 @@ function fixture() {
     setupChecks: [check('ok', 'passed'), check('info', 'note'),
       { ...check('warn', 'driver'), detail: 'Version 550.12. Older than 555.55: update.', fix: 'Update' },
       { ...check('bad', 'problem'), admin: true, reboot: true, fix: 'Fix' }],
-    setupResults: {}, icons: {}, backendText: String, getLanguage: () => 'en',
+    setupResults: {}, icons: { search: '<i-search>', revert: '<i-revert>', refresh: '<i-refresh>' }, backendText: String, getLanguage: () => 'en',
+    renderSetupGuide: check => check.guide ? `<details class="setup-guide" data-guide="${check.guide}"></details>` : '',
     t,
     selectedRuntimes: () => ({ recommended: packages.slice(0, 1), optional: packages.slice(1), verified: 1, pending: [] }),
     confirmChange: (heading, body, action) => ({ heading, body, action }),
@@ -36,12 +37,36 @@ test('System puts failures first, keeps info visible and collapses only successf
   const s = fixture()
   const html = s.renderSetup()
   assert.match(html, /problem<[^]*Admin<[^]*Restart<[^]*data-fix="problem"[^]*driver<[^]*note<[^]*<details id="passed-checks">[^]*1 check passed[^]*>passed</)
-  assert.match(html, /Example GPU[^]*8 GiB[^]*550\.12[^]*12 threads[^]*Example OS/)
+  assert.match(html, /Example GPU[^]*8 GB[^]*550\.12[^]*12 threads[^]*Example OS/)
   assert.doesNotMatch(s.renderHardware(), /555\.55/)
   s.hardware = undefined
   s.setupChecks = []
   assert.doesNotMatch(s.renderHardware(), /Example|threads|550\.12|undefined/)
   assert.match(s.renderHardware(), /Not reported/)
+})
+
+test('reviewed PC Setup changes get their own Review and Restore buttons and never join bulk fixes', () => {
+  const s = fixture()
+  s.setupChecks = [
+    { status: 'bad', id: 'pagefile', title: 'Pagefile', detail: 'Tight', admin: true, reboot: true, review: 'Review fix', restore: true, guide: 'pagefile-manual' },
+    { status: 'warn', id: 'dxr', title: 'Ray tracing (DXR)', detail: 'Off', admin: true, review: 'Review fix' },
+    { status: 'ok', id: 'pagefile2', title: 'Restarted', detail: 'Pending', pendingRestart: true, restore: true },
+    { status: 'bad', id: 'hags', title: 'HAGS', detail: 'Off', fix: 'Fix', admin: true, reboot: true },
+  ]
+  const html = s.renderSetup()
+  assert.match(html, /id="setup-review-pagefile" data-action="setup-review" data-fix="pagefile"[^]*<i-search>[^]*Review fix/)
+  assert.match(html, /id="setup-restore-pagefile" data-action="setup-restore" data-fix="pagefile"[^]*<i-revert>[^]*Restore previous/)
+  assert.match(html, /data-guide="pagefile-manual"/)
+  assert.match(html, /id="setup-review-dxr"/)
+  assert.doesNotMatch(html, /id="setup-restore-dxr"/)
+  assert.match(html, /Restarted<[^]*Restart needed/)
+  assert.doesNotMatch(html, /data-action="setup-fix" data-fix="(pagefile|dxr)"/)
+  assert.deepEqual(s.setupChecks.filter(s.isBulkSetupFix).map(c => c.id), ['hags'])
+  // Even if an older backend still offers a direct fix, the reviewed checks stay out of "Apply all".
+  assert.equal(s.isBulkSetupFix({ id: 'pagefile', fix: 'Fix' }), false)
+  assert.equal(s.isBulkSetupFix({ id: 'dxr', fix: 'Fix' }), false)
+  s.setupBusy = 'dxr'
+  assert.match(s.renderSetup(), /id="setup-review-dxr"[^>]*disabled[^]*Checking/)
 })
 
 test('System shows the preferred adapter driver even without an NVIDIA setup check', () => {
@@ -102,4 +127,49 @@ test('confirmation shows exact slot identities, age, escaping and the scope of r
   for (const text of [body, fresh.body, restore.body]) {
     assert.doesNotMatch(text, /<user>/)
   }
+})
+
+test('PC Setup helper outcomes for a refused approval or a held lock are explained, never an unknown error', async () => {
+  // The page imports browser modules; evaluate only this function.
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(new URL('../src/pages/setup-review.ts', import.meta.url), 'utf8')
+  const file = ts.createSourceFile('setup-review.ts', source, ts.ScriptTarget.Latest, true)
+  const fn = file.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'setupOutcomeText')
+  assert.ok(fn, 'setupOutcomeText')
+  const js = ts.transpileModule(fn.getText().replace(/^export /, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const evaluated = runInNewContext(js + '\nsetupOutcomeText', { t, String })
+  const setupOutcomeText = (...args) => ({ ...evaluated(...args) })
+  const stale = setupOutcomeText('dxr', false, { outcome: 'stale', code: null })
+  assert.deepEqual(setupOutcomeText('dxr', false, { outcome: 'notApproved', code: null }), stale)
+  assert.deepEqual(setupOutcomeText('pagefile', true, { outcome: 'notApproved', code: null }), stale)
+  const busy = setupOutcomeText('pagefile', false, { outcome: 'busy', code: null })
+  assert.deepEqual(busy, { text: t('Another launcher operation is in progress'), error: true })
+  for (const outcome of ['busy', 'notApproved']) {
+    assert.doesNotMatch(setupOutcomeText('pagefile', false, { outcome, code: null }).text, /could not be started/)
+  }
+})
+
+test('PC fixes wait for automatic install cleanup only when taking the installation lock', async () => {
+  const s = fixture()
+  const calls = []
+  s.runtimeAuto = { async stop() { await Promise.resolve(); calls.push('stopped ' + s.setupBusy) }, settled() {} }
+  s.invoke = async (cmd, args) => { calls.push(cmd + ' ' + args.id); return {} }
+  s.refreshPcChecks = s.setNotice = s.updateChrome = s.el = () => {}
+  s.setupChecks = ['gpupref', 'nvprofile', 'shaders', 'hags'].map(id => ({ id, fix: 'Fix' }))
+  await s.runSetupAction('setup-apply-all')
+  assert.deepEqual(calls.splice(0), ['stopped gpupref', 'pc_fix gpupref', 'stopped nvprofile', 'pc_fix nvprofile',
+    'pc_fix hags'])
+  await s.runSetupAction('setup-fix', { dataset: { fix: 'shaders' } })
+  assert.deepEqual(calls.splice(0), ['stopped shaders', 'pc_fix shaders'])
+  s.setupOutcomeText = () => ({ text: 'Done', error: false })
+  s.confirmSetupPreview = () => false
+  await s.reviewSetupChange('dxr', false)
+  assert.deepEqual(calls.splice(0), ['pc_setup_preview dxr'])
+  s.confirmSetupPreview = () => true
+  for (const restore of [false, true]) {
+    await s.reviewSetupChange('dxr', restore)
+    assert.deepEqual(calls.splice(0), ['pc_setup_preview dxr', 'stopped dxr', 'pc_setup_apply dxr'])
+  }
+  await s.reviewSetupChange('pagefile', false)
+  assert.deepEqual(calls, ['pc_setup_preview pagefile', 'pc_setup_apply pagefile'])
 })

@@ -556,7 +556,9 @@ def preflight(args):
                           for x in proof.tree(args.runtime)), "runtime plugins")
     proof.require((args.settings / "settings.ini").is_file() or (args.settings / "storage/settings").exists(),
                   "missing title settings")
-    return dict(package=pkg, cacheSeedSha256=tree_hash(args.cache), settingsSeed=tree_hash(args.settings),
+    lock = proof.read(args.profile)
+    proof.profile_settings(lock)
+    return dict(package=pkg, profileLock=lock, cacheSeedSha256=tree_hash(args.cache), settingsSeed=tree_hash(args.settings),
                 gameSha256=proof.sha(proof.plain(args.game)),
                 toolset=dict(recorderSha256=proof.digest(cmp.LOCK["tools"]), runtimeSha256=args.runtime_sha256,
                              policySha256=proof.sha(cmp.POLICY)))
@@ -577,9 +579,11 @@ def seal(args, snapshot, root, started, identity, status):
                 if role in ("stdout", "stderr", "victory", "port")]
     rows = telemetry.records(root, log_refs)
     effective = rows[0]["settings"]
+    status["profileLock"] = snapshot["profileLock"]
+    proof.check_profile(snapshot["profileLock"], effective, "rain" if args.track == "vodka-rain-gate" else None)
     p = dict(runId=root.name, pid=identity["pid"], processStartUtc=identity["processStartUtc"],
              role=args.role, mode="visual" if args.visual else "scored", startedUtc=started,
-             endedUtc=proof.now(), exitCode=status["recorderExit"], cacheInstanceId=args.parent.name,
+             endedUtc=proof.now(), exitCode=status["gameExit"], cacheInstanceId=args.parent.name,
              settings=effective, settingsSha256=proof.digest(effective), track=raw["track"],
              passes=cmp.schedule(args.track), package=snapshot["package"], toolset=snapshot["toolset"],
              cacheSeedSha256=snapshot["cacheSeedSha256"],
@@ -642,7 +646,7 @@ def collect(args):
     proof.atomic(parent / "inputs.json", snapshot)
     cache, settings, mods = parent / "cache", parent / args.settings.name, parent / "mods"
     probe = recorder = None
-    status = dict(complete=False, recorderExit=None, probeExit=None)
+    status = dict(complete=False, gameExit=None, recorderExit=None, probeExit=None)
     try:
         mods.mkdir()
         shutil.copytree(args.cache, cache)
@@ -657,6 +661,7 @@ def collect(args):
         env.update(PATH=os.pathsep.join(map(str, (system, system / "WindowsPowerShell/v1.0", Path(sys.executable).parent))),
                    TEMP=str(parent), TMP=str(parent), VIRAGE_BOOT_WAIT_MS="1000", LARP_MODS_DIR=str(mods),
                    LARP_DLSS_PATH=str(args.runtime), LARP_SHADER_REPLACE=str(args.executable.parent / "shader-replace"))
+        env.update(proof.profile_env(snapshot["profileLock"]), LARP_EVIDENCE_INVENTORY=str(args.inventory.resolve()))
         if args.visual:
             probe = subprocess.Popen([sys.executable, "-I", "-B", __file__, "probe", "--parent", str(parent),
                                       "--track", args.track], creationflags=subprocess.CREATE_NO_WINDOW)
@@ -664,7 +669,7 @@ def collect(args):
             while not (parent / "ready.json").exists():
                 proof.require(probe.poll() is None and time.monotonic() < deadline, "probe readiness")
                 time.sleep(0.1)
-        argv = [sys.executable, "-E", "-s", "-B", args.virage / "record.py", "--track",
+        argv = [sys.executable, "-I", "-B", HERE / "record-session.py", args.virage, "--track",
                 args.suite / "tracks" / (args.track + ".toml"), "--executable", args.executable, "--game", args.game,
                 "--tools", args.virage / "local/tools", "--runs", parent, "--mods-dir", mods,
                 "--env-prefix", "LARP_", "--max-background-cpu", "20", "--max-background-gpu", "25",
@@ -681,6 +686,9 @@ def collect(args):
         proof.require(status["recorderExit"] == 0 and (not probe or status["probeExit"] == 0),
                       "recorder or probe failure")
         root, = parent.glob("????????T??????Z-????????")
+        exit_record = proof.read(proof.local(root, "game-exit.json"))
+        proof.require(exit_record["pid"] == identity["pid"], "wrong game exit")
+        status["gameExit"] = exit_record["exitCode"]
         proof.require(preflight(args) == snapshot, "inputs changed")
         seal(args, snapshot, root, started, identity, dict(status, complete=True))
         status["complete"] = True
@@ -713,7 +721,7 @@ def main():
             cmd.add_argument("--track", required=True)
             cmd.add_argument("--parent", type=Path, required=True)
         if command == "collect":
-            for key in ("executable", "game", "cache", "settings", "inventory", "runtime"):
+            for key in ("executable", "game", "cache", "settings", "inventory", "runtime", "profile"):
                 cmd.add_argument("--" + key, type=Path, required=True)
             cmd.add_argument("--runtime-sha256", required=True)
             cmd.add_argument("--role", choices=("A", "A2", "B"), required=True)

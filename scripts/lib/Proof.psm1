@@ -72,6 +72,25 @@ def full_path(path):
             proof.plain(item)
     return path
 
+def private_ref(root, path, role):
+    return proof.reference(root, path.relative_to(root).as_posix(), role)
+
+def copy_seed(source, dest, *, exclude=None):
+    source = full_path(source)
+    require(not dest.is_relative_to(source) and not dest.exists(), "overlapping seed")
+    def inventory(folder):
+        return sorted((p.relative_to(folder).as_posix(), proof.sha(p)) for p in proof.tree(folder))
+    files = inventory(source)
+    require(files, "empty seed")
+    selected = [(name, sha) for name, sha in files if exclude is None or not Path(name).is_relative_to(exclude)]
+    dest.mkdir(parents=True)
+    for name, _ in selected:
+        target = dest / proof.safe_name(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(proof.local(source, name), target)
+    require(inventory(dest) == selected and inventory(source) == files, "seed drift")
+    return proof.digest(selected)
+
 def report_path(name, protected, kind):
     path = full_path(name)
     require(path.suffix.lower() == ".json" and path.parent.is_dir()
@@ -82,14 +101,18 @@ def report_path(name, protected, kind):
 
 TOOLS = {"vodka.exe", "vodka-launcher.exe"}
 STATIC = set("""LICENSE README.md CHANGELOG.md linux/README.md linux/run.sh linux/setup.sh
-linux/common.sh scripts/get-runtimes.ps1 licenses/D3D12MA-LICENSE.txt
-licenses/D3D12MA-NOTICES.txt licenses/VI-Ultrawide-CREDITS.txt""".split())
+linux/common.sh scripts/get-runtimes.ps1 licenses/Archivo-OFL.txt licenses/D3D12MA-LICENSE.txt
+licenses/D3D12MA-NOTICES.txt licenses/NIS-LICENSE.txt licenses/VI-Ultrawide-CREDITS.txt""".split())
 SHADER = re.compile(r"shader-replace/[0-9a-f]{16}\.(?:compute|pixel|vertex|mesh)"
                     r"\.(?:dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")
 OD = "shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil"
 ZIP = "vodka-win64.zip"
 SETUP = "VODKA-Setup.exe"
 OPTIONAL = "vodka-linux-x86_64.tar.gz"
+
+def prologue_samples(rows):
+    return [row for row in rows if row["event"] == "sample" and
+            (proof.timestamp(row["utc"]) - proof.timestamp(row["processStartUtc"])).total_seconds() >= 15]
 
 def prep_summary(text):
     require(re.search(r"\bmode=Full\b", text) and not re.search(

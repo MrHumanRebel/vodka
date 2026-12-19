@@ -26,6 +26,7 @@ function cleanHeadRevision() {
 }
 
 function normalize(event) {
+  if (event.operationId != null && !/^[a-f0-9]{64}$/.test(event.operationId)) throw Error('Invalid operation')
   const kind = slug(event.kind) ?? 'task'
   const revision = event.revision ?? cleanHeadRevision()
   if (revision === null) return null
@@ -33,12 +34,13 @@ function normalize(event) {
   const context = event.task ?? (process.env.VODKA_TASK_ID && process.env.VODKA_TASK_ID + '/' + kind)
   const task = typeof context === 'string' && context.split('/').every(slug) && context.length <= 160
     ? context : kind + '/' + hash(JSON.stringify(context ?? event.subject ?? kind))
-  const outcome = String(event.outcome).toLowerCase()
+  const requested = String(event.outcome).toLowerCase()
+  const outcome = ['accepted', 'rejected', 'reverted'].includes(requested) ? requested : 'unknown'
   const verification = String(event.verification).toLowerCase()
   return {
     schemaVersion: 1, task, revision: revision.toLowerCase(), kind, timestampUtc: new Date().toISOString(),
-    model: slug(event.model), harness: slug(event.harness),
-    outcome: ['accepted', 'rejected', 'reverted'].includes(outcome) ? outcome : 'unknown',
+    model: slug(event.model ?? process.env.VODKA_MODEL), harness: slug(event.harness ?? process.env.VODKA_HARNESS),
+    operationId: event.operationId ?? kind + '/' + outcome, outcome,
     verification: ['passed', 'failed'].includes(verification) ? verification : 'unverified',
     evidenceSha256: /^[a-f0-9]{64}$/i.test(event.evidenceSha256) ? event.evidenceSha256 : null,
     reasonCodes: [...new Set((event.reasonCodes ?? []).filter(c =>
@@ -79,7 +81,8 @@ export async function recordOutcome(event, { file } = {}) {
       try { prior = JSON.parse(line) } catch { /* reject below without printing raw contents */ }
       if (typeof prior?.task !== 'string' || !prior.task || typeof prior.revision !== 'string' || !revisionPattern.test(prior.revision))
         throw Error('Malformed outcome history. Preserve the log and repair it before retrying')
-      if (prior.task === row.task && prior.revision.toLowerCase() === row.revision) duplicate = true
+      if (prior.task === row.task && prior.revision.toLowerCase() === row.revision &&
+          (prior.operationId ?? prior.kind + '/' + prior.outcome) === row.operationId) duplicate = true
     }
     if (duplicate) return false
     const fd = openSync(file, 'a', 0o600)
@@ -100,6 +103,26 @@ export async function finishTask(event) {
     console.error('Outcome was not recorded:', error.code ?? error.message)
     return false
   }
+}
+
+// The host supplies the subject revision, never the revert commit or current checkout.
+export function terminalEvent(event) {
+  const { operation, task, revision, disposition, operationKey, evidenceSha256, actor } = event
+  if (!['implementation', 'review', 'revert'].includes(operation) || !task ||
+      typeof revision !== 'string' || !revisionPattern.test(revision) || event.terminal !== true ||
+      typeof operationKey !== 'string' || !operationKey.trim() ||
+      typeof evidenceSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(evidenceSha256))
+    throw Error('Incomplete terminal callback')
+  const outcome = operation === 'revert' ? (disposition === 'reverted' ? disposition : 'unknown')
+    : ['accepted', 'rejected'].includes(disposition) ? disposition : 'unknown'
+  return { ...event, kind: operation, outcome, pending: event.pending || disposition === 'pending',
+    model: actor?.model, harness: actor?.harness,
+    operationId: hash(JSON.stringify([operation, operationKey, outcome, evidenceSha256.toLowerCase()])) }
+}
+
+export async function finishOperation(event) {
+  try { return await finishTask(terminalEvent(event)) }
+  catch { console.error('Invalid terminal callback'); return false }
 }
 
 // Ignore the envelope UUID and clock when identifying retries of a report.
@@ -125,5 +148,6 @@ if (isMain) {
   const [mode, file] = process.argv.slice(2)
   const bytes = readFileSync(mode === '--report' ? file : 0)
   const event = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
-  await finishTask(mode === '--report' ? reportEvent(event, bytes) : event)
+  if (mode === '--terminal') await finishOperation(event)
+  else await finishTask(mode === '--report' ? reportEvent(event, bytes) : event)
 }

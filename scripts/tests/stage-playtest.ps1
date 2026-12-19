@@ -98,6 +98,9 @@ class Local(Offline):
         self.original = b"\xef\xbb\xbf" + proof.canonical(dict(paths=self.paths, extra=[2**60 + 1, "\u03bb"])) + b"\r\n"
         self.config.write_bytes(self.original)
         self.out = self.root / "output.json"
+        self.profile = self.root / "local.json"
+        lock = dict(name="local", settings=f.settings())
+        proof.atomic(self.profile, dict(lock, sha256=proof.digest(lock)))
         self.calls, self.steps = [], []
         self.failure = None
         self.plan = None
@@ -141,6 +144,7 @@ class Local(Offline):
         else:
             self.assertEqual(cmd["args"][-1], "--execute")
         pkg = proof.read(folder.parent / JOURNAL)["package"]
+        self.assertEqual(proof.read(cmd["env"]["LARP_EVIDENCE_INVENTORY"]), pkg)
         n = len(self.calls)
         src = f.run(self.root / ("recording-" + str(n)), n, "local", kind)
         p = proof.read(src / "evidence.json")["payload"]
@@ -172,7 +176,7 @@ class Local(Offline):
         return p["pid"], birth, p["startedUtc"], p["endedUtc"]
 
     def execute(self, receipt=None, code=2):
-        result = playtest("restore" if receipt else "stage", str(receipt or self.zip), str(self.out))
+        result = playtest("restore" if receipt else "stage", str(receipt or self.zip), str(self.out), str(self.profile))
         doc = proof.read(self.out)
         self.assertEqual((result, doc["exitCode"]), (code, code), doc["checks"])
         if not code:
@@ -181,6 +185,27 @@ class Local(Offline):
             return path
         self.assertEqual(doc["checks"][0]["id"], "LOCAL")
         return doc
+
+    def test_equal_but_wrong_profile(self):
+        profile = self.root / "profile.json"
+        proof.atomic(profile, f.profile())
+        self.assertEqual(playtest("stage", str(self.zip), str(self.out), str(profile)), 2)
+        self.assertIn("settings drift", str(proof.read(self.out)["checks"]))
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_missing_profile(self):
+        self.assertEqual(playtest("stage", self.zip, self.out), 2)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_stage_drift(self):
+        def drift(rows):
+            rows[0]["settings"]["driver"] = "different"
+            for row in rows[3:-1]:
+                row["settingsSha256"] = proof.digest(rows[0]["settings"])
+        self.mutate = drift
+        self.assertIn("settings drift", str(self.execute()["checks"]))
+        self.assertEqual(self.config.read_bytes(), self.original)
 
     def test_stage_restore(self):
         self.warm_loop = True
@@ -260,7 +285,7 @@ class Local(Offline):
 
     def test_report_write_failure(self):
         self.mutate = lambda rows: self.out.mkdir()
-        self.assertEqual(terminal(lambda *args: playtest("stage", self.zip, self.out)), 2)
+        self.assertEqual(terminal(lambda *args: playtest("stage", self.zip, self.out, self.profile)), 2)
         self.assertTrue(self.out.is_dir())
         self.assertIn("restored", self.steps)
         self.assertEqual(self.config.read_bytes(), self.original)

@@ -68,6 +68,47 @@ class Contract(unittest.TestCase):
         self.assertEqual(self.cli("validate", path, "--kind", "run").returncode, 0)
         self.assertEqual(self.cli("validate", path, "--kind", "release").returncode, 2)
 
+    def test_preset(self):
+        lock = f.profile()
+        s = lock["settings"]
+        proof.check_profile(lock, s)
+        for cap in (30, 60):
+            preset = dict(name=f"1080q-{cap}", settings=dict(s, frameCap=cap))
+            env = proof.profile_env(dict(preset, sha256=proof.digest(preset)))
+            self.assertEqual(float(env["LARP_UPSCALER_SCALE"]), 2 / 3)
+            self.assertEqual(env["LARP_FRAME_RATE"], str(cap))
+        path = self.root / "expected.json"
+        proof.atomic(path, s)
+        self.assertEqual(proof.loads(self.cli("profile", path, "--preset", "1080q-60").stdout), lock)
+        local = proof.loads(self.cli("profile", path, "--preset", "local").stdout)
+        with self.assertRaisesRegex(ValueError, "local profile"):
+            proof.profile_settings(local)
+        for key, value in (("driver", "other"), ("adapter", "other"), ("frameCap", 30),
+                           ("weather", "rain"), ("lazy", True), ("preset", "wrong")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                proof.check_profile(lock, dict(s, **{key: value}))
+        for mode in ("rain", "on", "off"):
+            proof.check_profile(lock, dict(s, weather=mode), mode)
+        wrong = dict(name=lock["name"], settings=dict(s, frameCap=30))
+        with self.assertRaisesRegex(ValueError, "wrong preset"):
+            proof.check_profile(dict(wrong, sha256=proof.digest(wrong)), wrong["settings"])
+        with self.assertRaisesRegex(ValueError, "changed profile"):
+            proof.profile_settings(dict(lock, settings=dict(s, driver="other")))
+
+    def test_visual_callback(self):
+        run = f.run(self.root / "B", 1, "B")
+        ref = proof.reference(self.root, "B/evidence.json", "candidate")
+        doc = dict(artifacts=[ref], payload=dict(bundleSha256="c" * 64, decision="defect"))
+        path = self.root / "decision.json"
+        proof.atomic(path, doc)
+        with patch.dict(os.environ, VODKA_EVIDENCE_FIXTURE="0"), patch("subprocess.run") as call:
+            proof.review_outcome(doc, path)
+            event = proof.loads(call.call_args.kwargs["input"])
+            self.assertEqual(call.call_args.args[0][-1], "--terminal")
+            self.assertEqual(event["revision"], proof.read(run / "evidence.json")["payload"]["package"]["revision"])
+            self.assertEqual(event["verification"], "failed")
+            self.assertNotIn("disposition", event)
+
     def test_paths(self):
         for bad in ("", "../file", "/etc", "file/..", "a//b", "a/./b", "C:/a", "a:b", "a\\b", "LPT1", "x."):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -150,6 +191,7 @@ class Contract(unittest.TestCase):
             original = log.read_bytes()
             for old, new in ([(b'"disk_loaded":3', b'"disk_loaded":0,"loaded_with_blob":123')] if lazy else [
                     (b'"current"', b'"stale"'), (b'"manifest_skipped":1', b'"manifest_skipped":0')]) + [
+                    (b'"sourceFallbackTested":true', b'"sourceFallbackTested":false'),
                     (b'"profileHit":true', b'"profileHit":false'), (b'"shader_misses":0', b'"shader_misses":1')]:
                 log.write_bytes(original.replace(old, new))
                 f.rehash(root)

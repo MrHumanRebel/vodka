@@ -9,6 +9,7 @@ capture switches for unscored evidence. No inherited game overrides or extra arg
 param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$Inventory,
+    [Parameter(Mandatory)][string]$Profile,
     [Parameter(Mandatory)][string]$GameExe,
     [Parameter(Mandatory)][string]$SuiteRoot,
     [Parameter(Mandatory)][string]$VirageDir,
@@ -31,7 +32,7 @@ if ($parent -notmatch '^F:\\') { throw 'Use private scratch on F:.' }
 $collector = Join-Path $PSScriptRoot 'visual-probe.py'
 $argv = @('-I','-B',$collector,'collect','--track',$Track,'--role',$Role,'--parent',$parent,
           '--runtime-sha256',$RuntimeSha256)
-$inputs = @{executable=$Executable; inventory=$Inventory; game=$GameExe; suite=$SuiteRoot;
+$inputs = @{executable=$Executable; inventory=$Inventory; profile=$Profile; game=$GameExe; suite=$SuiteRoot;
             virage=$VirageDir; cache=$CacheDir; settings=$TitleSettingsDir; runtime=$DlssDir}
 foreach ($entry in $inputs.GetEnumerator()) {
     $argv += @("--$($entry.Key)", (Resolve-Path -LiteralPath $entry.Value).ProviderPath)

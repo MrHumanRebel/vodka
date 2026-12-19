@@ -6,14 +6,164 @@ use std::{fs, path::Path};
 pub const MANIFEST_FORMAT: u32 = 1;
 pub const BODY_FORMAT: u32 = 5;
 pub const PROFILES: [&str; 5] = ["nvidia", "amd", "amd-rdna2", "amd-rdna4", "amd-wine"];
+const LOCKFILE: &str = "../../Cargo.lock";
 pub const INPUTS: [&str; 6] = [
     "Cargo.toml",
     "build.rs",
     "translation_format.rs",
     "../../Cargo.toml",
-    "../../Cargo.lock",
+    LOCKFILE,
     "../../rust-toolchain.toml",
 ];
+
+/// Canonical package records for the translator, including optional and build
+/// dependencies. Accept only the layout emitted by Cargo v4 lockfile writers.
+/// An unrecognized field must never silently drop a potential build input.
+pub fn translator_lock(text: &str) -> Result<String, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write;
+
+    fn quoted(s: &str) -> Result<&str, String> {
+        s.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .filter(|s| !s.is_empty() && !s.contains(['"', '\\']) && !s.contains(char::is_control))
+            .ok_or_else(|| format!("invalid Cargo.lock string: {s}"))
+    }
+
+    fn valid_version(version: &str) -> bool {
+        let number = |s: &str| {
+            (s == "0" || !s.starts_with('0'))
+                && s.bytes().all(|c| c.is_ascii_digit())
+                && s.parse::<u64>().is_ok()
+        };
+        let identifiers = |s: &str, prerelease: bool| {
+            s.split('.').all(|id| {
+                !id.is_empty()
+                    && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    && !(prerelease
+                        && id.len() > 1
+                        && id.starts_with('0')
+                        && id.bytes().all(|c| c.is_ascii_digit()))
+            })
+        };
+        let (version, build) = version.split_once('+').unwrap_or((version, "0"));
+        let (core, pre) = version.split_once('-').unwrap_or((version, "0"));
+        core.split('.').count() == 3
+            && core.split('.').all(number)
+            && identifiers(pre, true)
+            && identifiers(build, false)
+    }
+
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .peekable();
+    if lines.next() != Some("version = 4") {
+        return Err("expected Cargo.lock version 4".into());
+    }
+    let mut packages = BTreeMap::new();
+    let mut references = BTreeMap::new();
+    while let Some(header) = lines.next() {
+        if header != "[[package]]" {
+            return Err(format!("unexpected Cargo.lock line: {header}"));
+        }
+        let mut field = |prefix: &str| {
+            lines
+                .next_if(|s| s.starts_with(prefix))
+                .map(|s| quoted(&s[prefix.len()..]))
+                .transpose()
+        };
+        let name = field("name = ")?.ok_or("missing package name")?;
+        let version = field("version = ")?.ok_or("missing package version")?;
+        let source = field("source = ")?.unwrap_or("");
+        let checksum = field("checksum = ")?.unwrap_or("");
+        if !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || !valid_version(version)
+            || source.contains(char::is_whitespace)
+            || !(source.is_empty() || source.starts_with("git+") || source.starts_with("registry+"))
+            || (source.starts_with("registry+") && checksum.is_empty())
+            || (!checksum.is_empty() && (checksum.len() != 64 || !lower_hex(checksum)))
+        {
+            return Err(format!("invalid Cargo.lock package: {name} {version}"));
+        }
+        let mut dependencies = Vec::new();
+        if lines.next_if_eq(&"dependencies = [").is_some() {
+            loop {
+                let line = lines.next().ok_or("unterminated dependencies")?;
+                if line == "]" {
+                    break;
+                }
+                dependencies.push(quoted(line.strip_suffix(',').ok_or("invalid dependency")?)?);
+            }
+        }
+        let id = (name, version, source);
+        if packages.insert(id, (checksum, dependencies)).is_some() {
+            return Err(format!("duplicate Cargo.lock package: {id:?}"));
+        }
+        // Cargo adds qualifiers when *other* packages share a name or version.
+        // Resolve every spelling to the same identity, marking collisions ambiguous.
+        let mut register = |key| {
+            references
+                .entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(id));
+        };
+        register(name.to_owned());
+        register(format!("{name} {version}"));
+        if !source.is_empty() {
+            let origin = source.split_once('#').map_or(source, |(url, _)| url);
+            register(format!("{name} {version} ({origin})"));
+        }
+    }
+
+    let resolve = |key: &str| {
+        references
+            .get(key)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("missing or ambiguous Cargo.lock package: {key}"))
+    };
+    let root = resolve("larp-shader")?;
+    if !root.2.is_empty() {
+        return Err("expected local larp-shader package".into());
+    }
+    let mut graph = BTreeMap::new();
+    for (id, (checksum, dependencies)) in packages {
+        let mut edges = BTreeSet::new();
+        for dep in dependencies {
+            if !edges.insert(resolve(dep)?) {
+                return Err(format!("duplicate dependency of {}: {dep}", id.0));
+            }
+        }
+        graph.insert(id, (checksum, edges));
+    }
+    let mut pending = vec![root];
+    let mut closure = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if closure.insert(id) {
+            pending.extend(&graph[&id].1);
+        }
+    }
+
+    // Include resolved edges as well as package contents. A change can rewire
+    // two versions of a dependency without changing the set of packages.
+    let mut records = String::new();
+    for id @ (name, version, source) in closure {
+        let (checksum, edges) = &graph[&id];
+        writeln!(
+            records,
+            "[[package]]\n{name}\t{version}\t{source}\t{checksum}"
+        )
+        .unwrap();
+        for (name, version, source) in edges {
+            writeln!(records, "{name}\t{version}\t{source}").unwrap();
+        }
+    }
+    Ok(records)
+}
 
 pub fn sources_digest(root: &Path) -> Result<[u8; 32], String> {
     fn walk(root: &Path, dir: &Path, names: &mut Vec<String>) -> Result<(), String> {
@@ -42,11 +192,15 @@ pub fn sources_digest(root: &Path) -> Result<[u8; 32], String> {
     h.update(b"vodka translator sources\0");
     for name in names {
         let raw = fs::read(root.join(&name)).map_err(|e| format!("{name}: {e}"))?;
-        let content: Vec<_> = raw
+        let mut content: Vec<_> = raw
             .iter()
             .enumerate()
             .filter_map(|(i, &b)| (!(b == b'\r' && raw.get(i + 1) == Some(&b'\n'))).then_some(b))
             .collect();
+        if name == LOCKFILE {
+            content = translator_lock(std::str::from_utf8(&content).map_err(|e| e.to_string())?)?
+                .into_bytes();
+        }
         for bytes in [name.as_bytes(), &content] {
             h.update(&(bytes.len() as u64).to_le_bytes());
             h.update(bytes);

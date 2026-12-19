@@ -60,6 +60,14 @@ pub(super) struct Chunk {
     cycles: Option<u64>,
 }
 
+// Only the first chunk after a resume owns this interval. Keep it in
+// the optional trace alongside that chunk so they expire together.
+#[derive(Clone, Copy)]
+struct Dispatch {
+    queued: Instant,
+    resumed: Instant,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct RecordingTrace {
     pub(super) queued: Option<Instant>,
@@ -70,7 +78,8 @@ pub(super) struct RecordingTrace {
     longest_chunk_us: u64,
     // Inline in the optional Arc. Overwrite the oldest entry so CLOSE and
     // the tail of a long recording are always available.
-    history: SmallVec<[Chunk; CAPACITY]>,
+    history: SmallVec<[(Chunk, Option<Dispatch>); CAPACITY]>,
+    pending: Option<Dispatch>,
     overflow: usize,
     dropped_until: Option<Instant>,
 }
@@ -86,6 +95,7 @@ pub(super) fn last_done(slots: &[Option<Arc<Recording>>], submit: Instant) -> Op
 impl RecordingTrace {
     pub(super) fn resume(&mut self, now: Instant) {
         if let Some(queued) = self.queued.take() {
+            self.pending = Some(Dispatch { queued, resumed: now });
             self.queue_us += now.saturating_duration_since(queued).as_micros() as u64;
         }
     }
@@ -94,10 +104,11 @@ impl RecordingTrace {
         let us = sample.duration.as_micros() as u64;
         self.translate_us += us;
         self.longest_chunk_us = self.longest_chunk_us.max(us);
+        let entry = (sample, self.pending.take());
         if self.history.len() < CAPACITY {
-            self.history.push(sample);
+            self.history.push(entry);
         } else {
-            let old = std::mem::replace(&mut self.history[self.overflow % CAPACITY], sample);
+            let (old, _) = std::mem::replace(&mut self.history[self.overflow % CAPACITY], entry);
             self.dropped_until = Some(old.start + old.duration);
             self.overflow += 1;
         }
@@ -107,9 +118,13 @@ impl RecordingTrace {
         }
     }
 
-    fn chunks(&self) -> impl Iterator<Item = &Chunk> {
+    fn entries(&self) -> impl Iterator<Item = &(Chunk, Option<Dispatch>)> {
         let (newer, older) = self.history.split_at(self.overflow % CAPACITY);
         older.iter().chain(newer)
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = &Chunk> {
+        self.entries().map(|(chunk, _)| chunk)
     }
 
     fn window(&self, submit: Instant, finished: Instant) -> Window {
@@ -117,7 +132,17 @@ impl RecordingTrace {
         // are ordered and disjoint. Clip before rounding to microseconds.
         let mut cursor = self.dropped_until.unwrap_or(submit).clamp(submit, finished);
         let mut w = Window { unknown: cursor - submit, ..Window::default() };
-        for c in self.chunks() {
+        for (c, dispatch) in self.entries() {
+            if let Some(d) = dispatch {
+                // Both are subsets of uncovered time. The first includes
+                // dispatch and lock acquisition, even for an inline drain.
+                // The second can include back-list creation and priority work.
+                let start = c.start.clamp(cursor, finished);
+                let resumed = d.resumed.clamp(cursor, start);
+                let queued = d.queued.clamp(cursor, resumed);
+                w.queue += resumed - queued;
+                w.resume_to_start += start - resumed;
+            }
             let start = c.start.max(cursor);
             let end = (c.start + c.duration).min(finished);
             if start >= end {
@@ -168,6 +193,8 @@ impl RecordingTrace {
             translate_overlap_us = w.translate.as_micros() as u64,
             close_chunk_overlap_us = w.close_chunk.as_micros() as u64,
             uncovered_us = (w.leading + w.inter_chunk + w.trailing).as_micros() as u64,
+            queue_overlap_us = w.queue.as_micros() as u64,
+            resume_to_start_us = w.resume_to_start.as_micros() as u64,
             leading_us = w.leading.as_micros() as u64,
             inter_chunk_us = w.inter_chunk.as_micros() as u64,
             trailing_us = w.trailing.as_micros() as u64,
@@ -188,6 +215,8 @@ impl RecordingTrace {
 struct Window {
     translate: Duration,
     close_chunk: Duration,
+    queue: Duration,
+    resume_to_start: Duration,
     leading: Duration,
     inter_chunk: Duration,
     trailing: Duration,
@@ -242,17 +271,28 @@ mod tests {
         // Enable tracing just for this fixture and reserve both drains locally.
         {
             let mut inner = held(&r.inner);
-            inner.trace = Some(Arc::default());
+            inner.trace = Some(Arc::new(RecordingTrace {
+                queued: Some(Instant::now()),
+                ..Default::default()
+            }));
             inner.scheduled = true;
         }
         front.hand_over();
         assert!(r.run(true).is_none());
-        held(&r.inner).scheduled = true;
+        {
+            let mut inner = held(&r.inner);
+            inner.scheduled = true;
+            inner.trace_mut().unwrap().queued = Some(Instant::now());
+        }
         front.close();
         assert!(r.run(false).is_none());
         let snapshot = held(&r.inner).trace.clone().unwrap();
         let rows: Vec<_> = snapshot.chunks().map(|c| (c.calls, c.worker, c.closed)).collect();
         assert_eq!(rows, [(1, true, false), (1, false, true)]);
+        for (chunk, dispatch) in snapshot.entries() {
+            let d = dispatch.expect("first chunk of each drain");
+            assert!(d.queued <= d.resumed && d.resumed <= chunk.start);
+        }
         assert!(snapshot.finished.is_some());
     }
 
@@ -267,6 +307,47 @@ mod tests {
         t.queued = Some(start + us(200));
         t.resume(start + us(250));
         assert_eq!((t.queue_us, t.translate_us, t.longest_chunk_us), (125, 71, 49));
+    }
+
+    #[test]
+    fn equal_lifetime_queue_and_leading_gap_can_hide_different_delays() {
+        let base = Instant::now();
+        let submit = base + us(50_000);
+        let measure = |resume: Instant| {
+            let mut t = RecordingTrace { queued: Some(resume - us(42_042)), ..Default::default() };
+            t.resume(resume);
+            t.chunk(sample(submit + us(20_497), us(103), false));
+            let w = t.window(submit, submit + us(20_601));
+            assert_eq!(t.queue_us, 42_042);
+            assert_eq!((w.leading, w.translate, w.trailing), (us(20_497), us(103), us(1)));
+            (w.queue, w.resume_to_start)
+        };
+        assert_eq!(measure(submit + us(20_490)), (us(20_490), us(7)));
+        assert_eq!(measure(submit - us(1)), (us(0), us(20_497)));
+    }
+
+    #[test]
+    fn dispatch_is_charged_once_and_only_inside_the_retained_window() {
+        let base = Instant::now();
+        let mut t = RecordingTrace::default();
+        for i in 0..=CAPACITY {
+            let at = base + us(i as u64 * 10);
+            t.queued = Some(at);
+            t.resume(at + us(4));
+            t.chunk(sample(at + us(6), us(2), false));
+        }
+        let w = t.window(base, base + us(13));
+        assert_eq!((w.unknown, w.queue, w.resume_to_start), (us(8), us(3), us(0)));
+        let w = t.window(base + us(14), base + us(15));
+        assert_eq!((w.queue, w.resume_to_start), (us(0), us(1)));
+
+        let last = base + us(CAPACITY as u64 * 10);
+        t.chunk(sample(last + us(12), us(1), false));
+        let w = t.window(last - us(8), last + us(13));
+        assert_eq!((w.queue, w.resume_to_start), (us(6), us(4)));
+        assert_eq!((w.leading, w.inter_chunk, w.translate), (us(4), us(12), us(5)));
+        let w = t.window(last + us(7), last + us(13));
+        assert_eq!((w.queue, w.resume_to_start), (us(0), us(0)));
     }
 
     #[test]

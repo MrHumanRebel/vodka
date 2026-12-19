@@ -716,7 +716,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
 
 pub fn format_ini(b: &Bindings) -> String {
     let mut out = String::new();
-    out.push_str("# Edit while the game is closed, or live via F10 -> Controls.\n");
+    out.push_str("# Edit while the game is closed, or live via F10 -> Key bindings.\n");
     out.push_str("# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.\n");
     out.push_str(&format!(
         "# These actions accept only one key each: {}\n",
@@ -800,16 +800,16 @@ pub fn format_ini(b: &Bindings) -> String {
     out
 }
 
-fn read(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
+fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
 }
 
-fn digest(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 pub fn load(path: &Path) -> Result<BindingsPayload> {
@@ -820,7 +820,7 @@ pub fn load(path: &Path) -> Result<BindingsPayload> {
     };
     // A malformed file must still have a revision so Reset can repair it
     // without overwriting any subsequent edits.
-    let parsed = original.as_deref().map(parse).transpose();
+    let parsed = original.as_deref().map(|bytes| parse(std::str::from_utf8(bytes)?)).transpose();
     Ok(match parsed {
         Ok(bindings) => BindingsPayload { source, bindings: Some(bindings.unwrap_or_default()), error: None },
         Err(error) => BindingsPayload { source, bindings: None, error: Some(format!("{error:#}")) },
@@ -839,7 +839,7 @@ pub fn edit(path: &Path, expected: &Source, bindings: Option<Bindings>) -> Resul
     let clean = if let Some(bindings) = bindings {
         let mut clean = validate_and_normalize(bindings)?;
         if !original.is_empty() {
-            clean.enabled = parse_with_extras(original, |line| {
+            clean.enabled = parse_with_extras(std::str::from_utf8(original)?, |line| {
                 extras.push_str(line);
                 extras.push('\n');
             })?.enabled;
@@ -848,7 +848,7 @@ pub fn edit(path: &Path, expected: &Source, bindings: Option<Bindings>) -> Resul
     } else {
         // Reset keeps the on-disk switch even if other settings do not parse.
         let mut defaults = Bindings::default();
-        if let Some(enabled) = scan_enabled(original) {
+        if let Some(enabled) = scan_enabled(&String::from_utf8_lossy(original)) {
             defaults.enabled = enabled;
         }
         defaults
@@ -875,7 +875,7 @@ fn write_bindings(path: &Path, clean: Bindings, extras: &str, expected: Option<&
         return Err(error).with_context(|| format!("Creating {}", path.display()));
     }
     Ok(BindingsPayload {
-        source: Source { path: path.to_owned(), digest: Some(digest(&ini)) },
+        source: Source { path: path.to_owned(), digest: Some(digest(ini.as_bytes())) },
         bindings: Some(clean),
         error: None,
     })
@@ -904,6 +904,19 @@ mod tests {
 
     fn reset(path: &Path) -> Result<BindingsPayload> {
         edit(path, &load(path)?.source, None)
+    }
+
+    #[test]
+    fn invalid_utf8_can_be_reset_only_if_the_same_bytes_are_still_present() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bindings.ini");
+        fs::write(&path, b"Enabled = 0\n# \xff").unwrap();
+        let broken = load(&path).unwrap();
+        assert!(broken.bindings.is_none() && broken.error.is_some());
+        fs::write(&path, b"Enabled = 0\n# \xfe").unwrap();
+        assert_eq!(edit(&path, &broken.source, None).unwrap_err().to_string(), CHANGED);
+        assert!(!reset(&path).unwrap().bindings.unwrap().enabled);
+        assert!(load(&path).unwrap().error.is_none());
     }
 
     #[test]

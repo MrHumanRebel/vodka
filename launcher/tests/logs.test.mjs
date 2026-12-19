@@ -80,7 +80,7 @@ test('filtered rows append once per frame, preserve matching text, and expire wi
   Object.assign(state, { tab: 'Logs', logFilter: 'problems', logSearch: '[foo.*]', autoScroll: true })
   logsPage.mounted()
   assert.match(empty.textContent, /No logs yet/)
-  appendLogs([shader], '13:00')
+  appendLogs([{ ...shader, text: 'Skipped [foo\x1b[32m.*]\x1b[0m [FOO.*]' }], '13:00')
   appendLogs([launcher], '13:01')
   assert.equal(queue.length, 1)
   queue.shift()()
@@ -113,6 +113,23 @@ test('filtered rows append once per frame, preserve matching text, and expire wi
   assert.equal(empty.textContent, 'No lines match.')
   await runLogAction('clear-logs')
   assert.match(empty.textContent, /No logs yet/)
+})
+
+test('ANSI controls do not split matches or leak into copied log text', async () => {
+  globalThis.document = { getElementById: () => null }
+  const colored = { ...shader, text: '\x1b[?25l🔎 \x1b[1;32mshader_misses\x1b[0m=\x9b38:5:2m0\x1b[m' }
+  const partial = { ...shader, text: 'shader_misses=0\x1b[31 [truncated]' }
+  const malformed = { ...shader, text: 'm\x1b[12💡\x1b[0mshader_misses=0' }
+  let copied
+  navigator.clipboard = { writeText: text => { copied = text } }
+  Object.assign(state, { tab: 'Play', logFilter: 'problems', logSearch: 'SHADER_MISSES=0' })
+  appendLogs([colored, partial, malformed, { ...game, text: colored.text }], '14:00')
+  await runLogAction('copy-logs')
+  assert.equal(copied, '[14:00] [stdout] 🔎 shader_misses=0\n' +
+    '[14:00] [stdout] shader_misses=0\x1b[31 [truncated]\n' +
+    '[14:00] [stdout] m\x1b[12💡shader_misses=0\n')
+  assert.ok(colored.text.includes('\x1b'))
+  await runLogAction('clear-logs')
 })
 
 const crash = {

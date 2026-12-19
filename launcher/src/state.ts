@@ -32,16 +32,22 @@ type NoticeAction = { label: string; action: string; primary?: boolean }
 class LauncherState {
   boot!: Bootstrap
   config!: Config
-  tab: Tab = 'Play'
+  tab: Tab = 'Settings'
+  subTab = ''
   hardware: Hardware | undefined
   hardwarePending = true
   settingsLoaded = false
+  vramObserved?: import('./budget').VramObserved
   values: Values = {}
   definitions = new Map<string, Definition>()
   process: DiagnosticStatus | undefined
   starting = false
   stopping = false
   editingProfile = false
+  runtimeAuto?: ReturnType<typeof import('./runtime-auto').createRuntimeAuto>
+  coreMismatch?: import('./types').CoreMismatch
+  keptCorePair = ''
+  pairingBusy = false
   runtimeBusy = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined
@@ -105,6 +111,7 @@ class LauncherState {
   modsBusy = false
   modsRequest = 0
   setupChecks: SetupCheck[] = []
+  recheckCore = false
   setupLoading = false
   setupRevision = 0
   passedChecksOpen = false

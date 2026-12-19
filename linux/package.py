@@ -17,8 +17,9 @@ import tempfile
 # entire installation, which can contain saves, prefixes and downloaded DLLs.
 REQUIRED = (
     "vodka.exe", "LICENSE", "README.md", "CHANGELOG.md",
+    "licenses/Archivo-OFL.txt",
     "licenses/D3D12MA-LICENSE.txt", "licenses/D3D12MA-NOTICES.txt",
-    "licenses/VI-Ultrawide-CREDITS.txt",
+    "licenses/NIS-LICENSE.txt", "licenses/VI-Ultrawide-CREDITS.txt",
     "linux/common.sh", "linux/run.sh", "linux/setup.sh",
     "linux/README.md",
 )

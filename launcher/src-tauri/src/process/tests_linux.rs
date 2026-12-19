@@ -148,7 +148,8 @@ fn native_argv_environment_checks_and_fallback() {
                 if kind == Kind::Shaders {
                     assert_eq!(a[1], "prepare-shaders");
                     assert_eq!(a[2], mapped(&c.paths.game_dir));
-                    assert_eq!(a[3..], *prepare_args(mode));
+                    assert_eq!(&a[3..5], ["--console", "series-s"]);
+                    assert_eq!(a[5..], *prepare_args(mode));
                     let report = RunReport {
                         exit: out.status,
                         unknown_prepare: unsupported_preparation(&String::from_utf8_lossy(

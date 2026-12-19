@@ -11,6 +11,8 @@ fn hardware_fixture() -> hardware::Hardware {
         gpu: Some("Test GPU".into()),
         vendor_id: None,
         vram_bytes: Some(8 << 30),
+        display_width: None,
+        display_height: None,
         logical_cores: 8,
     }
 }
@@ -71,17 +73,23 @@ fn fit_stamp_uses_saved_features_and_is_quiet_with_headroom() {
     let build = |config: &Config, hw: &hardware::Hardware| {
         report(config, temp.path(), &History::default(), 0, hw)
     };
+    hw.display_width = Some(2560);
+    hw.display_height = Some(1440);
+    config.launch.card_budget = Some(6900);
     let tight = build(&config, &hw);
     assert!(tight.contains("Config fit: tight"), "{tight}");
     assert!(tight.contains("upscaler_mode=default"));
     assert!(!tight.contains("dlss_preset=M"));
     config.launch.console = "series-x".into();
+    hw.display_width = None;
+    hw.display_height = None;
+    config.launch.card_budget = None;
     let over = build(&config, &hw);
     let stamp = over
         .lines()
         .find(|line| line.starts_with("Config fit: over"))
         .unwrap();
-    assert!(stamp.contains("7.04 GB usable on 8 GB ampere"));
+    assert!(stamp.contains("7.0 GB usable on 8.0 GB ampere"));
     assert!(stamp.contains("ray_reconstruction, frame_generation=2x"));
     assert!(stamp.contains("resolution=default"));
     assert!(!stamp.contains("dlss_preset=M"));

@@ -393,7 +393,7 @@ impl TickLock {
 fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed)
+    if !captured()
         || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
         || STICK_ROUTED.load(Ordering::Relaxed)
         || radial_wheel_active()
@@ -487,7 +487,7 @@ pub(crate) fn set_invert_y(on: bool) {
 
 /// Whether the mouse is captured for the look now.
 pub fn captured() -> bool {
-    CAPTURED.load(Ordering::Relaxed)
+    CAPTURED.load(Ordering::Relaxed) && !crate::modules::gameinput::mnk::menu_open()
 }
 
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
@@ -497,6 +497,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    let on = on && !crate::modules::gameinput::mnk::menu_open();
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
         discard_raw();
@@ -537,7 +538,7 @@ unsafe extern "system" fn raw_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
-    if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if msg == WM_INPUT && captured() {
         raw_input(lparam);
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
@@ -753,6 +754,30 @@ fn window_class(hwnd: usize) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// TrueKeys reads its own message-only window even when the title loses
+/// keyboard focus to a child. Only borrow that known mouse registration.
+/// Never change another device or overwrite a later owner's registration.
+pub(crate) fn truekeys_mouse() -> Option<windows_sys::Win32::UI::Input::RAWINPUTDEVICE> {
+    let device = registered_raw_devices()?.into_iter().find(|d| d.usUsagePage == 1 && d.usUsage == 2)?;
+    (window_class(device.hwndTarget as usize) == "TruekeysRawMouseInput").then_some(device)
+}
+
+pub(crate) fn redirect_menu_mouse(
+    from: windows_sys::Win32::Foundation::HWND,
+    to: windows_sys::Win32::UI::Input::RAWINPUTDEVICE,
+) -> bool {
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    if registered_raw_devices().is_none_or(|list| mouse_owner(&list, from) != MouseOwner::Ours) {
+        return false;
+    }
+    // SAFETY: one mouse registration, targeting a window of this process.
+    if unsafe { RegisterRawInputDevices(&to, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "settings: raw mouse transfer failed");
+        return false;
+    }
+    true
+}
+
 /// Windows keeps one raw mouse target per process. Only stop the thread
 /// after a successful query confirms the registration changed. The game
 /// window can then take over without a registration fight on every timer.
@@ -790,7 +815,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
     if foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
         register_raw(hwnd);
     }
-    if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if message == WM_INPUT && captured() {
         raw_input(lparam);
     }
 }
@@ -2011,6 +2036,33 @@ mod tests {
         unsafe {
             DestroyWindow(ours);
             DestroyWindow(theirs);
+        }
+    }
+
+    #[test]
+    fn menu_restores_the_raw_mouse_only_while_it_still_owns_it() {
+        use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let _serial = RAW_INPUT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (plugin, menu, other) = (message_window(), message_window(), message_window());
+        assert!(register_mouse(plugin, RIDEV_INPUTSINK));
+        let saved = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: plugin };
+        let target = RAWINPUTDEVICE { hwndTarget: menu, dwFlags: 0, ..saved };
+        assert!(super::truekeys_mouse().is_none());
+        assert!(super::redirect_menu_mouse(plugin, target));
+        assert!(super::redirect_menu_mouse(menu, saved));
+        assert!(registered_raw_devices().unwrap().iter()
+            .any(|d| d.hwndTarget == plugin && d.dwFlags == RIDEV_INPUTSINK));
+        assert!(super::redirect_menu_mouse(plugin, target));
+        assert!(register_mouse(other, RIDEV_INPUTSINK));
+        assert!(!super::redirect_menu_mouse(menu, saved));
+        assert_eq!(mouse_owner(&registered_raw_devices().unwrap(), other), MouseOwner::Ours);
+        assert!(register_mouse(std::ptr::null_mut(), RIDEV_REMOVE));
+        // SAFETY: the message-only windows belong to this thread.
+        unsafe {
+            DestroyWindow(menu);
+            DestroyWindow(plugin);
+            DestroyWindow(other);
         }
     }
 

@@ -37,6 +37,7 @@ async function changeMods(action: () => Promise<unknown>): Promise<void> {
     setNotice(error, true)
   } finally {
     state.modsBusy = false
+    state.runtimeAuto?.settled()
     await refreshMods()
     if (state.tab === 'Mods' && focusId && document.activeElement === document.body) el(focusId)?.focus({ preventScroll: true })
   }
@@ -76,8 +77,24 @@ function renderModsPage(): string {
   return renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, modsLocked())
 }
 
+function wireModKeys(): void {
+  for (const row of document.querySelectorAll<HTMLElement>('.mods-page .mod-row')) {
+    row.onkeydown = event => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Enter') {
+        event.preventDefault()
+        row.querySelector('input')?.click()
+      } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault()
+        const controls = [...document.querySelectorAll<HTMLInputElement>('.mods-page [data-mod]:enabled')]
+        const index = controls.indexOf(event.target as HTMLInputElement)
+        controls[(index + (event.key === 'ArrowUp' ? -1 : 1) + controls.length) % controls.length]?.focus()
+      }
+    }
+  }
+}
+
 const modsPage: Page = {
-  render: renderModsPage, restoreFocus: true,
+  render: renderModsPage, restoreFocus: true, mounted: wireModKeys,
 }
 
 async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {

@@ -25,7 +25,7 @@ function fixture() {
     settingsRequest: 0, pathFields: [], icons: {},
     bindingsRevision: 0, bindingsState: { keys: {} }, bindingsSource: { path: 'A/bindings.ini' },
     bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
-    document: {}, getLanguage: () => 'en', settingValue: () => '', t: key => 'translated ' + key, tx: key => key, esc: String, backendText: String,
+    document: {}, getLanguage: () => 'en', settingValue: () => '', t: key => 'translated ' + key, tx: key => key, listSeparator: () => ', ', esc: String, backendText: String,
     el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {}, saveConfig() {},
     refreshSettings() {}, refreshReady() {}, renderPane() { state.html = state.renderSaves() },
     refreshBindings() { state.bindingsReloads++ },
@@ -104,7 +104,7 @@ test('validation finishing on Saves replaces the destination immediately and rej
   s.saveConfig = () => save.promise
   validation.resolve()
   await tick()
-  assert.match(s.html, />B<\/bdi>/)
+  assert.match(s.html, /data-action="saves-open" data-destination="B" title="B"/)
   assert.doesNotMatch(s.html, /data-action="saves-import"/)
   const fresh = s.requests.at(-1)
   assert.equal(fresh.command, 'find_saves')
@@ -301,7 +301,7 @@ test('inline discovery failure replaces only the startup save notice and offers 
     assert.equal(s.saveSourcesNotice, undefined)
     assert.equal(s.html.match(/Folder unavailable/g)?.length, 1)
     assert.match(s.html, /data-action="saves-refresh"/)
-    const repair = /data-jump-settings="folders" data-focus-path="dataDir">Choose data folder/
+    const repair = /data-jump-settings="launcher" data-focus-path="dataDir">Choose data folder/
     assert.match(s.html, repair)
     s.config.paths.dataDir = ''
     assert.match(s.renderSaves(), repair)

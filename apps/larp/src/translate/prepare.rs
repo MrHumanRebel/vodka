@@ -1,5 +1,5 @@
 //! Offline shader preparation. Scan large files in windows and send distinct
-//! containers to workers as they are decoded. Only the scanner owns the hash set.
+//! containers to workers as they are decoded. Only the scanner owns container deduplication.
 use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,13 +14,16 @@ use larp_shader::emit::{self, host};
 
 use super::{VertexStubs, check_pipeline, lock, open_host, worker_threads};
 
+#[cfg(windows)]
+mod working_set;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrepareMode {
     /// Translate shaders without the additional D3D12 pipeline checks.
     Fast,
     /// Also warm compute and shaders from previously drawn graphics pipelines.
     Balanced,
-    /// Request a host pipeline for every successfully translated shader.
+    /// Warm a host pipeline for every successfully translated shader.
     Full,
 }
 
@@ -57,7 +60,258 @@ pub(super) enum PipelineCheck {
     DeferredAfterCrash(u128),
     NotRequested,
     UnsupportedMesh,
+    Reused,
     Attempted(bool),
+}
+
+#[derive(Clone, Copy)]
+struct AdapterIdentity {
+    vendor: u32,
+    device: u32,
+    sub_vendor: u32,
+    subsystem: u32,
+    revision: u32,
+    pci: [u32; 3],
+    umd: u64,
+}
+
+// The journal already resolves the selected device's LUID. Query that exact
+// adapter, including on hybrid systems. The GPU evidence bridge only publishes
+// driver information for opt-in evidence sessions.
+fn adapter_identity(luid: u64) -> Option<AdapterIdentity> {
+    // d3dkmthk.h: D3DKMT_OPENADAPTERFROMLUID and D3DKMT_QUERYADAPTERINFO.
+    #[repr(C)]
+    struct Open {
+        low: u32,
+        high: i32,
+        handle: u32,
+    }
+    #[repr(C)]
+    struct Query {
+        handle: u32,
+        kind: i32,
+        data: *mut std::ffi::c_void,
+        size: u32,
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTOpenAdapterFromLuid(open: *mut Open) -> i32;
+        fn D3DKMTQueryAdapterInfo(query: *mut Query) -> i32;
+        fn D3DKMTCloseAdapter(handle: *const u32) -> i32;
+    }
+    let mut open = Open {
+        low: luid as u32,
+        high: (luid >> 32) as i32,
+        handle: 0,
+    };
+    // D3DKMT_QUERY_DEVICE_IDS: physical index 0 followed by six PCI ID fields.
+    let mut ids = [0u32; 7];
+    // D3DKMT_ADAPTERADDRESS: PCI bus, device and function.
+    let mut pci = [0u32; 3];
+    let mut version = 0u64;
+    // SAFETY: all buffers match the WDK structures and live through each
+    // synchronous query. Close the handle once, including on query failure.
+    unsafe {
+        if D3DKMTOpenAdapterFromLuid(&mut open) != 0 {
+            return None;
+        }
+        let status = D3DKMTQueryAdapterInfo(&mut Query {
+            handle: open.handle,
+            kind: 31, // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS
+            data: ids.as_mut_ptr().cast(),
+            size: size_of_val(&ids) as u32,
+        });
+        let address = D3DKMTQueryAdapterInfo(&mut Query {
+            handle: open.handle,
+            kind: 6, // KMTQAITYPE_ADAPTERADDRESS
+            data: pci.as_mut_ptr().cast(),
+            size: size_of_val(&pci) as u32,
+        });
+        let driver = D3DKMTQueryAdapterInfo(&mut Query {
+            handle: open.handle,
+            kind: 18, // KMTQAITYPE_UMD_DRIVER_VERSION
+            data: (&raw mut version).cast(),
+            size: size_of_val(&version) as u32,
+        });
+        D3DKMTCloseAdapter(&open.handle);
+        if status != 0 || address != 0 || driver != 0 || ids[1] == 0 || ids[2] == 0 || version == 0 {
+            return None;
+        }
+    }
+    Some(AdapterIdentity {
+        vendor: ids[1],
+        device: ids[2],
+        sub_vendor: ids[3],
+        subsystem: ids[4],
+        revision: ids[5],
+        pci,
+        umd: version,
+    })
+}
+
+// The LUID selects the device for this boot only. Persist PCI location to
+// distinguish identical cards. Bump the version for pipeline layout changes.
+fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, stub_ps: &[u8]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"offline-pipelines-v1");
+    for part in [id.vendor, id.device, id.sub_vendor, id.subsystem, id.revision]
+        .into_iter()
+        .chain(id.pci)
+    {
+        hash.update(&part.to_le_bytes());
+    }
+    hash.update(&id.umd.to_le_bytes());
+    hash.update(blake3::hash(stub_ps).as_bytes());
+    hash.update(&[u8::from(wave32)]);
+    hash.update(console.as_bytes());
+    hash.finalize()
+}
+
+const WARM_PREFIX: &str = "warmed-pipelines-v1-";
+const SAMPLE_SIZE: usize = 8;
+const COLD_MEDIAN: Duration = Duration::from_millis(15);
+
+fn driver_cache_warm(mut times: [Duration; SAMPLE_SIZE]) -> bool {
+    times.sort_unstable();
+    let mid = SAMPLE_SIZE / 2;
+    times[mid - 1].saturating_add(times[mid]) <= COLD_MEDIAN * 2
+}
+
+enum DriverCache {
+    Sampling { started: Vec<[u8; 32]>, finished: Vec<Duration> },
+    Warm,
+    Cold,
+}
+
+impl DriverCache {
+    fn complete(&mut self, result: PipelineCheck, elapsed: Duration) {
+        let Self::Sampling { finished, .. } = self else { return };
+        if result != PipelineCheck::Attempted(true) {
+            *self = Self::Cold;
+            return;
+        }
+        finished.push(elapsed);
+        if let Ok(times) = finished.as_slice().try_into() {
+            *self = if driver_cache_warm(times) { Self::Warm } else { Self::Cold };
+        }
+    }
+}
+
+struct WarmedPipelines {
+    path: PathBuf,
+    bucket: blake3::Hash,
+    prior: super::Fingerprints,
+    driver: Mutex<DriverCache>,
+    observed: Mutex<super::Fingerprints>,
+}
+
+impl WarmedPipelines {
+    fn open(dir: &Path, bucket: blake3::Hash, force: Option<&str>, evidence: bool) -> Self {
+        let path = dir.join(format!("{WARM_PREFIX}{}.bin", bucket.to_hex()));
+        let prior = if evidence || force == Some("1") {
+            super::Fingerprints::new()
+        } else {
+            super::load_fingerprints(&path, bucket)
+        };
+        Self {
+            path,
+            bucket,
+            prior,
+            driver: Mutex::new(DriverCache::Sampling { started: Vec::new(), finished: Vec::new() }),
+            observed: Mutex::default(),
+        }
+    }
+
+    // Always let recovery veto the exact container/stage/output before reuse.
+    fn journaled_check(
+        cache: Option<&Self>,
+        journal: &super::journal::Journal,
+        hash: blake3::Hash,
+        stage: HwStage,
+        dxil: &[u8],
+        validate: impl FnOnce() -> (PipelineCheck, Duration),
+    ) -> PipelineCheck {
+        journal.validate(hash, stage, dxil, || Self::check(cache, stage, dxil, validate))
+    }
+
+    fn check(
+        cache: Option<&Self>,
+        stage: HwStage,
+        dxil: &[u8],
+        validate: impl FnOnce() -> (PipelineCheck, Duration),
+    ) -> PipelineCheck {
+        let Some(cache) = cache else { return validate().0 };
+        let mut hash = blake3::Hasher::new();
+        hash.update(match stage {
+            HwStage::Ls => b"ls",
+            HwStage::Hs => b"hs",
+            HwStage::Es => b"es",
+            HwStage::Gs => b"gs",
+            HwStage::Vs => b"vs",
+            HwStage::Ps => b"ps",
+            HwStage::Ms => b"ms",
+            HwStage::Cs => b"cs",
+        });
+        let key = *hash.update(dxil).finalize().as_bytes();
+        // Reserve the first distinct hits before entering the driver. Other
+        // workers keep checking until ALL probes finish, without holding a
+        // lock across driver calls or biasing the sample toward fast returns.
+        let probe = cache.prior.contains(&key) && match &mut *lock(&cache.driver) {
+            DriverCache::Warm => {
+                lock(&cache.observed).insert(key);
+                return PipelineCheck::Reused;
+            }
+            DriverCache::Sampling { started, .. }
+                if started.len() < SAMPLE_SIZE && !started.contains(&key) =>
+            {
+                started.push(key);
+                true
+            }
+            _ => false,
+        };
+        let (result, elapsed) = validate();
+        if probe {
+            lock(&cache.driver).complete(result, elapsed);
+        }
+        if result == PipelineCheck::Attempted(true) {
+            lock(&cache.observed).insert(key);
+        }
+        result
+    }
+
+    fn save(self) {
+        if let Err(error) = super::save_fingerprints(&self.path, self.bucket, &lock(&self.observed)) {
+            tracing::warn!(%error, "could not save offline pipeline fingerprints");
+            return;
+        }
+        // The offline journal still holds exclusive ownership. Retire older
+        // buckets and abandoned atomic writes only after publishing this one.
+        let Some(dir) = self.path.parent() else { return };
+        let Some(current) = self.path.file_name().and_then(|n| n.to_str()) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        // Keep the newest other bucket for machines that switch GPUs.
+        let mut previous = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(WARM_PREFIX)
+                && (name.ends_with(".bin") || name.ends_with(".tmp"))
+                && !current.eq_ignore_ascii_case(name)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                if name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(entry.path());
+                } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                    previous.push((modified, entry.path()));
+                }
+            }
+        }
+        previous.sort_unstable();
+        previous.pop();
+        for (_, path) in previous {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 const MAX_BYTES: usize = 256 << 20;
@@ -180,16 +434,18 @@ impl Queue {
 
     // A stalled driver can keep every active worker from reporting progress.
     // Share the limit listener, but keep a separate deadline so limit changes
-    // cannot starve slow batches. Never call either sink under the queue lock.
+    // cannot starve slow batches. Never call a callback under the queue lock.
     fn report_status(
         &self,
         interval: Duration,
         mut report: impl FnMut(String),
         mut progress: impl FnMut(),
+        mut recover_ram: impl FnMut(),
     ) {
         let mut reported = None;
         let mut next_limit = Instant::now();
         let mut next_progress = next_limit + interval;
+        let mut scan_finished = false;
         let mut q = lock(&self.state);
         loop {
             let now = Instant::now();
@@ -212,13 +468,24 @@ impl Queue {
             if q.aborted || (drained && q.active == 0) {
                 return;
             }
-            if now >= next_progress {
-                if q.closed {
-                    drop(q);
-                    progress();
-                    q = lock(&self.state);
+            // The scanner and the compiler run together. Check at EOF and
+            // on the existing timer, including while discovery is blocked
+            // on queue space. Never trim under the admission lock.
+            let tick = now >= next_progress;
+            if tick || (q.closed && !scan_finished) {
+                scan_finished = q.closed;
+                let ram_limited = !drained && matches!(q.limit, Some((MemoryLimit::Ram, _)));
+                drop(q);
+                if ram_limited {
+                    recover_ram();
                 }
-                next_progress = Instant::now() + interval;
+                if tick {
+                    if scan_finished {
+                        progress();
+                    }
+                    next_progress = Instant::now() + interval;
+                }
+                q = lock(&self.state);
                 continue;
             }
             let deadline = if q.limit == reported {
@@ -270,6 +537,7 @@ struct Stats {
     skipped: usize,
     skipped_reasons: super::Skipped,
     pipelines: usize,
+    reused_pipelines: usize,
     failed_pipelines: usize,
     deferred_after_crash: usize,
     unsupported_mesh: usize,
@@ -290,6 +558,10 @@ impl Stats {
         }
         match check {
             PipelineCheck::DeferredAfterCrash(_) => self.deferred_after_crash += 1,
+            PipelineCheck::Reused => {
+                self.pipelines += 1;
+                self.reused_pipelines += 1;
+            }
             PipelineCheck::Attempted(true) => self.pipelines += 1,
             PipelineCheck::Attempted(false) => self.failed_pipelines += 1,
             PipelineCheck::UnsupportedMesh => self.unsupported_mesh += 1,
@@ -441,7 +713,13 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
-    larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
+    let settings = settings_path(&cfg, &paths);
+    let evidence = if mode == PrepareMode::Full {
+        crate::evidence::begin(&settings, true)?
+    } else {
+        None
+    };
+    larp_hle::settings::prepare_screen_effects(&settings);
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -451,12 +729,26 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?
         .map(|h| (h, host::stub_ps()));
-    let journal = device.as_ref().map(|(host, _)| {
+    let adapter = device.as_ref().map(|(host, _)| {
         // SAFETY: the selected validation host owns this device, including WARP.
         let luid = unsafe { host.device.GetAdapterLuid() };
-        let adapter = (luid.HighPart as u64) << 32 | u64::from(luid.LowPart);
-        super::journal::Journal::offline(&cache_dir, crate::BUILD_ID, adapter, &crash_log)
-    }).transpose()?;
+        (luid.HighPart as u64) << 32 | u64::from(luid.LowPart)
+    });
+    let journal = adapter
+        .map(|luid| super::journal::Journal::offline(&cache_dir, crate::BUILD_ID, luid, &crash_log))
+        .transpose()?;
+    let warmed = adapter.zip(device.as_ref()).and_then(|(luid, (_, stub_ps))| {
+        let identity = adapter_identity(luid)?;
+        let bucket = warm_bucket(
+            identity,
+            larp_gpu::console::current().name(),
+            emit::host_uses_wave32(),
+            &stub_ps.dxil,
+        );
+        let force = std::env::var("LARP_PREPARE_FORCE_PIPELINES").ok();
+        let proof = evidence.is_some() || std::env::var_os("LARP_EVIDENCE_TELEMETRY").is_some();
+        Some(WarmedPipelines::open(&cache_dir, bucket, force.as_deref(), proof))
+    });
     let mesh_support = device
         .as_ref()
         .and_then(|(h, _)| larp_gpu::mesh_shader_support(&h.device));
@@ -499,7 +791,20 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
         let _producer = Close(&queue);
         std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
-            queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
+            #[cfg(windows)]
+            let mut recovery = working_set::Recovery::default();
+            queue.report_status(
+                PROGRESS_INTERVAL,
+                print_status,
+                || lock(&stats).report(print_status),
+                || {
+                    // The last admission sample may be stale after a long driver call.
+                    #[cfg(windows)]
+                    if pipelines && recovery.try_trim(|| slots().1) {
+                        queue.ready.notify_all();
+                    }
+                },
+            );
         })?;
         super::spawn_workers(scope, threads, || {
             let _worker = Close(&queue);
@@ -524,16 +829,21 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                         shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
                         if let Ok(s) = &shader {
                             check = mode.check_resolved(s.stage, used, mesh_support, || {
-                                journal.validate(hash, s.stage, &s.dxil, || {
+                                let validate = || {
+                                    let start = Instant::now();
                                     let result = check_pipeline(device, name, s, &mut stubs);
+                                    let elapsed = start.elapsed();
                                     #[cfg(feature = "diagnostics")]
                                     if let Err(error) = &result
                                         && rejection_samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
                                     {
                                         tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
                                     }
-                                    PipelineCheck::Attempted(result.is_ok())
-                                })
+                                    (PipelineCheck::Attempted(result.is_ok()), elapsed)
+                                };
+                                WarmedPipelines::journaled_check(
+                                    warmed.as_ref(), journal, hash, s.stage, &s.dxil, validate,
+                                )
                             });
                         }
                     }
@@ -571,9 +881,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     })?;
 
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
+    let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {
         canaries?;
         println!("prepared     0/0 shaders (no shader containers found)");
+        if let Some(launch) = evidence {
+            check_cache_writes(failures)?;
+            launch.finish_full(0, 0, failures)?;
+        }
         return Ok(());
     }
     let s = stats.into_inner().unwrap();
@@ -593,6 +908,13 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         eprintln!(
             "Shader preparation: {} pipeline checks failed. These pipelines may need to compile during play.",
             s.failed_pipelines,
+        );
+    }
+    if pipelines {
+        println!(
+            "pipelines    {} reused, {} created",
+            s.reused_pipelines,
+            s.pipelines - s.reused_pipelines,
         );
     }
     let (hits, misses) = d3d12x::shader_cache_stats();
@@ -617,13 +939,19 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     // A usable shader in this process is not a warm entry for the next
     // launch. Finish all work and preserve the summary before failing.
-    let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     let cache_result = check_cache_writes(failures);
-    if let Some(journal) = journal {
+    if let Some(journal) = &journal {
         journal.finish()?;
     }
     canaries?;
-    cache_result
+    cache_result?;
+    if let Some(launch) = evidence {
+        launch.finish_full(s.pipelines, s.done - s.skipped, failures)?;
+    }
+    if let Some(warmed) = warmed {
+        warmed.save();
+    }
+    Ok(())
 }
 
 fn drain_canaries(finish: impl FnOnce() -> Result<usize, String>) -> Result<()> {
@@ -645,6 +973,248 @@ fn check_cache_writes(failures: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GPU: AdapterIdentity = AdapterIdentity {
+        vendor: 1,
+        device: 2,
+        sub_vendor: 3,
+        subsystem: 4,
+        revision: 5,
+        pci: [6, 7, 8],
+        umd: 9,
+    };
+
+    fn warm_fixture() -> (PathBuf, blake3::Hash) {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("offline-warm-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        (dir, warm_bucket(GPU, "X", true, b"stub"))
+    }
+
+    fn attempt(cache: &WarmedPipelines, id: u8, success: bool, millis: u64) -> PipelineCheck {
+        WarmedPipelines::check(Some(cache), HwStage::Cs, &[id], || {
+            (PipelineCheck::Attempted(success), Duration::from_millis(millis))
+        })
+    }
+
+    fn seeded(dir: &Path, bucket: blake3::Hash) -> WarmedPipelines {
+        let cold = WarmedPipelines::open(dir, bucket, None, false);
+        for id in 0..12 {
+            assert_eq!(attempt(&cold, id, true, 1), PipelineCheck::Attempted(true));
+        }
+        cold.save();
+        WarmedPipelines::open(dir, bucket, Some("0"), false)
+    }
+
+    #[test]
+    fn bucket_survives_reboot_but_tracks_pci_driver_settings_and_stub() {
+        // The boot-specific handle is only used to look up the stable identity.
+        let resolve = |_luid: u64| GPU;
+        let key = |gpu| warm_bucket(gpu, "X", true, b"stub");
+        let bucket = key(resolve(1));
+        assert_eq!(bucket, key(resolve(99)));
+        for other in [
+            AdapterIdentity { vendor: 0, ..GPU },
+            AdapterIdentity { device: 0, ..GPU },
+            AdapterIdentity { sub_vendor: 0, ..GPU },
+            AdapterIdentity { subsystem: 0, ..GPU },
+            AdapterIdentity { revision: 0, ..GPU },
+            AdapterIdentity { pci: [0, 7, 8], ..GPU },
+            AdapterIdentity { pci: [6, 0, 8], ..GPU },
+            AdapterIdentity { pci: [6, 7, 0], ..GPU },
+            AdapterIdentity { umd: 0, ..GPU },
+        ] {
+            assert_ne!(bucket, key(other));
+        }
+        assert_ne!(bucket, warm_bucket(GPU, "S", true, b"stub"));
+        assert_ne!(bucket, warm_bucket(GPU, "X", false, b"stub"));
+        assert_ne!(bucket, warm_bucket(GPU, "X", true, b"stuB"));
+    }
+
+    #[test]
+    fn warm_pipeline_reuse_requires_distinct_probes_and_exact_resolved_output() {
+        use PipelineCheck::{Attempted, Reused};
+        let (dir, bucket) = warm_fixture();
+        let warm = seeded(&dir, bucket);
+        for id in [0, 0, 1, 2, 3, 4, 5, 6, 7] {
+            assert_eq!(attempt(&warm, id, true, 1), Attempted(true));
+        }
+        let mut stats = Stats::default();
+        for mode in [PrepareMode::Full, PrepareMode::Balanced] {
+            let hit = mode.check_resolved(HwStage::Cs, false, None, || {
+                WarmedPipelines::check(Some(&warm), HwStage::Cs, &[8], || panic!("driver called"))
+            });
+            assert_eq!(hit, Reused);
+            stats.record(None, hit);
+        }
+        assert_eq!((stats.pipelines, stats.reused_pipelines, stats.skipped), (2, 2, 0));
+        assert_eq!(attempt(&warm, 12, true, 1), Attempted(true));
+        let stage = WarmedPipelines::check(Some(&warm), HwStage::Ps, &[8], || {
+            (Attempted(true), Duration::ZERO)
+        });
+        assert_eq!(stage, Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn slow_median_or_failed_canary_disables_all_remaining_skips() {
+        use PipelineCheck::Attempted;
+        assert!(driver_cache_warm([Duration::from_millis(15); SAMPLE_SIZE]));
+        assert!(!driver_cache_warm([Duration::from_millis(16); SAMPLE_SIZE]));
+        let mut outliers = [Duration::from_millis(1); SAMPLE_SIZE];
+        outliers[0] = Duration::from_secs(1);
+        assert!(driver_cache_warm(outliers));
+        for failure in [false, true] {
+            let (dir, bucket) = warm_fixture();
+            let cache = seeded(&dir, bucket);
+            for id in 0..12 {
+                let ok = !failure || id != 3;
+                let ms = if !failure && id < 5 { 100 } else { 1 };
+                assert_eq!(attempt(&cache, id, ok, ms), Attempted(ok));
+            }
+            assert!(matches!(*lock(&cache.driver), DriverCache::Cold));
+            cache.save();
+            let saved = WarmedPipelines::open(&dir, bucket, None, false);
+            assert_eq!(saved.prior.len(), if failure { 11 } else { 12 });
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn outstanding_probe_blocks_reuse_even_if_later_checks_finish_first() {
+        use PipelineCheck::Attempted;
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let first = WarmedPipelines::check(Some(&cache), HwStage::Cs, &[0], || {
+            for id in 1..11 {
+                assert_eq!(attempt(&cache, id, true, 1), Attempted(true));
+            }
+            (Attempted(false), Duration::ZERO)
+        });
+        assert_eq!(first, Attempted(false));
+        assert_eq!(attempt(&cache, 11, true, 1), Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evidence_and_force_recheck_every_hit() {
+        let (dir, bucket) = warm_fixture();
+        let _ = seeded(&dir, bucket);
+        for (force, evidence) in [(Some("1"), false), (None, true)] {
+            let cache = WarmedPipelines::open(&dir, bucket, force, evidence);
+            for id in 0..12 {
+                assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_pipeline_takes_priority_over_a_verified_hit() {
+        use super::super::journal::Journal;
+        const CHILD: &str = "LARP_TEST_WARM_INTERRUPTED";
+        let hash = blake3::hash(b"container");
+        let open = |dir: &Path| Journal::offline(dir, "build", 42, &dir.join("log")).unwrap();
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let journal = open(Path::new(&dir));
+            journal.validate(hash, HwStage::Cs, &[8], || std::process::exit(37));
+            panic!("fake driver was not entered");
+        }
+
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "translate::prepare::tests::interrupted_pipeline_takes_priority_over_a_verified_hit"])
+            .env(CHILD, &dir)
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(37), "{child:?}");
+        for id in 0..8 {
+            assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
+        }
+        let journal = open(&dir);
+        let result = WarmedPipelines::journaled_check(
+            Some(&cache), &journal, hash, HwStage::Cs, &[8], || panic!("driver called"),
+        );
+        let PipelineCheck::DeferredAfterCrash(id) = result else { panic!("{result:?}") };
+        journal.consume(id);
+        journal.finish().unwrap();
+        drop(journal);
+        cache.save();
+        assert_eq!(WarmedPipelines::open(&dir, bucket, None, false).prior.len(), 8);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_retains_only_observed_hits_and_successes_and_prunes_old_files() {
+        use PipelineCheck::{Attempted, Reused};
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let old = dir.join(format!("{WARM_PREFIX}{}.bin", blake3::hash(b"old").to_hex()));
+        let other = seeded(&dir, blake3::hash(b"other GPU")).path;
+        let tmp = old.with_extension("123-456.tmp");
+        let unrelated = dir.join("other.tmp");
+        let newer = dir.join("warmed-pipelines-v2-other.bin");
+        for file in [&old, &tmp, &unrelated, &newer] {
+            std::fs::write(file, b"old").unwrap();
+        }
+        std::fs::File::options().write(true).open(&old).unwrap()
+            .set_modified(std::time::UNIX_EPOCH).unwrap();
+        for id in 0..8 {
+            assert_eq!(attempt(&cache, id, true, 1), Attempted(true));
+        }
+        assert_eq!(attempt(&cache, 8, true, 1), Reused);
+        assert_eq!(attempt(&cache, 12, false, 1), Attempted(false));
+        assert_eq!(attempt(&cache, 13, true, 1), Attempted(true));
+        cache.save();
+        assert!(!old.exists() && !tmp.exists());
+        assert!(other.exists() && unrelated.exists() && newer.exists());
+        let next = WarmedPipelines::open(&dir, bucket, None, false);
+        assert_eq!(next.prior.len(), 10);
+        for id in 0..8 {
+            assert_eq!(attempt(&next, id, true, 1), Attempted(true));
+        }
+        for id in [8, 13] {
+            assert_eq!(attempt(&next, id, true, 1), Reused);
+        }
+        for id in [9, 10, 11, 12] {
+            assert_eq!(attempt(&next, id, true, 1), Attempted(true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_warm_sets_are_cold_and_rebuilt_atomically() {
+        let (dir, bucket) = warm_fixture();
+        let path = seeded(&dir, bucket).path;
+        let mut bad = std::fs::read(&path).unwrap();
+        bad[32] ^= 1;
+        for bytes in [&bad[..], &bad[..64], &bad[..10], &[]] {
+            std::fs::write(&path, bytes).unwrap();
+            let cache = WarmedPipelines::open(&dir, bucket, None, false);
+            assert!(cache.prior.is_empty());
+            assert_eq!(attempt(&cache, 0, true, 1), PipelineCheck::Attempted(true));
+            cache.save();
+            assert_eq!(WarmedPipelines::open(&dir, bucket, None, false).prior.len(), 1);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn absent_adapter_or_unwritable_cache_never_blocks_checks() {
+        use PipelineCheck::Attempted;
+        let (dir, bucket) = warm_fixture();
+        let unavailable = dir.join("missing");
+        let cache = WarmedPipelines::open(&unavailable, bucket, None, false);
+        for storage in [None, Some(&cache)] {
+            let check = WarmedPipelines::check(storage, HwStage::Cs, b"dxil", || (Attempted(true), Duration::ZERO));
+            assert_eq!(check, Attempted(true));
+        }
+        cache.save();
+        assert!(!unavailable.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn finite_canary_drain_accepts_short_runs_and_propagates_failure() {
@@ -710,7 +1280,7 @@ mod tests {
         stats.total = Some(1);
         stats.report(&mut emit);
         drop(Close(&queue));
-        queue.report_status(PROGRESS_INTERVAL, |_| unreachable!(), || unreachable!());
+        queue.report_status(PROGRESS_INTERVAL, |_| unreachable!(), || unreachable!(), || unreachable!());
         stats.record(None, PipelineCheck::NotRequested);
         stats.report_completion(emit);
         assert_eq!(lines, ["PROGRESS 0/1", "PROGRESS 1/1"]);
@@ -741,7 +1311,7 @@ mod tests {
                 q.report_status(Duration::from_millis(10), |_| unreachable!(), || {
                     lock(s).report(emit);
                     let _ = tx.send(());
-                });
+                }, || unreachable!());
             });
             let tick = rx.recv_timeout(Duration::from_secs(3));
             queue.finish(job.capacity());
@@ -798,7 +1368,7 @@ mod tests {
                         let _ = resume.recv_timeout(timeout);
                     }
                     lock(s).report(emit);
-                });
+                }, || unreachable!());
             });
             let observed = rx.recv_timeout(timeout);
             let snapshot = lock(&lines).clone();
@@ -829,7 +1399,7 @@ mod tests {
             let (done_tx, done_rx) = channel();
             let q = &queue;
             scope.spawn(move || {
-                q.report_status(Duration::from_secs(30), |line| limit_tx.send(line).unwrap(), || {});
+                q.report_status(Duration::from_secs(30), |line| limit_tx.send(line).unwrap(), || {}, || unreachable!());
                 let _ = done_tx.send(());
             });
             let limit = limit_rx.recv_timeout(timeout);
@@ -851,6 +1421,38 @@ mod tests {
     }
 
     #[test]
+    fn ram_recovery_runs_outside_the_queue_lock_during_discovery_and_at_eof() {
+        use std::sync::mpsc::channel;
+
+        for at_eof in [false, true] {
+            let queue = Queue::default();
+            for n in [1, 2] {
+                queue.push(vec![n], blake3::hash(&[n]), || 8, || {}).unwrap();
+            }
+            let first = queue.take(&|| (1, Some(MemoryLimit::Ram))).unwrap();
+            if at_eof {
+                drop(Close(&queue));
+            }
+            // At EOF recovery must not wait for the next progress tick.
+            let interval = if at_eof { Duration::from_secs(60) } else { Duration::from_millis(10) };
+            let (tx, rx) = channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    queue.report_status(interval, |_| {}, || {}, || {
+                        let _ = tx.send(queue.state.try_lock().is_ok());
+                    });
+                });
+                let unlocked = rx.recv_timeout(Duration::from_secs(3));
+                queue.finish(first.0.capacity());
+                let last = queue.take(&|| (2, None)).unwrap();
+                queue.finish(last.0.capacity());
+                drop(Close(&queue));
+                assert_eq!(unlocked, Ok(true));
+            });
+        }
+    }
+
+    #[test]
     fn compile_limit_reports_changes_without_any_completion() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc::channel;
@@ -866,7 +1468,7 @@ mod tests {
         let phase = AtomicUsize::new(0);
         let (tx, rx) = channel();
         std::thread::scope(|scope| {
-            scope.spawn(|| queue.report_status(PROGRESS_INTERVAL, |line| tx.send(line).unwrap(), || {}));
+            scope.spawn(|| queue.report_status(PROGRESS_INTERVAL, |line| tx.send(line).unwrap(), || {}, || {}));
             let last = scope.spawn(|| {
                 let _worker = Close(&queue);
                 queue.take(&|| match phase.load(Ordering::Acquire) {
